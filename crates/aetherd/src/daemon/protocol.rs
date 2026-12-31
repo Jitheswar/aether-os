@@ -579,8 +579,22 @@ pub(crate) fn canonicalize_scope(scope: CapabilityScope) -> Result<CapabilitySco
                 allow_roles: dedup,
             })
         }
-        other @ (CapabilityScope::Infer { .. }
-        | CapabilityScope::Net { .. }
+        CapabilityScope::Infer {
+            max_tokens_per_turn,
+            allowed_models,
+        } => {
+            let mut dedup = Vec::with_capacity(allowed_models.len());
+            for m in allowed_models {
+                if !dedup.contains(&m) {
+                    dedup.push(m);
+                }
+            }
+            Ok(CapabilityScope::Infer {
+                max_tokens_per_turn,
+                allowed_models: dedup,
+            })
+        }
+        other @ (CapabilityScope::Net { .. }
         | CapabilityScope::BoardAccess { .. }
         | CapabilityScope::SecretUse { .. }) => Ok(other),
     }
@@ -695,14 +709,19 @@ pub(crate) async fn dispatch_syscall(
                 (list.len() as u64, active, k.active_swarm_count() as u64)
             };
             let st = ctx.state.clone();
-            let (approvals_pending, triggers_active) = tokio::task::spawn_blocking(move || {
-                (
-                    st.count_pending_approvals().unwrap_or(0),
-                    st.count_active_triggers().unwrap_or(0),
-                )
-            })
-            .await
-            .unwrap_or((0, 0));
+            let (approvals_pending, triggers_active, secrets_stored) =
+                tokio::task::spawn_blocking(move || {
+                    (
+                        st.count_pending_approvals().unwrap_or(0),
+                        st.count_active_triggers().unwrap_or(0),
+                        st.count_secrets().unwrap_or(0),
+                    )
+                })
+                .await
+                .unwrap_or((0, 0, 0));
+            ctx.metrics
+                .secrets_stored
+                .store(secrets_stored, Ordering::Relaxed);
             let snap = ctx.metrics.snapshot(
                 ctx.start_instant,
                 agent_count,
@@ -1141,6 +1160,7 @@ pub(crate) async fn dispatch_syscall(
                     nested: false,
                     parent_turn_token: None,
                     model,
+                    already_rate_charged: false,
                 },
             )
             .await
@@ -1462,11 +1482,7 @@ pub(crate) async fn dispatch_syscall(
                 auth_secret
             {
                 if let Err(e) = aether_kernel::secret::validate_secret_name(sec_name) {
-                    let pe = map_kernel_err(e);
-                    ctx.metrics
-                        .secret_denials_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(pe);
+                    return Err(map_kernel_err(e));
                 }
                 if let Err(pe) =
                     check_secret_https_allowed(&scheme, &host, ctx.allow_loopback_net_for_tests)
@@ -2001,6 +2017,7 @@ pub(crate) async fn dispatch_syscall(
                 cap_id,
                 &body,
                 mentions.as_deref(),
+                false,
             )
             .await?;
             Ok(ResponsePayload::SwarmPosted(post))
@@ -2024,6 +2041,7 @@ pub(crate) async fn dispatch_syscall(
                 limit.unwrap_or(DEFAULT_SWARM_READ_LIMIT),
                 wait_ms.unwrap_or(0).min(MAX_SUBSCRIBE_WAIT_MS),
                 None,
+                false,
             )
             .await?;
             Ok(ResponsePayload::SwarmPosts { posts, closed })
@@ -2135,6 +2153,7 @@ pub(crate) async fn dispatch_syscall(
                     ttl_secs: ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
                     nested: false,
                     parent_turn_token: None,
+                    already_rate_charged: false,
                 },
             )
             .await

@@ -104,6 +104,7 @@ use super::tools::*;
 #[allow(unused_imports)]
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_swarm_post(
     ctx: &DaemonCtx,
     actor_uid: u32,
@@ -112,6 +113,7 @@ pub(crate) async fn execute_swarm_post(
     cap_id: Option<CapId>,
     body: &str,
     mentions: Option<&[String]>,
+    already_rate_charged: bool,
 ) -> Result<aether_proto::SwarmPostView, ProtocolError> {
     let _mutation = ctx.mutation_lock.lock().await;
     let now = read_now_ms(ctx, actor_uid);
@@ -148,8 +150,10 @@ pub(crate) async fn execute_swarm_post(
         let post = k
             .prepare_swarm_post(swarm_id, agent_id, body, mentions, now)
             .map_err(map_kernel_err)?;
-        k.check_and_record_rate_limits(&cap_ids, now)
-            .map_err(map_kernel_err)?;
+        if !already_rate_charged {
+            k.check_and_record_rate_limits(&cap_ids, now)
+                .map_err(map_kernel_err)?;
+        }
         Ok(post)
     })() {
         Ok(p) => p,
@@ -193,6 +197,7 @@ pub(crate) async fn execute_swarm_read(
     limit: usize,
     wait_ms: u64,
     extra_cancel: Option<CancellationToken>,
+    already_rate_charged: bool,
 ) -> Result<(Vec<aether_proto::SwarmPostView>, bool), ProtocolError> {
     if agent_id.is_none() && cap_id.is_some() {
         return Err(proto_err(
@@ -251,7 +256,7 @@ pub(crate) async fn execute_swarm_read(
             }
         };
 
-    let cap_tok = match check_cap(read_now_ms(ctx, actor_uid), true) {
+    let cap_tok = match check_cap(read_now_ms(ctx, actor_uid), !already_rate_charged) {
         Ok(t) => t,
         Err(pe) => {
             audit_if_sandbox_denied(ctx, actor_uid, agent_id, "SwarmRead", &pe).await;

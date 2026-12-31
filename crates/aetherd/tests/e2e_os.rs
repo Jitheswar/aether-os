@@ -7034,3 +7034,699 @@ async fn v4_cuj25_future_schema_v99_rejected_without_modification() {
     let after = fs::read(&db_path).unwrap();
     assert_eq!(before, after, "rejected DB must not be modified");
 }
+
+#[tokio::test]
+async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migrations() {
+    use aetherd::{ProviderProfileSpec, ProviderRegistryConfig, ProviderResilienceConfig};
+    use std::collections::BTreeMap;
+
+    // 1. DelegateSwarm direct rate limit + multi-cap bypass guard + pre-HITL SecretDenied
+    //    + VcmCompact no-op does not consume rate quota + TriggerScheduler RateLimited skip
+    //    + AgentTopUpBudget rejects Terminated/Goldfish/child.
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let handle = boot_daemon(state_dir.clone()).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    let (parent, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "rem-parent".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 20_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 128,
+                    allowed_models: vec!["m1".into(), "m1".into()],
+                },
+                CapabilityScope::Delegate {
+                    max_children: 4,
+                    max_child_budget: 1000,
+                    allow_roles: vec![AgentRole::Goldfish],
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: Some("m1".into()),
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Verify canonicalize_scope deduplicated Infer.allowed_models.
+    let pcaps = match call_ok(
+        &sock,
+        SyscallRequest::CapList {
+            agent_id: Some(parent.agent_id),
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapList(cs) => cs,
+        other => panic!("unexpected {other:?}"),
+    };
+    let infer_cap = pcaps
+        .iter()
+        .find(|c| matches!(c.scope, CapabilityScope::Infer { .. }))
+        .unwrap();
+    if let CapabilityScope::Infer { allowed_models, .. } = &infer_cap.scope {
+        assert_eq!(allowed_models, &vec!["m1".to_string()]);
+    }
+
+    // Grant a second tighter Delegate cap (rpm=1) alongside the older unlimited Delegate cap.
+    let _tight_del = match call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: parent.agent_id,
+            scope: CapabilityScope::Delegate {
+                max_children: 4,
+                max_child_budget: 1000,
+                allow_roles: vec![AgentRole::Goldfish],
+            },
+            ttl_secs: Some(3600),
+            require_approval: false,
+            max_calls_per_minute: Some(1),
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapGranted(c) => c,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // First direct DelegateSwarm (cap_id: None) succeeds; second hits RateLimited
+    // (proving both direct DelegateSwarm rate check AND multi-cap sibling enforcement).
+    let make_swarm_req = || SyscallRequest::DelegateSwarm {
+        parent_agent_id: parent.agent_id,
+        cap_id: None,
+        swarm_id: None,
+        workers_can_read: false,
+        tasks: vec![aether_proto::SwarmTaskSpec {
+            name: Some("w0".into()),
+            system_prompt: "sys".into(),
+            prompt: "hi".into(),
+            token_budget: 200,
+            max_steps: Some(1),
+            path_bounds: None,
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        }],
+        ttl_secs: Some(60),
+    };
+    let _ = call_ok(&sock, make_swarm_req()).await;
+    let ds_rl = call_err(&sock, make_swarm_req()).await;
+    assert_eq!(ds_rl.code, ErrorCode::RateLimited);
+
+    // Multi-cap BoardAccess bypass guard via Ask tool (board_post).
+    let (sw, _) = match call_ok(
+        &sock,
+        SyscallRequest::SwarmCreate {
+            name: "rl-sw".into(),
+            coordinator_id: parent.agent_id,
+            max_members: Some(4),
+            max_posts: Some(10),
+            ttl_secs: Some(3600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmCreated {
+            swarm,
+            coordinator_cap,
+        } => (swarm, coordinator_cap),
+        other => panic!("unexpected {other:?}"),
+    };
+    // Grant a second BoardAccess cap with rpm=1 alongside the unlimited coordinator_cap.
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: parent.agent_id,
+            scope: CapabilityScope::BoardAccess {
+                swarm_id: sw.swarm_id,
+                can_read: true,
+                can_post: true,
+            },
+            ttl_secs: Some(3600),
+            require_approval: false,
+            max_calls_per_minute: Some(1),
+        },
+    )
+    .await;
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::SwarmPost {
+            swarm_id: sw.swarm_id,
+            agent_id: parent.agent_id,
+            cap_id: None,
+            body: "first".into(),
+            mentions: None,
+        },
+    )
+    .await;
+    let bp_rl = call_err(
+        &sock,
+        SyscallRequest::SwarmPost {
+            swarm_id: sw.swarm_id,
+            agent_id: parent.agent_id,
+            cap_id: None,
+            body: "second".into(),
+            mentions: None,
+        },
+    )
+    .await;
+    assert_eq!(bp_rl.code, ErrorCode::RateLimited);
+
+    // Pre-HITL http_fetch failure with auth_secret bumps secret_denials_total and audits SecretDenied.
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: parent.agent_id,
+            scope: CapabilityScope::Net {
+                allowed_hosts: vec!["127.0.0.1".into()],
+                allowed_ports: vec![12345],
+                allow_http: true,
+                max_response_bytes: 1024,
+                allowed_methods: vec![HttpMethod::Get],
+            },
+            ttl_secs: Some(3600),
+            require_approval: false,
+            max_calls_per_minute: None,
+        },
+    )
+    .await;
+    let before_m = match call_ok(&sock, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: parent.agent_id,
+            prompt: r#"[[tool:http_fetch:{"url":"http://127.0.0.1:12345/x","auth_secret":"no_such_cap"}]]"#.into(),
+            max_steps: Some(2),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await;
+    let after_m = match call_ok(&sock, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(after_m.secret_denials_total > before_m.secret_denials_total);
+
+    // Invalid auth_secret name on direct HttpFetch returns InvalidRequest without bumping secret_denials_total.
+    let net_cap = match call_ok(
+        &sock,
+        SyscallRequest::CapList {
+            agent_id: Some(parent.agent_id),
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapList(cs) => cs
+            .into_iter()
+            .find(|c| matches!(c.scope, CapabilityScope::Net { .. }))
+            .unwrap(),
+        other => panic!("unexpected {other:?}"),
+    };
+    let bad_name_err = call_err(
+        &sock,
+        SyscallRequest::HttpFetch {
+            agent_id: parent.agent_id,
+            cap_id: net_cap.cap_id,
+            method: HttpMethod::Get,
+            url: "http://127.0.0.1:12345/x".into(),
+            headers: vec![],
+            body_utf8: None,
+            timeout_ms: Some(1000),
+            auth_secret: Some("bad secret name!".into()),
+        },
+    )
+    .await;
+    assert_eq!(bad_name_err.code, ErrorCode::InvalidRequest);
+    let after_bad_m = match call_ok(&sock, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(
+        after_bad_m.secret_denials_total,
+        after_m.secret_denials_total
+    );
+
+    // No-op VcmCompact must NOT consume Infer rate quota.
+    let (vcm_ele, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "vcm-rl".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 5000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Infer {
+                max_tokens_per_turn: 128,
+                allowed_models: vec![],
+            }],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: Some(1),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+    for _ in 0..2 {
+        match call_ok(
+            &sock,
+            SyscallRequest::VcmCompact {
+                agent_id: vcm_ele.agent_id,
+                preserve_recent_pages: Some(2),
+                max_summary_tokens: None,
+                model: None,
+            },
+        )
+        .await
+        {
+            ResponsePayload::VcmCompacted(r) => assert!(!r.compacted),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    // Ask still succeeds on the 1-rpm Infer cap because the no-op VcmCompacts did not charge it.
+    match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: vcm_ele.agent_id,
+            prompt: "still allowed".into(),
+            max_steps: Some(1),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Completed),
+        other => panic!("unexpected {other:?}"),
+    }
+    // Second Ask within the same minute hits RateLimited.
+    let infer_rl = call_err(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: vcm_ele.agent_id,
+            prompt: "blocked".into(),
+            max_steps: Some(1),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await;
+    assert_eq!(infer_rl.code, ErrorCode::RateLimited);
+
+    // AgentTopUpBudget rejects child Elephant, Goldfish, and Terminated agents.
+    let (child_ele, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "child-ele".into(),
+            role: AgentRole::Elephant,
+            parent_id: Some(parent.agent_id),
+            system_prompt: "sys".into(),
+            token_budget: 200,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+    let (gf, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "rem-gf".into(),
+            role: AgentRole::Goldfish,
+            parent_id: Some(parent.agent_id),
+            system_prompt: "sys".into(),
+            token_budget: 100,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(
+        call_err(
+            &sock,
+            SyscallRequest::AgentTopUpBudget {
+                agent_id: child_ele.agent_id,
+                add_tokens: 10,
+                resume_if_preempted: false,
+            },
+        )
+        .await
+        .code,
+        ErrorCode::InvalidRequest
+    );
+    assert_eq!(
+        call_err(
+            &sock,
+            SyscallRequest::AgentTopUpBudget {
+                agent_id: gf.agent_id,
+                add_tokens: 10,
+                resume_if_preempted: false,
+            },
+        )
+        .await
+        .code,
+        ErrorCode::InvalidRequest
+    );
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::KillAgent {
+            agent_id: vcm_ele.agent_id,
+        },
+    )
+    .await;
+    assert_eq!(
+        call_err(
+            &sock,
+            SyscallRequest::AgentTopUpBudget {
+                agent_id: vcm_ele.agent_id,
+                add_tokens: 10,
+                resume_if_preempted: true,
+            },
+        )
+        .await
+        .code,
+        ErrorCode::AgentNotReady
+    );
+
+    // CUJ 24: Terminated parent C (not a swarm coordinator) with surviving child D is skipped by AgentPrune.
+    let (parent_c, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "parent-c".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 1000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+    let (_child_d, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "child-d".into(),
+            role: AgentRole::Elephant,
+            parent_id: Some(parent_c.agent_id),
+            system_prompt: "sys".into(),
+            token_budget: 200,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::KillAgent {
+            agent_id: gf.agent_id,
+        },
+    )
+    .await;
+    handle.shutdown();
+    handle.wait().await.unwrap();
+    // Simulate a legacy Terminated parent with a surviving child D in state.db and reboot.
+    {
+        let conn = Connection::open(state_dir.join("state.db")).unwrap();
+        conn.execute(
+            "UPDATE agents SET state = 'Terminated' WHERE agent_id = ?1",
+            rusqlite::params![parent_c.agent_id.to_string()],
+        )
+        .unwrap();
+    }
+    let h2 = boot_daemon(state_dir.clone()).await;
+    match call_ok(
+        h2.socket_path(),
+        SyscallRequest::AgentPrune {
+            older_than_ms: None,
+            dry_run: true,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentsPruned(r) => {
+            assert!(
+                r.skipped_agents
+                    .iter()
+                    .any(|s| s.agent_id == parent_c.agent_id && s.reason.contains("parent")),
+                "expected terminated parent to be skipped: {:?}",
+                r.skipped_agents
+            );
+            assert!(!r.pruned_agents.contains(&parent_c.agent_id));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    h2.shutdown();
+    h2.wait().await.unwrap();
+
+    // 2. CUJ 22 fallback audit + ProviderFallback event verification.
+    let (fail_port, fail_srv) =
+        spawn_http_mock(|_| (503, vec![], r#"{"error":"down"}"#.into())).await;
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "p_http".into(),
+        ProviderProfileSpec {
+            provider: ProviderConfig::OpenAi {
+                base_url: format!("http://127.0.0.1:{fail_port}"),
+                api_key: None,
+                model: "m-prim".into(),
+            },
+            default_model: "m-prim".into(),
+            models: vec!["m-prim".into()],
+            fallback_provider: Some("p_bk".into()),
+            fallback_model: Some("m-bk".into()),
+            resilience: Some(ProviderResilienceConfig {
+                max_retries: 0,
+                base_backoff_ms: 1,
+                failure_threshold: 1,
+                circuit_cooldown_ms: 60_000,
+            }),
+        },
+    );
+    profiles.insert(
+        "p_bk".into(),
+        ProviderProfileSpec {
+            provider: ProviderConfig::Deterministic,
+            default_model: "m-bk".into(),
+            models: vec!["m-bk".into()],
+            fallback_provider: None,
+            fallback_model: None,
+            resilience: None,
+        },
+    );
+    let tmp_fb = short_tempdir();
+    let st_fb = tmp_fb.path().join("st");
+    let h_fb = start_daemon(DaemonConfig {
+        state_dir: st_fb.clone(),
+        socket_path: st_fb.join("aetherd.sock"),
+        provider_registry: Some(ProviderRegistryConfig {
+            default_provider: "p_http".into(),
+            profiles,
+        }),
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let (fb_ele, _) = match call_ok(
+        h_fb.socket_path(),
+        SyscallRequest::SpawnAgent {
+            name: "fb-ele".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 5000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                    allowed_models: vec!["m-prim".into()],
+                },
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 64,
+                    allowed_models: vec!["m-bk".into()],
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: Some("m-prim".into()),
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+    let _ = call_ok(
+        h_fb.socket_path(),
+        SyscallRequest::Ask {
+            agent_id: fb_ele.agent_id,
+            prompt: "hi".into(),
+            max_steps: Some(1),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await;
+    match call_ok(
+        h_fb.socket_path(),
+        SyscallRequest::AuditQuery {
+            agent_id: Some(fb_ele.agent_id),
+            event_type: Some("ProviderFallback".into()),
+            since_ms: None,
+            until_ms: None,
+            after_seq: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AuditQueryResult { entries, .. } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].payload["fallback_model"], "m-bk");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    fail_srv.abort();
+    h_fb.shutdown();
+    h_fb.wait().await.unwrap();
+
+    // 3. CUJ 25: boot start_daemon against synthetic legacy state.db user_version = 0, 1, 2, 3.
+    for ver in [0i32, 1, 2, 3] {
+        let lt = short_tempdir();
+        let ls = lt.path().join("st");
+        fs::create_dir_all(&ls).unwrap();
+        fs::set_permissions(&ls, fs::Permissions::from_mode(0o700)).unwrap();
+        let db = ls.join("state.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(aetherd::migrations::STATE_SCHEMA)
+                .unwrap();
+            if ver >= 2 {
+                conn.execute_batch(aetherd::migrations::STATE_SCHEMA_V2)
+                    .unwrap();
+            }
+            if ver >= 3 {
+                conn.execute_batch(
+                    "ALTER TABLE agents ADD COLUMN chars_per_token_milli INTEGER NOT NULL DEFAULT 4000 CHECK(chars_per_token_milli BETWEEN 1000 AND 8000);
+                     ALTER TABLE capabilities ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0 CHECK(require_approval IN (0, 1));
+                     ALTER TABLE vcm_pages ADD COLUMN summary_covers_until_seq INTEGER;",
+                )
+                .unwrap();
+                conn.execute_batch(aetherd::migrations::STATE_SCHEMA_V3)
+                    .unwrap();
+            }
+            conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
+                .unwrap();
+        }
+        let lh = boot_daemon(ls.clone()).await;
+        let pv = send_raw_json(
+            lh.socket_path(),
+            &serde_json::json!({
+                "protocol_version": 4,
+                "request_id": uuid::Uuid::new_v4(),
+                "syscall": "Ping"
+            }),
+        )
+        .await;
+        assert_eq!(pv.protocol_version, 5);
+        let new_ver: i32 = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(new_ver, 4);
+        lh.shutdown();
+        lh.wait().await.unwrap();
+    }
+}

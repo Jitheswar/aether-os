@@ -998,9 +998,47 @@ pub(crate) async fn run_ask_tool(
         Err(e) => {
             let pe = map_kernel_err(e);
             if tool_name == "http_fetch" {
-                ctx.metrics
-                    .net_denials_total
-                    .fetch_add(1, Ordering::Relaxed);
+                if matches!(
+                    pe.code,
+                    ErrorCode::CapabilityDenied
+                        | ErrorCode::CapabilityRevoked
+                        | ErrorCode::SandboxDenied
+                ) {
+                    ctx.metrics
+                        .net_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(sec_name) = normalized_args.get("_auth_secret").and_then(|v| v.as_str())
+                {
+                    if matches!(
+                        pe.code,
+                        ErrorCode::CapabilityDenied
+                            | ErrorCode::CapabilityRevoked
+                            | ErrorCode::SandboxDenied
+                            | ErrorCode::RateLimited
+                    ) {
+                        ctx.metrics
+                            .secret_denials_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let host = normalized_args
+                            .get("_host")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let _ = audit_critical(
+                            ctx,
+                            actor_uid,
+                            Some(agent_id),
+                            "SecretDenied",
+                            json!({
+                                "secret_name": sec_name,
+                                "host": host,
+                                "code": pe.code,
+                                "message": pe.message,
+                            }),
+                        )
+                        .await;
+                    }
+                }
             }
             audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
             return format_tool_error(&pe);
@@ -1237,16 +1275,11 @@ pub(crate) async fn run_ask_tool(
         };
         match k.resolve_tool_cap_with_approval(agent_id, tool_name, &normalized_args, now_exec) {
             Ok((res_after, cap, toks)) => {
-                // Skip charging here for tools that charge inside their dedicated executors
-                // (`semfs_query`, `board_post`, `board_read`, `delegate_goldfish`).
-                let charge_here = !matches!(
-                    tool_name,
-                    "semfs_query"
-                        | "board_post"
-                        | "board_read"
-                        | "delegate_goldfish"
-                        | "http_fetch"
-                );
+                // Skip charging here only for tools that charge all participating caps inside
+                // their dedicated executors (`semfs_query`, `http_fetch`).
+                // `board_post`, `board_read`, `delegate_goldfish`, and `delegate_swarm` charge
+                // all `watched_cap_ids` right here and pass `already_rate_charged: true`.
+                let charge_here = !matches!(tool_name, "semfs_query" | "http_fetch");
                 if charge_here {
                     if let Err(e) =
                         k.check_and_record_rate_limits(&res_after.watched_cap_ids, now_exec)
@@ -1799,6 +1832,7 @@ pub(crate) async fn run_ask_tool(
                     nested: true,
                     parent_turn_token: Some(turn_cancel),
                     model: args.get("model").and_then(|v| v.as_str()).map(String::from),
+                    already_rate_charged: true,
                 },
             )
             .await
@@ -1859,6 +1893,7 @@ pub(crate) async fn run_ask_tool(
                 Some(cap.cap_id),
                 body,
                 mentions.as_deref(),
+                true,
             )
             .await
             {
@@ -1900,6 +1935,7 @@ pub(crate) async fn run_ask_tool(
                 limit,
                 wait_ms,
                 Some(turn_cancel),
+                true,
             )
             .await
             {
@@ -1979,6 +2015,7 @@ pub(crate) async fn run_ask_tool(
                     ttl_secs,
                     nested: true,
                     parent_turn_token: Some(turn_cancel),
+                    already_rate_charged: true,
                 },
             ))
             .await

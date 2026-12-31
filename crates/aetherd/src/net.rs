@@ -2,7 +2,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aether_kernel::secret::{scrub_secret_text, MAX_SECRET_VALUE_BYTES};
+use aether_kernel::secret::{
+    max_scrub_needle_len, scrub_secret_header_name, scrub_secret_text, MAX_SECRET_VALUE_BYTES,
+};
 use aether_proto::{CapabilityScope, ErrorCode, HttpMethod, ProtocolError};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, COOKIE, LOCATION};
@@ -766,12 +768,16 @@ async fn execute_http_fetch_inner(
 
         let mut body = Vec::new();
         let mut truncated = false;
-        // With an injected secret, read a few extra bytes so a secret straddling the
-        // cap boundary is still seen whole by the scrubber.
+        // With an injected secret, read ahead by `max_scrub_needle_len - 1` so raw,
+        // JSON-escaped (2x), or percent-encoded (3x) secrets straddling the cap boundary
+        // are still seen whole by the scrubber.
         let read_limit = match injected_secret.as_ref() {
-            Some(inj) => cap_max_bytes
-                .saturating_add(inj.raw.len().saturating_sub(1))
-                .min(MAX_NET_RESPONSE_BYTES + MAX_SECRET_VALUE_BYTES),
+            Some(inj) => {
+                let extra = max_scrub_needle_len(inj.raw).saturating_sub(1);
+                cap_max_bytes
+                    .saturating_add(extra)
+                    .min(MAX_NET_RESPONSE_BYTES + 3 * MAX_SECRET_VALUE_BYTES)
+            }
             None => cap_max_bytes,
         };
         if req_method != Method::HEAD && cap_max_bytes > 0 {
@@ -809,19 +815,28 @@ async fn execute_http_fetch_inner(
 
         if let Some(inj) = injected_secret.as_ref() {
             let raw = inj.raw;
-            // Anything read beyond the cap (or cut off at the read limit) means truncation.
-            let truncated = truncated || body.len() > cap_max_bytes;
+            let mut truncated = truncated || body.len() > cap_max_bytes;
             let mut body_utf8 = scrub_secret_text(&String::from_utf8_lossy(&body), raw);
+            // Header names are unconditionally lowercased by `http::HeaderName`, so scrub them
+            // ASCII case-insensitively across all needle encodings.
             let resp_headers = resp_headers
                 .into_iter()
-                .map(|(k, v)| (scrub_secret_text(&k, raw), scrub_secret_text(&v, raw)))
+                .map(|(k, v)| {
+                    (
+                        scrub_secret_header_name(&k, raw),
+                        scrub_secret_text(&v, raw),
+                    )
+                })
                 .collect();
-            if truncated && body_utf8.len() > cap_max_bytes {
+            // Truncate unconditionally if scrub expansion pushed `body_utf8` past `cap_max_bytes`
+            // so responses never exceed `Net.max_response_bytes` or `MAX_FRAME_BYTES`.
+            if body_utf8.len() > cap_max_bytes {
                 let mut end = cap_max_bytes;
                 while !body_utf8.is_char_boundary(end) {
                     end -= 1;
                 }
                 body_utf8.truncate(end);
+                truncated = true;
             }
             return Ok(NetFetchOutput {
                 status: status.as_u16(),
@@ -1748,5 +1763,147 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::SandboxDenied);
+    }
+
+    #[tokio::test]
+    async fn injected_secret_header_name_case_insensitive_and_encoded_boundary_and_expansion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Uppercase secret echoed in response header name is lowercased by http::HeaderName
+        // and MUST still be scrubbed.
+        let secret_upper = "AKIAIOSFODNN7EXAMPLE";
+        // 2. Symbol-heavy secret whose percent-encoded form is 32B (2x raw 16B).
+        let secret_sym = "tok/a+b=c/d+e=f!";
+        let pct_sym = "tok%2Fa%2Bb%3Dc%2Fd%2Be%3Df%21";
+        // 3. Repeated 8B secret expanding from 40B -> 85B (> cap_max_bytes=64).
+        let secret_8 = "sec12345";
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let (hdrs, body) = if req.starts_with("GET /hdr ") {
+                        (format!("X-Echo-{secret_upper}: 1\r\n"), "ok".to_string())
+                    } else if req.starts_with("GET /pct ") {
+                        // cap_max_bytes=64 -> place 16B of pct_sym before 64 and 16B after.
+                        let prefix = "A".repeat(48);
+                        (String::new(), format!("{prefix}{pct_sym}tail"))
+                    } else {
+                        // 5 * 8 = 40B (<= 64B cap), expands to 5 * 17 = 85B (> 64B cap).
+                        (String::new(), secret_8.repeat(5))
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\n{hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = build_net_client(true).unwrap();
+        let sem = Arc::new(Semaphore::new(4));
+        let cap = CapabilityScope::Net {
+            allowed_hosts: vec!["127.0.0.1".into()],
+            allowed_ports: vec![port],
+            allow_http: true,
+            max_response_bytes: 64,
+            allowed_methods: vec![HttpMethod::Get],
+        };
+
+        // Case 1: header name scrubbing (ASCII case-insensitive).
+        let out_hdr = execute_http_fetch(
+            &client,
+            &sem,
+            &cap,
+            HttpMethod::Get,
+            &format!("http://127.0.0.1:{port}/hdr"),
+            &[],
+            None,
+            5000,
+            true,
+            &CancellationToken::new(),
+            Some(InjectedSecret {
+                header_name: "Authorization",
+                scheme_prefix: Some("Bearer"),
+                raw: secret_upper,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out_hdr
+                .headers
+                .iter()
+                .any(|(k, _)| k.contains("[REDACTED_SECRET]")),
+            "expected redacted header name, got {:?}",
+            out_hdr.headers
+        );
+        assert!(
+            !format!("{:?}", out_hdr.headers)
+                .to_ascii_lowercase()
+                .contains(&secret_upper.to_ascii_lowercase()),
+            "header name leaked secret: {:?}",
+            out_hdr.headers
+        );
+
+        // Case 2: percent-encoded secret straddling cap_max_bytes=64 (16B before, 16B after).
+        let out_pct = execute_http_fetch(
+            &client,
+            &sem,
+            &cap,
+            HttpMethod::Get,
+            &format!("http://127.0.0.1:{port}/pct"),
+            &[],
+            None,
+            5000,
+            true,
+            &CancellationToken::new(),
+            Some(InjectedSecret {
+                header_name: "Authorization",
+                scheme_prefix: Some("Bearer"),
+                raw: secret_sym,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(out_pct.truncated);
+        assert!(!out_pct.body_utf8.contains("tok%2F"));
+        assert!(out_pct.body_utf8.len() <= 64);
+        assert_eq!(out_pct.bytes, out_pct.body_utf8.len());
+
+        // Case 3: scrub expansion past cap_max_bytes forces truncation.
+        let out_exp = execute_http_fetch(
+            &client,
+            &sem,
+            &cap,
+            HttpMethod::Get,
+            &format!("http://127.0.0.1:{port}/exp"),
+            &[],
+            None,
+            5000,
+            true,
+            &CancellationToken::new(),
+            Some(InjectedSecret {
+                header_name: "Authorization",
+                scheme_prefix: Some("Bearer"),
+                raw: secret_8,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(out_exp.truncated);
+        assert!(out_exp.body_utf8.len() <= 64);
+        assert_eq!(out_exp.bytes, out_exp.body_utf8.len());
+        assert!(!out_exp.body_utf8.contains(secret_8));
+
+        srv.abort();
     }
 }

@@ -958,4 +958,27 @@ mod tests {
         assert_eq!(preview.parent_refunds, committed.parent_refunds);
         assert_eq!(kernel.get_agent(ele).unwrap().token_budget_total, 190);
     }
+
+    #[test]
+    fn canonicalize_scope_deduplicates_infer_allowed_models() {
+        use aether_proto::CapabilityScope;
+        let out = canonicalize_scope(CapabilityScope::Infer {
+            max_tokens_per_turn: 256,
+            allowed_models: vec![
+                "gpt-4o".into(),
+                "claude".into(),
+                "gpt-4o".into(),
+                "fast".into(),
+                "claude".into(),
+            ],
+        })
+        .unwrap();
+        assert_eq!(
+            out,
+            CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+                allowed_models: vec!["gpt-4o".into(), "claude".into(), "fast".into()],
+            }
+        );
+    }
 }

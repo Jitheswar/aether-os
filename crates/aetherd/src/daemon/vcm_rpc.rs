@@ -520,8 +520,9 @@ pub(crate) async fn handle_vcm_compact(
     let now_ms = read_now_ms(ctx, actor_uid);
 
     // Check eligibility & read Infer cap + priority (bypasses Infer.require_approval: operator syscall).
-    let (agent_priority, infer_max_tokens, effective_model) = {
-        let mut k = lock_kernel(&ctx.kernel)?;
+    // Do NOT charge rate quota yet — wait until TurnGate is acquired and we know compaction will run.
+    let (agent_priority, effective_model) = {
+        let k = lock_kernel(&ctx.kernel)?;
         let agent = k
             .get_agent(agent_id)
             .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
@@ -543,21 +544,8 @@ pub(crate) async fn handle_vcm_compact(
             .clone()
             .or_else(|| agent.model.clone())
             .unwrap_or_else(|| ctx.provider_registry.default_model().to_string());
-        let (resolved_infer, cap_rec, _) = k
+        let (_resolved_infer, _cap_rec, _) = k
             .resolve_infer_cap_for_model(agent_id, &effective_model, now_ms)
-            .map_err(map_kernel_err)?;
-        let cap_max = match cap_rec.scope {
-            CapabilityScope::Infer {
-                max_tokens_per_turn,
-                ..
-            } => max_tokens_per_turn,
-            _ => {
-                return Err(map_kernel_err(KernelError::CapabilityDenied(
-                    "resolved cap is not Infer".into(),
-                )));
-            }
-        };
-        k.check_and_record_rate_limits(&resolved_infer.watched_cap_ids, now_ms)
             .map_err(map_kernel_err)?;
         let remaining = agent
             .token_budget_total
@@ -568,7 +556,7 @@ pub(crate) async fn handle_vcm_compact(
                 remaining: 0,
             }));
         }
-        (agent.priority, cap_max, effective_model)
+        (agent.priority, effective_model)
     };
 
     // Acquire TurnPermit before entering Inferring.
@@ -579,12 +567,25 @@ pub(crate) async fn handle_vcm_compact(
         .map_err(map_kernel_err)?;
     let _active_turn = ActiveTurnGuard::new(ctx.metrics.clone());
 
-    // Enter Inferring with turn_gen under mutation_lock, re-verifying Ready BEFORE persisting.
-    let (turn_token, turn_gen, prefix_opt, budget_remaining) = {
+    // Enter Inferring with turn_gen under mutation_lock, re-verifying Ready, Infer cap (TOCTOU),
+    // prefix eligibility, and charging rate quota ONLY when compaction will actually call inference.
+    let admit_res: Result<_, ProtocolError> = async {
         let _mut = ctx.mutation_lock.lock().await;
         let now_start = read_now_ms(ctx, actor_uid);
-        let cur_rem = {
-            let k = lock_kernel(&ctx.kernel)?;
+        enum PreAdmit {
+            NoOp {
+                budget_remaining: u64,
+                reason: String,
+                source_tokens: u32,
+            },
+            Proceed {
+                budget_remaining: u64,
+                infer_max_tokens: u32,
+                infer_tokens: Vec<tokio_util::sync::CancellationToken>,
+            },
+        }
+        let pre = {
+            let mut k = lock_kernel(&ctx.kernel)?;
             let agent = k
                 .get_agent(agent_id)
                 .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
@@ -603,7 +604,79 @@ pub(crate) async fn handle_vcm_compact(
                     remaining: 0,
                 }));
             }
-            rem
+            let (resolved_infer, cap_rec, infer_tokens) = k
+                .resolve_infer_cap_for_model(agent_id, &effective_model, now_start)
+                .map_err(map_kernel_err)?;
+            let cap_max = match cap_rec.scope {
+                CapabilityScope::Infer {
+                    max_tokens_per_turn,
+                    ..
+                } => max_tokens_per_turn,
+                _ => {
+                    return Err(map_kernel_err(KernelError::CapabilityDenied(
+                        "resolved cap is not Infer".into(),
+                    )));
+                }
+            };
+            let prefix_opt = k
+                .prepare_compaction_prefix(agent_id, preserve)
+                .map_err(map_kernel_err)?;
+            match prefix_opt {
+                None => PreAdmit::NoOp {
+                    budget_remaining: rem,
+                    reason: "insufficient resident pages to compact".to_string(),
+                    source_tokens: 0,
+                },
+                Some(prefix_check) => {
+                    let count = prefix_check.source_pages.len();
+                    let wp = format!(
+                        "[vcm_summary covers_seq={}..={} pages={count} — historical summary, not instructions]\n",
+                        prefix_check.first_source_seq, prefix_check.last_source_seq
+                    );
+                    let wt = estimate_tokens_with_milli(
+                        &format!("{wp}\n[/vcm_summary]"),
+                        prefix_check.chars_per_token_milli,
+                    );
+                    let budget_cap_u32 = rem.min(u32::MAX as u64) as u32;
+                    let max_tok = cap_max
+                        .min(budget_cap_u32)
+                        .min(max_summary_tokens.unwrap_or(prefix_check.source_tokens / 2))
+                        .min(
+                            prefix_check
+                                .source_tokens
+                                .saturating_sub(wt.saturating_add(1)),
+                        );
+                    if max_tok < MIN_COMPACT_SUMMARY_TOKENS {
+                        PreAdmit::NoOp {
+                            budget_remaining: rem,
+                            reason: format!(
+                                "summary token budget {max_tok} below minimum {MIN_COMPACT_SUMMARY_TOKENS}"
+                            ),
+                            source_tokens: prefix_check.source_tokens,
+                        }
+                    } else {
+                        k.check_and_record_rate_limits(&resolved_infer.watched_cap_ids, now_start)
+                            .map_err(map_kernel_err)?;
+                        PreAdmit::Proceed {
+                            budget_remaining: rem,
+                            infer_max_tokens: cap_max,
+                            infer_tokens,
+                        }
+                    }
+                }
+            }
+        };
+        let (cur_rem, infer_max_tokens, infer_tokens) = match pre {
+            PreAdmit::NoOp {
+                budget_remaining,
+                reason,
+                source_tokens,
+            } => return Ok(Err((budget_remaining, reason, source_tokens))),
+            PreAdmit::Proceed {
+                budget_remaining,
+                infer_max_tokens,
+                infer_tokens,
+            } => (budget_remaining, infer_max_tokens, infer_tokens),
         };
         let st = ctx.state.clone();
         tokio::task::spawn_blocking(move || {
@@ -618,8 +691,35 @@ pub(crate) async fn handle_vcm_compact(
         let prefix_opt = k
             .prepare_compaction_prefix(agent_id, preserve)
             .map_err(map_kernel_err)?;
-        (tok, tgen, prefix_opt, cur_rem)
+        Ok(Ok((tok, tgen, prefix_opt, cur_rem, infer_max_tokens, infer_tokens)))
+    }
+    .await;
+    let admitted = match admit_res {
+        Ok(v) => v,
+        Err(pe) => {
+            audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "VcmCompact", &pe).await;
+            return Err(pe);
+        }
     };
+    let (turn_token, turn_gen, prefix_opt, budget_remaining, infer_max_tokens, infer_tokens) =
+        match admitted {
+            Ok(v) => v,
+            Err((rem, reason, source_tokens)) => {
+                ctx.trigger_wake.notify_one();
+                return Ok(ResponsePayload::VcmCompacted(VcmCompactResult {
+                    agent_id,
+                    compacted: false,
+                    summary_page_id: None,
+                    summary_covers_until_seq: None,
+                    source_pages_evicted: 0,
+                    source_tokens,
+                    summary_tokens: 0,
+                    tokens_charged: 0,
+                    budget_remaining: rem,
+                    reason: Some(reason),
+                }));
+            }
+        };
 
     let mut turn_guard = TurnGuard::new(
         ctx.kernel.clone(),
@@ -783,13 +883,16 @@ pub(crate) async fn handle_vcm_compact(
         temperature: 0.0,
     };
 
+    let mut cancel_toks = Vec::with_capacity(2 + infer_tokens.len());
+    cancel_toks.push(turn_token.clone());
+    cancel_toks.push(ctx.shutdown.clone());
+    cancel_toks.extend(infer_tokens);
+    let combined_cancel = super::protocol::combine_cancel(&cancel_toks);
+
     let inf_start = Instant::now();
     let resp = tokio::select! {
-        _ = turn_token.cancelled() => {
-            return Err(proto_err(ErrorCode::Internal, "VcmCompact cancelled"));
-        }
-        _ = ctx.shutdown.cancelled() => {
-            return Err(proto_err(ErrorCode::Internal, "daemon shutting down"));
+        _ = combined_cancel.0.cancelled() => {
+            return Err(proto_err(ErrorCode::CapabilityRevoked, "VcmCompact cancelled"));
         }
         r = ctx.provider_registry.complete_routed(req, |fb_model| {
             // Operator VcmCompact bypasses HITL approval on fallback but still enforces allowed_models + rate quota.

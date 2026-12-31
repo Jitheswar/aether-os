@@ -119,6 +119,7 @@ pub(crate) struct DelegateRequest {
     pub(crate) nested: bool,
     pub(crate) parent_turn_token: Option<CancellationToken>,
     pub(crate) model: Option<String>,
+    pub(crate) already_rate_charged: bool,
 }
 
 pub(crate) fn handle_delegate_goldfish<'a>(
@@ -151,6 +152,7 @@ async fn handle_delegate_goldfish_inner(
         nested,
         parent_turn_token,
         model,
+        already_rate_charged,
     } = req;
 
     if let Some(m) = model.as_deref() {
@@ -213,20 +215,30 @@ async fn handle_delegate_goldfish_inner(
                 }));
             }
 
-            let (del_cap, del_tok) = if let Some(cid) = cap_id {
-                k.verify_agent_cap(parent_agent_id, cid, now)
-                    .map_err(map_kernel_err)?
+            let (del_cap, del_tok, rate_cap_ids) = if let Some(cid) = cap_id {
+                let (c, t) = k
+                    .verify_agent_cap(parent_agent_id, cid, now)
+                    .map_err(map_kernel_err)?;
+                let ids = vec![c.cap_id];
+                (c, t, ids)
             } else {
-                k.resolve_tool_cap(
-                    parent_agent_id,
-                    "delegate_goldfish",
-                    &json!({ "token_budget": token_budget }),
-                    now,
-                )
-                .map_err(map_kernel_err)?
+                let (resolved, c, toks) = k
+                    .resolve_tool_cap_with_approval(
+                        parent_agent_id,
+                        "delegate_goldfish",
+                        &json!({ "token_budget": token_budget }),
+                        now,
+                    )
+                    .map_err(map_kernel_err)?;
+                let primary_tok = resolved
+                    .watched_cap_ids
+                    .iter()
+                    .position(|id| *id == resolved.cap_id)
+                    .and_then(|idx| toks.get(idx).cloned())
+                    .or_else(|| toks.into_iter().next())
+                    .ok_or_else(|| map_kernel_err(KernelError::CapNotFound(resolved.cap_id)))?;
+                (c, primary_tok, resolved.watched_cap_ids)
             };
-            k.check_and_record_rate_limits(&[del_cap.cap_id], now)
-                .map_err(map_kernel_err)?;
 
             let (max_children, max_child_budget, allow_roles) = match &del_cap.scope {
                 CapabilityScope::Delegate {
@@ -287,6 +299,10 @@ async fn handle_delegate_goldfish_inner(
                     now,
                 )
                 .map_err(map_kernel_err)?;
+            if !already_rate_charged {
+                k.check_and_record_rate_limits(&rate_cap_ids, now)
+                    .map_err(map_kernel_err)?;
+            }
             let cid = prep.agent.agent_id;
             Ok((prep, del_tok, cid))
         })();
@@ -424,6 +440,7 @@ pub(crate) struct DelegateSwarmRequest {
     pub(crate) ttl_secs: u64,
     pub(crate) nested: bool,
     pub(crate) parent_turn_token: Option<CancellationToken>,
+    pub(crate) already_rate_charged: bool,
 }
 
 pub(crate) async fn cleanup_spawned_child_locked(
@@ -513,6 +530,7 @@ pub(crate) fn handle_delegate_swarm(
             ttl_secs,
             nested,
             parent_turn_token,
+            already_rate_charged,
         } = req;
 
         if tasks.is_empty() || tasks.len() > MAX_DELEGATE_SWARM_TASKS {
@@ -585,8 +603,8 @@ pub(crate) fn handle_delegate_swarm(
             let _mutation = ctx.mutation_lock.lock().await;
             let now = read_now_ms(ctx, actor_uid);
 
-            let (del_tok, board_cap_opt, parent_name, parent_max_ctx, parent_prio, parent_model) = {
-                let k = lock_kernel(&ctx.kernel)?;
+            let admitted = (|| -> Result<(_, _, _, _, _, _), ProtocolError> {
+                let mut k = lock_kernel(&ctx.kernel)?;
                 let parent = k
                     .get_agent(parent_agent_id)
                     .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(parent_agent_id)))?;
@@ -607,20 +625,32 @@ pub(crate) fn handle_delegate_swarm(
                         state: parent.state,
                     }));
                 }
-                let (del_cap, del_tok) = if let Some(cid) = cap_id {
-                    k.verify_agent_cap(parent_agent_id, cid, now)
-                        .map_err(map_kernel_err)?
+                let (del_cap, del_tok, rate_cap_ids) = if let Some(cid) = cap_id {
+                    let (c, t) = k
+                        .verify_agent_cap(parent_agent_id, cid, now)
+                        .map_err(map_kernel_err)?;
+                    let ids = vec![c.cap_id];
+                    (c, t, ids)
                 } else {
-                    k.resolve_tool_cap(
-                        parent_agent_id,
-                        "delegate_swarm",
-                        &json!({
-                            "task_count": tasks.len() as u64,
-                            "max_task_budget": max_task_budget,
-                        }),
-                        now,
-                    )
-                    .map_err(map_kernel_err)?
+                    let (resolved, c, toks) = k
+                        .resolve_tool_cap_with_approval(
+                            parent_agent_id,
+                            "delegate_swarm",
+                            &json!({
+                                "task_count": tasks.len() as u64,
+                                "max_task_budget": max_task_budget,
+                            }),
+                            now,
+                        )
+                        .map_err(map_kernel_err)?;
+                    let primary_tok = resolved
+                        .watched_cap_ids
+                        .iter()
+                        .position(|id| *id == resolved.cap_id)
+                        .and_then(|idx| toks.get(idx).cloned())
+                        .or_else(|| toks.into_iter().next())
+                        .ok_or_else(|| map_kernel_err(KernelError::CapNotFound(resolved.cap_id)))?;
+                    (c, primary_tok, resolved.watched_cap_ids)
                 };
                 let (max_children, max_child_budget, allow_roles) = match &del_cap.scope {
                     CapabilityScope::Delegate {
@@ -658,6 +688,10 @@ pub(crate) fn handle_delegate_swarm(
                         tasks.len()
                     ),
                 ));
+                }
+                if !already_rate_charged {
+                    k.check_and_record_rate_limits(&rate_cap_ids, now)
+                        .map_err(map_kernel_err)?;
                 }
                 let remaining = parent
                     .token_budget_total
@@ -731,15 +765,30 @@ pub(crate) fn handle_delegate_swarm(
                     None
                 };
 
-                (
+                Ok((
                     del_tok,
                     board_opt,
                     parent.name.clone(),
                     parent.max_context_tokens,
                     parent.priority,
                     parent.model.clone(),
-                )
-            };
+                ))
+            })();
+            let (del_tok, board_cap_opt, parent_name, parent_max_ctx, parent_prio, parent_model) =
+                match admitted {
+                    Ok(v) => v,
+                    Err(pe) => {
+                        audit_if_sandbox_denied(
+                            ctx,
+                            actor_uid,
+                            Some(parent_agent_id),
+                            "DelegateSwarm",
+                            &pe,
+                        )
+                        .await;
+                        return Err(pe);
+                    }
+                };
 
             let mut spawn_err: Option<ProtocolError> = None;
             for (idx, (task, bounds)) in tasks.into_iter().zip(canon_bounds_list).enumerate() {
