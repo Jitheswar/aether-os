@@ -1,0 +1,35 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aether-proto",
+    "crates/aether-sandbox",
+    "crates/aether-kernel",
+    "crates/aetherd",
+    "crates/aether-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+aether-proto = { path = "crates/aether-proto" }
+aether-sandbox = { path = "crates/aether-sandbox" }
+aether-kernel = { path = "crates/aether-kernel" }
+aetherd = { path = "crates/aetherd" }
+
+tokio = { version = "1.55.1" }
+tokio-util = { version = "0.7.20" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.158"
+thiserror = "2.0.28"
+uuid = { version = "1.30.1", features = ["v4", "serde"] }
+sha2 = "0.10"
+hex = "0.4.3"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+clap = { version = "4.6.10", features = ["derive"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["json", "rustls"] }
+libc = "0.2.192"
+tempfile = "3.27.0"
