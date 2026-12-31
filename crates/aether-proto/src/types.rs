@@ -2,7 +2,43 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
+
+/// Safe-Rust wrapper for write-only secrets whose `Debug` output is redacted
+/// and whose buffer is cleared on drop (no `Display` implementation).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        self.0.clear();
+    }
+}
 
 pub fn default_net_allowed_methods() -> Vec<HttpMethod> {
     vec![HttpMethod::Get, HttpMethod::Head]
@@ -136,6 +172,7 @@ pub enum ErrorCode {
     SandboxUnavailable,
     BudgetPreempted,
     AgentNotReady,
+    RateLimited,
     Internal,
 }
 
@@ -371,6 +408,8 @@ pub struct SwarmTaskSpec {
     pub path_bounds: Option<Vec<PathBuf>>,
     pub recall_query: Option<String>,
     pub recall_k: Option<usize>,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +485,8 @@ pub enum CapabilityScope {
     },
     Infer {
         max_tokens_per_turn: u32,
+        #[serde(default)]
+        allowed_models: Vec<String>,
     },
     Net {
         allowed_hosts: Vec<String>,
@@ -467,6 +508,13 @@ pub enum CapabilityScope {
         swarm_id: SwarmId,
         can_read: bool,
         can_post: bool,
+    },
+    SecretUse {
+        secret_name: String,
+        allowed_hosts: Vec<String>,
+        header_name: String,
+        #[serde(default)]
+        scheme_prefix: Option<String>,
     },
 }
 
@@ -508,6 +556,54 @@ pub struct AuditCheckpointRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretMetadata {
+    pub name: String,
+    pub sha256_fingerprint: String,
+    pub byte_len: usize,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderProfileInfo {
+    pub name: String,
+    pub kind: String,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub is_default: bool,
+    pub circuit_open: bool,
+    pub fallback_provider: Option<String>,
+    pub fallback_model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderHealth {
+    pub name: String,
+    pub kind: String,
+    pub circuit_open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneSkippedAgent {
+    pub agent_id: AgentId,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentPruneResult {
+    pub dry_run: bool,
+    pub pruned_agents: Vec<AgentId>,
+    pub skipped_agents: Vec<PruneSkippedAgent>,
+    pub deleted_caps: usize,
+    pub deleted_pages: usize,
+    pub deleted_checkpoints: usize,
+    pub deleted_approvals: usize,
+    pub deleted_triggers: usize,
+    #[serde(default)]
+    pub deleted_swarm_members: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
     pub healthy: bool,
     pub version: String,
@@ -518,6 +614,8 @@ pub struct HealthReport {
     pub clock_rollback_detected: bool,
     pub inference_circuit_open: bool,
     pub sandbox: SandboxCapabilities,
+    #[serde(default)]
+    pub provider_circuits: Vec<ProviderHealth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -578,6 +676,20 @@ pub struct MetricsSnapshot {
     pub trigger_skips_total: u64,
     #[serde(default)]
     pub trigger_auto_pauses_total: u64,
+    #[serde(default)]
+    pub secrets_stored: u64,
+    #[serde(default)]
+    pub secret_injections_total: u64,
+    #[serde(default)]
+    pub secret_denials_total: u64,
+    #[serde(default)]
+    pub rate_limit_denials_total: u64,
+    #[serde(default)]
+    pub provider_fallbacks_total: u64,
+    #[serde(default)]
+    pub budget_topups_total: u64,
+    #[serde(default)]
+    pub agents_pruned_total: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,6 +706,8 @@ pub struct AgentInfo {
     pub current_turn: u64,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -607,6 +721,8 @@ pub struct CapabilityRecord {
     pub created_at_ms: i64,
     #[serde(default)]
     pub require_approval: bool,
+    #[serde(default)]
+    pub max_calls_per_minute: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,6 +831,7 @@ mod tests {
             },
             CapabilityScope::Infer {
                 max_tokens_per_turn: 512,
+                allowed_models: vec!["fast-1".into(), "smart-1".into()],
             },
             CapabilityScope::Net {
                 allowed_hosts: vec!["api.example.com".into()],
@@ -735,6 +852,12 @@ mod tests {
                 swarm_id: SwarmId::new(),
                 can_read: true,
                 can_post: true,
+            },
+            CapabilityScope::SecretUse {
+                secret_name: "api_tok".into(),
+                allowed_hosts: vec!["api.example.com".into()],
+                header_name: "Authorization".into(),
+                scheme_prefix: Some("Bearer".into()),
             },
         ];
 
@@ -797,13 +920,14 @@ mod tests {
 
     #[test]
     fn roundtrip_v1_structs_and_legacy_defaults() {
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
         assert!(is_supported_protocol_version(1));
         assert!(is_supported_protocol_version(2));
         assert!(is_supported_protocol_version(3));
         assert!(is_supported_protocol_version(4));
+        assert!(is_supported_protocol_version(5));
         assert!(!is_supported_protocol_version(0));
-        assert!(!is_supported_protocol_version(5));
+        assert!(!is_supported_protocol_version(6));
 
         // Legacy v1.0 Net scope without `allowed_methods` defaults to [Get, Head].
         let legacy_net = r#"{
@@ -878,6 +1002,7 @@ mod tests {
                 cgroup_v2_available: true,
                 cgroup_v2_enforced: true,
             },
+            provider_circuits: vec![],
         };
         assert_eq!(
             health,
@@ -922,6 +1047,13 @@ mod tests {
         assert_eq!(lm.trigger_fires_total, 0);
         assert_eq!(lm.trigger_skips_total, 0);
         assert_eq!(lm.trigger_auto_pauses_total, 0);
+        assert_eq!(lm.secrets_stored, 0);
+        assert_eq!(lm.secret_injections_total, 0);
+        assert_eq!(lm.secret_denials_total, 0);
+        assert_eq!(lm.rate_limit_denials_total, 0);
+        assert_eq!(lm.provider_fallbacks_total, 0);
+        assert_eq!(lm.budget_topups_total, 0);
+        assert_eq!(lm.agents_pruned_total, 0);
 
         let metrics = MetricsSnapshot {
             uptime_ms: 500,
@@ -963,6 +1095,13 @@ mod tests {
             trigger_fires_total: 5,
             trigger_skips_total: 1,
             trigger_auto_pauses_total: 0,
+            secrets_stored: 1,
+            secret_injections_total: 2,
+            secret_denials_total: 3,
+            rate_limit_denials_total: 4,
+            provider_fallbacks_total: 5,
+            budget_topups_total: 6,
+            agents_pruned_total: 7,
         };
         assert_eq!(
             metrics,
@@ -1142,5 +1281,162 @@ mod tests {
                 serde_json::from_str(&serde_json::to_string(&trig).unwrap()).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn roundtrip_v4_types_secret_string_redaction_and_legacy_defaults() {
+        let secret = SecretString::new("sk_live_supersecret_value");
+        assert_eq!(format!("{secret:?}"), "[REDACTED]");
+        assert_eq!(secret.as_str(), "sk_live_supersecret_value");
+        assert_eq!(secret.len(), "sk_live_supersecret_value".len());
+        assert!(!secret.is_empty());
+        let json = serde_json::to_string(&secret).unwrap();
+        assert_eq!(json, "\"sk_live_supersecret_value\"");
+        let back: SecretString = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, secret);
+        assert!(SecretString::new("").is_empty());
+
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::RateLimited).unwrap(),
+            "\"RateLimited\""
+        );
+
+        // Legacy v3 CapabilityRecord omitting max_calls_per_minute and Infer.allowed_models.
+        let legacy_cap = serde_json::json!({
+            "cap_id": CapId::new(),
+            "owner_agent_id": AgentId::new(),
+            "parent_cap_id": null,
+            "scope": { "Infer": { "max_tokens_per_turn": 128 } },
+            "expires_at_ms": 1000,
+            "revoked": false,
+            "created_at_ms": 100,
+            "require_approval": false
+        });
+        let cap: CapabilityRecord = serde_json::from_value(legacy_cap).unwrap();
+        assert_eq!(cap.max_calls_per_minute, None);
+        assert_eq!(
+            cap.scope,
+            CapabilityScope::Infer {
+                max_tokens_per_turn: 128,
+                allowed_models: vec![],
+            }
+        );
+
+        // Legacy SecretUse omitting scheme_prefix defaults to None.
+        let legacy_secret_use = serde_json::json!({
+            "SecretUse": {
+                "secret_name": "api_tok",
+                "allowed_hosts": ["api.example.com"],
+                "header_name": "X-API-Key"
+            }
+        });
+        let su: CapabilityScope = serde_json::from_value(legacy_secret_use).unwrap();
+        assert_eq!(
+            su,
+            CapabilityScope::SecretUse {
+                secret_name: "api_tok".into(),
+                allowed_hosts: vec!["api.example.com".into()],
+                header_name: "X-API-Key".into(),
+                scheme_prefix: None,
+            }
+        );
+
+        // Legacy AgentInfo omitting model defaults to None.
+        let legacy_agent = serde_json::json!({
+            "agent_id": AgentId::new(),
+            "name": "ele",
+            "role": "Elephant",
+            "parent_id": null,
+            "state": "Ready",
+            "priority": 128,
+            "token_budget_total": 100,
+            "token_budget_used": 0,
+            "max_context_tokens": 1024,
+            "current_turn": 0,
+            "created_at_ms": 1,
+            "updated_at_ms": 1
+        });
+        let agent: AgentInfo = serde_json::from_value(legacy_agent).unwrap();
+        assert_eq!(agent.model, None);
+
+        // Legacy SwarmTaskSpec omitting model defaults to None.
+        let legacy_task = serde_json::json!({
+            "name": "w1",
+            "system_prompt": "sys",
+            "prompt": "go",
+            "token_budget": 100,
+            "max_steps": 4,
+            "path_bounds": null,
+            "recall_query": null,
+            "recall_k": null
+        });
+        let task: SwarmTaskSpec = serde_json::from_value(legacy_task).unwrap();
+        assert_eq!(task.model, None);
+
+        // Legacy HealthReport omitting provider_circuits defaults to empty vec.
+        let legacy_health = serde_json::json!({
+            "healthy": true,
+            "version": "3.0.0",
+            "uptime_ms": 1,
+            "state_db_ok": true,
+            "audit_db_ok": true,
+            "semfs_db_ok": true,
+            "clock_rollback_detected": false,
+            "inference_circuit_open": false,
+            "sandbox": SandboxCapabilities::default()
+        });
+        let health: HealthReport = serde_json::from_value(legacy_health).unwrap();
+        assert!(health.provider_circuits.is_empty());
+
+        // Legacy AgentPruneResult omitting deleted_swarm_members defaults to 0.
+        let legacy_prune = serde_json::json!({
+            "dry_run": true,
+            "pruned_agents": [AgentId::new()],
+            "skipped_agents": [{ "agent_id": AgentId::new(), "reason": "swarm_posts" }],
+            "deleted_caps": 1,
+            "deleted_pages": 2,
+            "deleted_checkpoints": 0,
+            "deleted_approvals": 0,
+            "deleted_triggers": 0
+        });
+        let prune: AgentPruneResult = serde_json::from_value(legacy_prune).unwrap();
+        assert_eq!(prune.deleted_swarm_members, 0);
+
+        let meta = SecretMetadata {
+            name: "api_tok".into(),
+            sha256_fingerprint: "deadbeef".into(),
+            byte_len: 16,
+            created_at_ms: 10,
+            updated_at_ms: 20,
+        };
+        assert_eq!(
+            meta,
+            serde_json::from_str(&serde_json::to_string(&meta).unwrap()).unwrap()
+        );
+
+        let prof = ProviderProfileInfo {
+            name: "primary".into(),
+            kind: "openai".into(),
+            default_model: "smart-1".into(),
+            models: vec!["smart-1".into()],
+            is_default: true,
+            circuit_open: false,
+            fallback_provider: Some("backup".into()),
+            fallback_model: Some("fast-1".into()),
+        };
+        assert_eq!(
+            prof,
+            serde_json::from_str(&serde_json::to_string(&prof).unwrap()).unwrap()
+        );
+
+        let ph = ProviderHealth {
+            name: "primary".into(),
+            kind: "openai".into(),
+            circuit_open: true,
+        };
+        assert_eq!(
+            ph,
+            serde_json::from_str(&serde_json::to_string(&ph).unwrap()).unwrap()
+        );
     }
 }

@@ -815,6 +815,16 @@ impl VcmManager {
         }
     }
 
+    pub fn remove_agents(&mut self, agent_ids: &[AgentId]) -> usize {
+        let mut removed = 0usize;
+        for aid in agent_ids {
+            if self.agents.remove(aid).is_some() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     pub fn set_current_turn(&mut self, agent_id: AgentId, turn: u64) {
         if let Some(state) = self.agents.get_mut(&agent_id) {
             state.current_turn = turn;

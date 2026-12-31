@@ -2,6 +2,7 @@ pub mod cap;
 pub mod infer;
 pub mod ipc;
 pub mod sched;
+pub mod secret;
 pub mod swarm;
 pub mod trigger;
 pub mod vcm;
@@ -12,9 +13,10 @@ use aether_proto::{
     SwarmMemberInfo, SwarmPostView, TriggerId, VcmInspectInfo, VcmPageInfo,
 };
 use cap::{
-    attenuate_goldfish_readonly, is_goldfish_allowed_scope, scope_dir_paths, scope_is_subset,
-    scope_matches_path_bounds, validate_abs_path, validate_scope_structure, validate_ttl_secs,
-    CapabilityTable, ResolvedToolCap, DEFAULT_TTL_SECS,
+    attenuate_goldfish_readonly, is_goldfish_allowed_scope, rate_limit_is_subset, scope_dir_paths,
+    scope_is_subset, scope_matches_path_bounds, tightest_rate_limit, validate_abs_path,
+    validate_model_name, validate_rate_limit, validate_scope_structure, validate_ttl_secs,
+    CapabilityTable, ResolvedSecretUse, ResolvedToolCap, DEFAULT_TTL_SECS,
 };
 use infer::InferenceMessage;
 use ipc::KernelEventBus;
@@ -96,6 +98,18 @@ pub enum KernelError {
     TriggerNotFound(TriggerId),
     #[error("max triggers limit reached ({0})")]
     MaxTriggersReached(usize),
+    #[error("secret not found: {0}")]
+    SecretNotFound(String),
+    #[error("max secrets limit reached ({0})")]
+    MaxSecretsReached(usize),
+    #[error("rate limit exceeded for capability {cap_id} ({limit} calls per {window_ms}ms)")]
+    RateLimited {
+        cap_id: CapId,
+        limit: u32,
+        window_ms: i64,
+    },
+    #[error("inference unavailable: {0}")]
+    InferenceUnavailable(String),
 }
 
 impl KernelError {
@@ -111,14 +125,16 @@ impl KernelError {
             | KernelError::MaxSwarmPostsReached { .. }
             | KernelError::MaxCheckpointsReached(_)
             | KernelError::MaxPendingApprovalsReached(_)
-            | KernelError::MaxTriggersReached(_) => ErrorCode::InvalidRequest,
+            | KernelError::MaxTriggersReached(_)
+            | KernelError::MaxSecretsReached(_) => ErrorCode::InvalidRequest,
             KernelError::AgentNotFound(_)
             | KernelError::CapNotFound(_)
             | KernelError::PageNotFound(_)
             | KernelError::SwarmNotFound(_)
             | KernelError::CheckpointNotFound(_)
             | KernelError::ApprovalNotFound(_)
-            | KernelError::TriggerNotFound(_) => ErrorCode::NotFound,
+            | KernelError::TriggerNotFound(_)
+            | KernelError::SecretNotFound(_) => ErrorCode::NotFound,
             KernelError::CapabilityDenied(_) | KernelError::CapabilityExpired(_) => {
                 ErrorCode::CapabilityDenied
             }
@@ -129,7 +145,9 @@ impl KernelError {
             KernelError::AgentNotReady { .. }
             | KernelError::InvalidTransition { .. }
             | KernelError::MaxAgentsReached(_) => ErrorCode::AgentNotReady,
+            KernelError::RateLimited { .. } => ErrorCode::RateLimited,
             KernelError::InferenceFailed(_)
+            | KernelError::InferenceUnavailable(_)
             | KernelError::CassetteMiss { .. }
             | KernelError::Storage(_) => ErrorCode::Internal,
         }
@@ -150,6 +168,8 @@ pub struct SpawnAgentParams {
     pub path_bounds: Option<Vec<PathBuf>>,
     pub ttl_secs: Option<u64>,
     pub require_approval: bool,
+    pub model: Option<String>,
+    pub max_calls_per_minute: Option<u32>,
 }
 
 /// Validated spawn bundle ready for write-ahead persistence before `commit_spawn_agent`.
@@ -239,6 +259,10 @@ impl Kernel {
         }
         let ttl_secs = validate_ttl_secs(params.ttl_secs.unwrap_or(DEFAULT_TTL_SECS))?;
         let ttl_ms = (ttl_secs as i64).saturating_mul(1000);
+        if let Some(m) = params.model.as_deref() {
+            validate_model_name(m)?;
+        }
+        validate_rate_limit(params.max_calls_per_minute)?;
 
         for scope in &params.initial_scopes {
             self.validate_scope(scope)?;
@@ -278,6 +302,7 @@ impl Kernel {
                         revoked: false,
                         created_at_ms: now_ms,
                         require_approval: params.require_approval,
+                        max_calls_per_minute: params.max_calls_per_minute,
                     })
                     .collect()
             }
@@ -297,6 +322,21 @@ impl Kernel {
                         ));
                     }
                     let any_gated = covering.iter().any(|pc| pc.require_approval);
+                    let parent_tightest = covering.iter().fold(None, |acc, pc| {
+                        tightest_rate_limit(acc, pc.max_calls_per_minute)
+                    });
+                    let eff_rpm = match params.max_calls_per_minute {
+                        None => parent_tightest,
+                        Some(c) => {
+                            if !rate_limit_is_subset(Some(c), parent_tightest) {
+                                return Err(KernelError::AttenuationViolation(
+                                    "requested max_calls_per_minute exceeds covering parent capability limit"
+                                        .to_string(),
+                                ));
+                            }
+                            Some(c)
+                        }
+                    };
                     let parent_cap = covering
                         .iter()
                         .find(|pc| pc.require_approval)
@@ -311,6 +351,7 @@ impl Kernel {
                         revoked: false,
                         created_at_ms: now_ms,
                         require_approval: params.require_approval || any_gated,
+                        max_calls_per_minute: eff_rpm,
                     });
                 }
                 derived
@@ -323,24 +364,38 @@ impl Kernel {
             (AgentRole::Goldfish, Some(pid)) => {
                 if params.initial_scopes.is_empty() {
                     let parent_caps = self.cap.list_for_agent(pid);
-                    attenuate_goldfish_readonly(
+                    let mut derived = Vec::new();
+                    for d in attenuate_goldfish_readonly(
                         &parent_caps,
                         params.path_bounds.as_deref(),
                         ttl_ms,
                         now_ms,
-                    )
-                    .into_iter()
-                    .map(|d| CapabilityRecord {
-                        cap_id: CapId::new(),
-                        owner_agent_id: agent_id,
-                        parent_cap_id: Some(d.parent_cap_id),
-                        scope: d.scope,
-                        expires_at_ms: d.expires_at_ms,
-                        revoked: false,
-                        created_at_ms: now_ms,
-                        require_approval: params.require_approval || d.require_approval,
-                    })
-                    .collect()
+                    ) {
+                        let eff_rpm = match params.max_calls_per_minute {
+                            None => d.max_calls_per_minute,
+                            Some(c) => {
+                                if !rate_limit_is_subset(Some(c), d.max_calls_per_minute) {
+                                    return Err(KernelError::AttenuationViolation(
+                                        "requested max_calls_per_minute exceeds derived parent capability limit"
+                                            .to_string(),
+                                    ));
+                                }
+                                Some(c)
+                            }
+                        };
+                        derived.push(CapabilityRecord {
+                            cap_id: CapId::new(),
+                            owner_agent_id: agent_id,
+                            parent_cap_id: Some(d.parent_cap_id),
+                            scope: d.scope,
+                            expires_at_ms: d.expires_at_ms,
+                            revoked: false,
+                            created_at_ms: now_ms,
+                            require_approval: params.require_approval || d.require_approval,
+                            max_calls_per_minute: eff_rpm,
+                        });
+                    }
+                    derived
                 } else {
                     let parent_active = self.cap.active_for_agent(pid, now_ms);
                     let ttl_deadline = now_ms.saturating_add(ttl_ms);
@@ -371,6 +426,21 @@ impl Kernel {
                             ));
                         }
                         let any_gated = covering.iter().any(|pc| pc.require_approval);
+                        let parent_tightest = covering.iter().fold(None, |acc, pc| {
+                            tightest_rate_limit(acc, pc.max_calls_per_minute)
+                        });
+                        let eff_rpm = match params.max_calls_per_minute {
+                            None => parent_tightest,
+                            Some(c) => {
+                                if !rate_limit_is_subset(Some(c), parent_tightest) {
+                                    return Err(KernelError::AttenuationViolation(
+                                        "requested max_calls_per_minute exceeds covering parent capability limit"
+                                            .to_string(),
+                                    ));
+                                }
+                                Some(c)
+                            }
+                        };
                         let parent_cap = covering
                             .iter()
                             .find(|pc| pc.require_approval)
@@ -385,6 +455,7 @@ impl Kernel {
                             revoked: false,
                             created_at_ms: now_ms,
                             require_approval: params.require_approval || any_gated,
+                            max_calls_per_minute: eff_rpm,
                         });
                     }
                     derived
@@ -405,6 +476,7 @@ impl Kernel {
             current_turn: 0,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
+            model: params.model,
         };
 
         Ok(PreparedSpawn {
@@ -458,6 +530,7 @@ impl Kernel {
         scope: CapabilityScope,
         ttl_secs: u64,
         require_approval: bool,
+        max_calls_per_minute: Option<u32>,
         now_ms: i64,
     ) -> Result<CapabilityRecord, KernelError> {
         let agent = self
@@ -471,6 +544,7 @@ impl Kernel {
             });
         }
         let ttl_secs = validate_ttl_secs(ttl_secs)?;
+        validate_rate_limit(max_calls_per_minute)?;
         self.validate_scope(&scope)?;
         if agent.role == AgentRole::Goldfish && !is_goldfish_allowed_scope(&scope) {
             return Err(KernelError::AttenuationViolation(
@@ -487,10 +561,12 @@ impl Kernel {
             revoked: false,
             created_at_ms: now_ms,
             require_approval,
+            max_calls_per_minute,
         })
     }
 
     /// Validates capability attenuation from an active parent capability without mutating `Kernel`.
+    #[allow(clippy::too_many_arguments)]
     pub fn prepare_attenuate_cap(
         &self,
         parent_cap_id: CapId,
@@ -498,6 +574,7 @@ impl Kernel {
         scope: CapabilityScope,
         ttl_secs: u64,
         require_approval: bool,
+        max_calls_per_minute: Option<u32>,
         now_ms: i64,
     ) -> Result<CapabilityRecord, KernelError> {
         let target = self
@@ -512,6 +589,7 @@ impl Kernel {
         }
         let parent = self.cap.get_active(parent_cap_id, now_ms)?;
         let ttl_secs = validate_ttl_secs(ttl_secs)?;
+        validate_rate_limit(max_calls_per_minute)?;
         self.validate_scope(&scope)?;
         if target.role == AgentRole::Goldfish && !is_goldfish_allowed_scope(&scope) {
             return Err(KernelError::AttenuationViolation(
@@ -530,6 +608,12 @@ impl Kernel {
                     .to_string(),
             ));
         }
+        if !rate_limit_is_subset(max_calls_per_minute, parent.max_calls_per_minute) {
+            return Err(KernelError::AttenuationViolation(
+                "cannot weaken max_calls_per_minute when attenuating a rate-limited parent capability"
+                    .to_string(),
+            ));
+        }
         let ttl_deadline = now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000));
         Ok(CapabilityRecord {
             cap_id: CapId::new(),
@@ -540,6 +624,7 @@ impl Kernel {
             revoked: false,
             created_at_ms: now_ms,
             require_approval,
+            max_calls_per_minute,
         })
     }
 
@@ -572,13 +657,22 @@ impl Kernel {
         scope: CapabilityScope,
         ttl_secs: u64,
         require_approval: bool,
+        max_calls_per_minute: Option<u32>,
         now_ms: i64,
     ) -> Result<CapabilityRecord, KernelError> {
-        let record = self.prepare_grant_cap(agent_id, scope, ttl_secs, require_approval, now_ms)?;
+        let record = self.prepare_grant_cap(
+            agent_id,
+            scope,
+            ttl_secs,
+            require_approval,
+            max_calls_per_minute,
+            now_ms,
+        )?;
         self.commit_cap(record.clone(), now_ms)?;
         Ok(record)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn attenuate_cap(
         &mut self,
         parent_cap_id: CapId,
@@ -586,6 +680,7 @@ impl Kernel {
         scope: CapabilityScope,
         ttl_secs: u64,
         require_approval: bool,
+        max_calls_per_minute: Option<u32>,
         now_ms: i64,
     ) -> Result<CapabilityRecord, KernelError> {
         let record = self.prepare_attenuate_cap(
@@ -594,6 +689,7 @@ impl Kernel {
             scope,
             ttl_secs,
             require_approval,
+            max_calls_per_minute,
             now_ms,
         )?;
         self.commit_cap(record.clone(), now_ms)?;
@@ -703,6 +799,52 @@ impl Kernel {
             tokens.push(tok);
         }
         Ok((resolved, record, tokens))
+    }
+
+    pub fn resolve_infer_cap_for_model(
+        &self,
+        agent_id: AgentId,
+        requested_model: &str,
+        now_ms: i64,
+    ) -> Result<(ResolvedToolCap, CapabilityRecord, Vec<CancellationToken>), KernelError> {
+        if self.sched.get(agent_id).is_none() {
+            return Err(KernelError::AgentNotFound(agent_id));
+        }
+        let resolved = self
+            .cap
+            .resolve_infer_cap_for_model(agent_id, requested_model, now_ms)?;
+        let record = self.cap.get_active(resolved.cap_id, now_ms)?.clone();
+        let mut tokens = Vec::with_capacity(resolved.watched_cap_ids.len());
+        for &cid in &resolved.watched_cap_ids {
+            let tok = self
+                .cap
+                .token_for(cid)
+                .ok_or(KernelError::CapNotFound(cid))?;
+            tokens.push(tok);
+        }
+        Ok((resolved, record, tokens))
+    }
+
+    pub fn resolve_secret_use_caps(
+        &self,
+        agent_id: AgentId,
+        secret_name: &str,
+        host: &str,
+        now_ms: i64,
+    ) -> Result<(ResolvedSecretUse, Vec<CancellationToken>), KernelError> {
+        if self.sched.get(agent_id).is_none() {
+            return Err(KernelError::AgentNotFound(agent_id));
+        }
+        self.cap
+            .resolve_secret_use_caps(agent_id, secret_name, host, now_ms)
+    }
+
+    pub fn check_and_record_rate_limits(
+        &mut self,
+        cap_ids: &[CapId],
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        self.cap.check_and_record_rate_limits(cap_ids, now_ms)
     }
 
     pub fn start_turn(
@@ -898,6 +1040,53 @@ impl Kernel {
             now_ms,
         );
         Ok(info)
+    }
+
+    pub fn top_up_budget(
+        &mut self,
+        agent_id: AgentId,
+        add_tokens: u64,
+        resume_if_preempted: bool,
+        now_ms: i64,
+    ) -> Result<(AgentInfo, bool), KernelError> {
+        let (info, resumed) =
+            self.sched
+                .top_up_budget(agent_id, add_tokens, resume_if_preempted, now_ms)?;
+        self.ipc.publish(
+            "AgentBudgetToppedUp",
+            Some(agent_id),
+            serde_json::json!({
+                "added_tokens": add_tokens,
+                "new_total": info.token_budget_total,
+                "resumed": resumed,
+            }),
+            now_ms,
+        );
+        Ok((info, resumed))
+    }
+
+    /// Removes pruned `Terminated` agents from all in-memory kernel subsystems and emits `AgentsPruned`.
+    pub fn prune_agents(&mut self, agent_ids: &[AgentId], now_ms: i64) {
+        if agent_ids.is_empty() {
+            return;
+        }
+        let pruned_count = self.sched.remove_terminated_agents(agent_ids);
+        let removed_caps = self.cap.remove_caps_for_agents(agent_ids);
+        let removed_vcm = self.vcm.remove_agents(agent_ids);
+        let removed_swarm_members = self.swarm.prune_agents(agent_ids);
+        if pruned_count > 0 {
+            self.ipc.publish(
+                "AgentsPruned",
+                None,
+                serde_json::json!({
+                    "pruned_count": pruned_count,
+                    "removed_caps": removed_caps,
+                    "removed_vcm": removed_vcm,
+                    "removed_swarm_members": removed_swarm_members,
+                }),
+                now_ms,
+            );
+        }
     }
 
     pub fn increment_turn(&mut self, agent_id: AgentId, now_ms: i64) -> Result<u64, KernelError> {
@@ -1156,6 +1345,7 @@ impl Kernel {
             revoked: false,
             created_at_ms: now_ms,
             require_approval: false,
+            max_calls_per_minute: None,
         };
         Ok((info, member, coord_cap))
     }
@@ -1334,6 +1524,8 @@ mod tests {
             path_bounds,
             ttl_secs: Some(3600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         }
     }
 
@@ -1422,6 +1614,7 @@ mod tests {
                         },
                         CapabilityScope::Infer {
                             max_tokens_per_turn: 512,
+                            allowed_models: vec![],
                         },
                     ],
                     None,
@@ -1515,6 +1708,7 @@ mod tests {
                 },
                 60,
                 false,
+                None,
                 now + 5
             ),
             Err(KernelError::AttenuationViolation(_))
@@ -1614,6 +1808,7 @@ mod tests {
                 },
                 60,
                 false,
+                None,
                 3_601_000
             ),
             Err(KernelError::CapabilityExpired(_))
@@ -1630,6 +1825,7 @@ mod tests {
                 },
                 60,
                 false,
+                None,
                 1_002
             ),
             Err(KernelError::CapabilityRevoked(_))
@@ -1665,6 +1861,7 @@ mod tests {
                 },
                 60,
                 false,
+                None,
                 now + 1
             ),
             Err(KernelError::AttenuationViolation(_))
@@ -1680,6 +1877,7 @@ mod tests {
                 },
                 60,
                 true,
+                None,
                 now + 2,
             )
             .unwrap();
@@ -1694,6 +1892,7 @@ mod tests {
                 },
                 60,
                 false,
+                None,
                 now + 3,
             )
             .unwrap();
@@ -1763,6 +1962,7 @@ mod tests {
             current_turn: 3,
             created_at_ms: 1,
             updated_at_ms: 1,
+            model: None,
         };
         let z0 = VcmManager::prepare_zone0(aid, "sys".into(), 1024, 1).unwrap();
         let mut pages = HashMap::new();
@@ -1812,6 +2012,7 @@ mod tests {
                 },
                 60,
                 false,
+                None,
                 now + 4
             ),
             Err(KernelError::AgentNotReady {
@@ -1821,5 +2022,160 @@ mod tests {
         ));
         // Sanity check ele still has its cap.
         assert_eq!(kernel.list_caps(Some(ele.agent_id)).len(), 1);
+    }
+
+    #[test]
+    fn v4_kernel_error_codes_secret_use_rate_limits_topup_and_prune() {
+        assert_eq!(
+            KernelError::SecretNotFound("s".into()).to_error_code(),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            KernelError::MaxSecretsReached(64).to_error_code(),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            KernelError::RateLimited {
+                cap_id: CapId::new(),
+                limit: 2,
+                window_ms: 60_000,
+            }
+            .to_error_code(),
+            ErrorCode::RateLimited
+        );
+        assert_eq!(
+            KernelError::InferenceUnavailable("down".into()).to_error_code(),
+            ErrorCode::Internal
+        );
+
+        let mut kernel = Kernel::new(vec![PathBuf::from("/tmp/state")]);
+        let now = 1_000;
+        let mut spawn = mk_spawn(
+            "root",
+            AgentRole::Elephant,
+            None,
+            100,
+            vec![
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws"),
+                },
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                    allowed_models: vec!["fast-1".into()],
+                },
+                CapabilityScope::SecretUse {
+                    secret_name: "api_tok".into(),
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    header_name: "Authorization".into(),
+                    scheme_prefix: Some("Bearer".into()),
+                },
+            ],
+            None,
+        );
+        spawn.model = Some("fast-1".into());
+        spawn.max_calls_per_minute = Some(2);
+        let (ele, ele_caps) = kernel.spawn_agent(spawn, now).unwrap();
+        assert_eq!(ele.model.as_deref(), Some("fast-1"));
+        assert!(ele_caps.iter().all(|c| c.max_calls_per_minute == Some(2)));
+
+        let fs_cap = ele_caps
+            .iter()
+            .find(|c| matches!(c.scope, CapabilityScope::FsRead { .. }))
+            .unwrap();
+        // Weakening max_calls_per_minute fails closed.
+        assert!(matches!(
+            kernel.attenuate_cap(
+                fs_cap.cap_id,
+                ele.agent_id,
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws/sub"),
+                },
+                60,
+                false,
+                None,
+                now + 1
+            ),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+        assert!(matches!(
+            kernel.attenuate_cap(
+                fs_cap.cap_id,
+                ele.agent_id,
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws/sub"),
+                },
+                60,
+                false,
+                Some(5),
+                now + 1
+            ),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+
+        // Child Goldfish requesting wider rpm fails closed; None inherits parent rpm (2) and strips SecretUse.
+        let mut gf_bad = mk_spawn(
+            "gf-bad",
+            AgentRole::Goldfish,
+            Some(ele.agent_id),
+            10,
+            vec![],
+            None,
+        );
+        gf_bad.max_calls_per_minute = Some(5);
+        assert!(matches!(
+            kernel.spawn_agent(gf_bad, now + 2),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+
+        let (gf, gf_caps) = kernel
+            .spawn_agent(
+                mk_spawn(
+                    "gf",
+                    AgentRole::Goldfish,
+                    Some(ele.agent_id),
+                    10,
+                    vec![],
+                    None,
+                ),
+                now + 3,
+            )
+            .unwrap();
+        assert!(gf_caps.iter().all(|c| c.max_calls_per_minute == Some(2)));
+        assert!(gf_caps
+            .iter()
+            .all(|c| !matches!(c.scope, CapabilityScope::SecretUse { .. })));
+
+        // Top-up revival emits AgentBudgetToppedUp.
+        kernel.start_turn(ele.agent_id, now + 4).unwrap();
+        kernel.mark_preempted(ele.agent_id, now + 5).unwrap();
+        let (topped, resumed) = kernel
+            .top_up_budget(ele.agent_id, 200, true, now + 6)
+            .unwrap();
+        assert!(resumed);
+        assert_eq!(topped.state, AgentState::Ready);
+        let (evs, _) = kernel.events_after(0, 50);
+        assert!(evs.iter().any(|e| e.kind == "AgentBudgetToppedUp"));
+
+        // Swarm join + kill + prune cleans all RAM subsystems including SwarmManager.
+        let (sw, cm, ccap) = kernel
+            .prepare_swarm_create("s", ele.agent_id, None, None, 600, now + 7)
+            .unwrap();
+        let sid = sw.swarm_id;
+        kernel.commit_swarm_create(sw, cm, ccap, now + 7);
+        let gm = kernel
+            .prepare_swarm_join(sid, gf.agent_id, Some("worker"), now + 8)
+            .unwrap();
+        kernel.commit_swarm_join(gm, now + 8);
+        kernel.kill_agent(gf.agent_id, now + 9).unwrap();
+        kernel.prune_agents(&[gf.agent_id], now + 10);
+        assert!(kernel.get_agent(gf.agent_id).is_none());
+        assert!(kernel.list_caps(Some(gf.agent_id)).is_empty());
+        assert!(kernel.inspect_vcm(gf.agent_id).is_err());
+        assert!(kernel
+            .swarm_members(sid)
+            .iter()
+            .all(|m| m.agent_id != gf.agent_id));
+        let (evs2, _) = kernel.events_after(0, 50);
+        assert!(evs2.iter().any(|e| e.kind == "AgentsPruned"));
     }
 }

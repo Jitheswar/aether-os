@@ -1,9 +1,10 @@
 use crate::types::{
-    default_legacy_protocol_version, is_supported_protocol_version, AgentId, AgentInfo, AgentRole,
-    ApprovalDecision, ApprovalId, ApprovalStatus, AskOutcome, AuditCheckpointRecord,
-    AuditEntryView, AuditVerifyResult, BackupManifest, BackupVerifyResult, CapId, CapabilityRecord,
-    CapabilityScope, CheckpointId, CheckpointInfo, DaemonStatus, ErrorCode, HealthReport,
-    HttpMethod, KernelEvent, MetricsSnapshot, PageId, PendingApprovalRecord, SemFsHit, SwarmId,
+    default_legacy_protocol_version, is_supported_protocol_version, AgentId, AgentInfo,
+    AgentPruneResult, AgentRole, ApprovalDecision, ApprovalId, ApprovalStatus, AskOutcome,
+    AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupManifest, BackupVerifyResult,
+    CapId, CapabilityRecord, CapabilityScope, CheckpointId, CheckpointInfo, DaemonStatus,
+    ErrorCode, HealthReport, HttpMethod, KernelEvent, MetricsSnapshot, PageId,
+    PendingApprovalRecord, ProviderProfileInfo, SecretMetadata, SecretString, SemFsHit, SwarmId,
     SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmTaskSpec, SwarmWorkerResult, TriggerId,
     TriggerInfo, TriggerKind, VcmCompactResult, VcmInspectInfo, VcmPageInfo, PROTOCOL_VERSION,
 };
@@ -130,6 +131,10 @@ pub enum SyscallRequest {
         ttl_secs: Option<u64>,
         #[serde(default)]
         require_approval: bool,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        max_calls_per_minute: Option<u32>,
     },
     ListAgents,
     InspectAgent {
@@ -150,6 +155,8 @@ pub enum SyscallRequest {
         max_steps: Option<u32>,
         recall_query: Option<String>,
         recall_k: Option<usize>,
+        #[serde(default)]
+        model: Option<String>,
     },
     CapGrant {
         agent_id: AgentId,
@@ -157,6 +164,8 @@ pub enum SyscallRequest {
         ttl_secs: Option<u64>,
         #[serde(default)]
         require_approval: bool,
+        #[serde(default)]
+        max_calls_per_minute: Option<u32>,
     },
     CapAttenuate {
         parent_cap_id: CapId,
@@ -165,6 +174,8 @@ pub enum SyscallRequest {
         ttl_secs: Option<u64>,
         #[serde(default)]
         require_approval: bool,
+        #[serde(default)]
+        max_calls_per_minute: Option<u32>,
     },
     CapRevoke {
         cap_id: CapId,
@@ -229,6 +240,8 @@ pub enum SyscallRequest {
         #[serde(default)]
         body_utf8: Option<String>,
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        auth_secret: Option<String>,
     },
     DelegateGoldfish {
         parent_agent_id: AgentId,
@@ -242,6 +255,8 @@ pub enum SyscallRequest {
         recall_query: Option<String>,
         recall_k: Option<usize>,
         ttl_secs: Option<u64>,
+        #[serde(default)]
+        model: Option<String>,
     },
     DaemonHealth,
     DaemonMetrics,
@@ -330,11 +345,17 @@ pub enum SyscallRequest {
         ttl_secs: Option<u64>,
         #[serde(default)]
         require_approval: bool,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        max_calls_per_minute: Option<u32>,
     },
     VcmCompact {
         agent_id: AgentId,
         preserve_recent_pages: Option<usize>,
         max_summary_tokens: Option<u32>,
+        #[serde(default)]
+        model: Option<String>,
     },
     ApprovalList {
         agent_id: Option<AgentId>,
@@ -363,6 +384,34 @@ pub enum SyscallRequest {
     },
     TriggerDelete {
         trigger_id: TriggerId,
+    },
+    SecretSet {
+        name: String,
+        value: SecretString,
+    },
+    SecretList,
+    SecretDelete {
+        name: String,
+    },
+    ProviderList,
+    AgentTopUpBudget {
+        agent_id: AgentId,
+        add_tokens: u64,
+        #[serde(default)]
+        resume_if_preempted: bool,
+    },
+    AuditQuery {
+        agent_id: Option<AgentId>,
+        event_type: Option<String>,
+        since_ms: Option<i64>,
+        until_ms: Option<i64>,
+        after_seq: Option<i64>,
+        limit: Option<usize>,
+    },
+    AgentPrune {
+        older_than_ms: Option<i64>,
+        #[serde(default)]
+        dry_run: bool,
     },
 }
 
@@ -506,6 +555,23 @@ pub enum ResponsePayload {
     TriggerDeleted {
         trigger_id: TriggerId,
     },
+    SecretStored(SecretMetadata),
+    SecretList(Vec<SecretMetadata>),
+    SecretDeleted {
+        name: String,
+    },
+    ProviderList(Vec<ProviderProfileInfo>),
+    AgentBudgetToppedUp {
+        agent: AgentInfo,
+        added_tokens: u64,
+        resumed: bool,
+    },
+    AuditQueryResult {
+        entries: Vec<AuditEntryView>,
+        truncated: bool,
+        last_seq: Option<i64>,
+    },
+    AgentsPruned(AgentPruneResult),
 }
 
 #[cfg(test)]
@@ -531,10 +597,13 @@ mod tests {
                 priority: Some(50),
                 initial_scopes: vec![CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec!["fast-1".into()],
                 }],
                 path_bounds: Some(vec![PathBuf::from("/tmp/ws")]),
                 ttl_secs: Some(600),
                 require_approval: false,
+                model: Some("fast-1".into()),
+                max_calls_per_minute: Some(60),
             },
             SyscallRequest::ListAgents,
             SyscallRequest::InspectAgent { agent_id: aid },
@@ -547,6 +616,7 @@ mod tests {
                 max_steps: Some(4),
                 recall_query: Some("notes".into()),
                 recall_k: Some(3),
+                model: Some("fast-1".into()),
             },
             SyscallRequest::CapGrant {
                 agent_id: aid,
@@ -555,6 +625,7 @@ mod tests {
                 },
                 ttl_secs: None,
                 require_approval: true,
+                max_calls_per_minute: Some(30),
             },
             SyscallRequest::CapAttenuate {
                 parent_cap_id: cid,
@@ -564,6 +635,7 @@ mod tests {
                 },
                 ttl_secs: Some(120),
                 require_approval: true,
+                max_calls_per_minute: Some(15),
             },
             SyscallRequest::CapRevoke { cap_id: cid },
             SyscallRequest::CapList {
@@ -619,6 +691,7 @@ mod tests {
                 headers: vec![("Accept".into(), "application/json".into())],
                 body_utf8: Some("{\"ok\":true}".into()),
                 timeout_ms: Some(5000),
+                auth_secret: Some("api_tok".into()),
             },
             SyscallRequest::DelegateGoldfish {
                 parent_agent_id: aid,
@@ -632,6 +705,7 @@ mod tests {
                 recall_query: Some("notes".into()),
                 recall_k: Some(3),
                 ttl_secs: Some(60),
+                model: Some("fast-1".into()),
             },
             SyscallRequest::DaemonHealth,
             SyscallRequest::DaemonMetrics,
@@ -696,6 +770,7 @@ mod tests {
                     path_bounds: None,
                     recall_query: None,
                     recall_k: None,
+                    model: Some("fast-1".into()),
                 }],
                 ttl_secs: Some(60),
             },
@@ -723,14 +798,18 @@ mod tests {
                 priority: Some(128),
                 initial_scopes: vec![CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec!["fast-1".into()],
                 }],
                 ttl_secs: Some(3600),
                 require_approval: true,
+                model: Some("fast-1".into()),
+                max_calls_per_minute: Some(60),
             },
             SyscallRequest::VcmCompact {
                 agent_id: aid,
                 preserve_recent_pages: Some(4),
                 max_summary_tokens: Some(128),
+                model: Some("fast-1".into()),
             },
             SyscallRequest::ApprovalList {
                 agent_id: Some(aid),
@@ -762,6 +841,32 @@ mod tests {
             },
             SyscallRequest::TriggerDelete {
                 trigger_id: TriggerId::new(),
+            },
+            SyscallRequest::SecretSet {
+                name: "api_tok".into(),
+                value: SecretString::new("sk_live_0123456789"),
+            },
+            SyscallRequest::SecretList,
+            SyscallRequest::SecretDelete {
+                name: "api_tok".into(),
+            },
+            SyscallRequest::ProviderList,
+            SyscallRequest::AgentTopUpBudget {
+                agent_id: aid,
+                add_tokens: 500,
+                resume_if_preempted: true,
+            },
+            SyscallRequest::AuditQuery {
+                agent_id: Some(aid),
+                event_type: Some("AgentSpawned".into()),
+                since_ms: Some(0),
+                until_ms: Some(10_000),
+                after_seq: Some(1),
+                limit: Some(50),
+            },
+            SyscallRequest::AgentPrune {
+                older_than_ms: Some(60_000),
+                dry_run: true,
             },
         ];
 
@@ -821,6 +926,7 @@ mod tests {
             current_turn: 0,
             created_at_ms: 0,
             updated_at_ms: 0,
+            model: None,
         };
         let ok = ResponsePayload::AgentUpdated(info);
         let back_ok: ResponsePayload =
@@ -857,6 +963,7 @@ mod tests {
                 clock_rollback_detected: false,
                 inference_circuit_open: false,
                 sandbox: crate::types::SandboxCapabilities::default(),
+                provider_circuits: vec![],
             }),
             ResponsePayload::Metrics(MetricsSnapshot {
                 uptime_ms: 10,
@@ -894,6 +1001,13 @@ mod tests {
                 trigger_fires_total: 0,
                 trigger_skips_total: 0,
                 trigger_auto_pauses_total: 0,
+                secrets_stored: 0,
+                secret_injections_total: 0,
+                secret_denials_total: 0,
+                rate_limit_denials_total: 0,
+                provider_fallbacks_total: 0,
+                budget_topups_total: 0,
+                agents_pruned_total: 0,
             }),
             ResponsePayload::BackupCompleted(BackupManifest {
                 aether_version: "1.0.0".into(),
@@ -942,6 +1056,7 @@ mod tests {
                     revoked: false,
                     created_at_ms: 1,
                     require_approval: false,
+                    max_calls_per_minute: None,
                 },
             },
             ResponsePayload::SwarmJoined(SwarmMemberInfo {
@@ -1043,6 +1158,7 @@ mod tests {
                     current_turn: 2,
                     created_at_ms: 1,
                     updated_at_ms: 2,
+                    model: None,
                 },
                 checkpoint_id: CheckpointId::new(),
                 deleted_pages: 4,
@@ -1063,6 +1179,7 @@ mod tests {
                     current_turn: 2,
                     created_at_ms: 3,
                     updated_at_ms: 3,
+                    model: None,
                 },
                 capabilities: vec![],
                 copied_pages: 5,
@@ -1136,6 +1253,62 @@ mod tests {
             ResponsePayload::TriggerDeleted {
                 trigger_id: TriggerId::new(),
             },
+            ResponsePayload::SecretStored(SecretMetadata {
+                name: "api_tok".into(),
+                sha256_fingerprint: "deadbeef".into(),
+                byte_len: 16,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            }),
+            ResponsePayload::SecretList(vec![]),
+            ResponsePayload::SecretDeleted {
+                name: "api_tok".into(),
+            },
+            ResponsePayload::ProviderList(vec![ProviderProfileInfo {
+                name: "default".into(),
+                kind: "deterministic".into(),
+                default_model: "det-1".into(),
+                models: vec!["det-1".into()],
+                is_default: true,
+                circuit_open: false,
+                fallback_provider: None,
+                fallback_model: None,
+            }]),
+            ResponsePayload::AgentBudgetToppedUp {
+                agent: AgentInfo {
+                    agent_id: AgentId::new(),
+                    name: "e".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: None,
+                    state: AgentState::Ready,
+                    priority: 128,
+                    token_budget_total: 600,
+                    token_budget_used: 100,
+                    max_context_tokens: 4096,
+                    current_turn: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                    model: Some("det-1".into()),
+                },
+                added_tokens: 500,
+                resumed: true,
+            },
+            ResponsePayload::AuditQueryResult {
+                entries: vec![],
+                truncated: false,
+                last_seq: None,
+            },
+            ResponsePayload::AgentsPruned(AgentPruneResult {
+                dry_run: false,
+                pruned_agents: vec![AgentId::new()],
+                skipped_agents: vec![],
+                deleted_caps: 1,
+                deleted_pages: 2,
+                deleted_checkpoints: 0,
+                deleted_approvals: 0,
+                deleted_triggers: 0,
+                deleted_swarm_members: 1,
+            }),
         ];
 
         for payload in payloads {
@@ -1218,8 +1391,8 @@ mod tests {
         let err = bad_header.into_request_envelope().unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest);
 
-        // Protocol versions 1..=4 are all accepted; 0 and 5 are rejected.
-        for v in 1u16..=4 {
+        // Protocol versions 1..=5 are all accepted; 0 and 6 are rejected.
+        for v in 1u16..=5 {
             let env_json = serde_json::json!({
                 "protocol_version": v,
                 "request_id": req_id,
@@ -1229,14 +1402,14 @@ mod tests {
             let env = header.into_request_envelope().unwrap();
             assert_eq!(env.protocol_version, v);
         }
-        let v5_json = serde_json::json!({
-            "protocol_version": 5,
+        let v6_json = serde_json::json!({
+            "protocol_version": 6,
             "request_id": req_id,
             "syscall": "Ping"
         });
-        let v5_header: RawRequestHeader = serde_json::from_value(v5_json).unwrap();
+        let v6_header: RawRequestHeader = serde_json::from_value(v6_json).unwrap();
         assert_eq!(
-            v5_header.into_request_envelope().unwrap_err().code,
+            v6_header.into_request_envelope().unwrap_err().code,
             ErrorCode::UnsupportedProtocolVersion
         );
 
@@ -1260,6 +1433,7 @@ mod tests {
             grant_env.syscall,
             SyscallRequest::CapGrant {
                 require_approval: false,
+                max_calls_per_minute: None,
                 ..
             }
         ));
@@ -1284,6 +1458,7 @@ mod tests {
             att_env.syscall,
             SyscallRequest::CapAttenuate {
                 require_approval: false,
+                max_calls_per_minute: None,
                 ..
             }
         ));
@@ -1314,6 +1489,107 @@ mod tests {
             spawn_env.syscall,
             SyscallRequest::SpawnAgent {
                 require_approval: false,
+                model: None,
+                max_calls_per_minute: None,
+                ..
+            }
+        ));
+
+        // SecretSet Debug representation must redact the secret value.
+        let secret_req = SyscallRequest::SecretSet {
+            name: "api_tok".into(),
+            value: SecretString::new("sk_live_0123456789abcdef"),
+        };
+        let dbg = format!("{secret_req:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("sk_live_0123456789abcdef"));
+
+        // Legacy v3 requests omitting v4 optional fields deserialize cleanly.
+        let legacy_ask = serde_json::json!({
+            "protocol_version": 4,
+            "request_id": req_id,
+            "syscall": {
+                "Ask": {
+                    "agent_id": AgentId::new(),
+                    "prompt": "hi",
+                    "max_steps": 2,
+                    "recall_query": null,
+                    "recall_k": null
+                }
+            }
+        });
+        let ask_env = serde_json::from_value::<RawRequestHeader>(legacy_ask)
+            .unwrap()
+            .into_request_envelope()
+            .unwrap();
+        assert!(matches!(
+            ask_env.syscall,
+            SyscallRequest::Ask { model: None, .. }
+        ));
+
+        let legacy_http = serde_json::json!({
+            "protocol_version": 4,
+            "request_id": req_id,
+            "syscall": {
+                "HttpFetch": {
+                    "agent_id": AgentId::new(),
+                    "cap_id": CapId::new(),
+                    "method": "Get",
+                    "url": "https://example.com/",
+                    "headers": [],
+                    "body_utf8": null,
+                    "timeout_ms": null
+                }
+            }
+        });
+        let http_env = serde_json::from_value::<RawRequestHeader>(legacy_http)
+            .unwrap()
+            .into_request_envelope()
+            .unwrap();
+        assert!(matches!(
+            http_env.syscall,
+            SyscallRequest::HttpFetch {
+                auth_secret: None,
+                ..
+            }
+        ));
+
+        let legacy_prune = serde_json::json!({
+            "protocol_version": 5,
+            "request_id": req_id,
+            "syscall": {
+                "AgentPrune": {
+                    "older_than_ms": null
+                }
+            }
+        });
+        let prune_env = serde_json::from_value::<RawRequestHeader>(legacy_prune)
+            .unwrap()
+            .into_request_envelope()
+            .unwrap();
+        assert!(matches!(
+            prune_env.syscall,
+            SyscallRequest::AgentPrune { dry_run: false, .. }
+        ));
+
+        let legacy_topup = serde_json::json!({
+            "protocol_version": 5,
+            "request_id": req_id,
+            "syscall": {
+                "AgentTopUpBudget": {
+                    "agent_id": AgentId::new(),
+                    "add_tokens": 100
+                }
+            }
+        });
+        let topup_env = serde_json::from_value::<RawRequestHeader>(legacy_topup)
+            .unwrap()
+            .into_request_envelope()
+            .unwrap();
+        assert!(matches!(
+            topup_env.syscall,
+            SyscallRequest::AgentTopUpBudget {
+                resume_if_preempted: false,
                 ..
             }
         ));

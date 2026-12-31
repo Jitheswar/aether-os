@@ -555,6 +555,89 @@ impl Scheduler {
         }
     }
 
+    /// Monotonically increases `token_budget_total` for a quiescent root `Elephant`,
+    /// optionally reviving `Preempted -> Ready` with a refreshed `turn_token`.
+    pub fn top_up_budget(
+        &mut self,
+        agent_id: AgentId,
+        add_tokens: u64,
+        resume_if_preempted: bool,
+        now_ms: i64,
+    ) -> Result<(AgentInfo, bool), KernelError> {
+        if add_tokens == 0 {
+            return Err(KernelError::InvalidInput(
+                "add_tokens must be greater than 0".to_string(),
+            ));
+        }
+        let entry = self
+            .agents
+            .get_mut(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        if entry.info.role != AgentRole::Elephant || entry.info.parent_id.is_some() {
+            return Err(KernelError::InvalidInput(
+                "AgentTopUpBudget is allowed only on root Elephant agents".to_string(),
+            ));
+        }
+        if !matches!(
+            entry.info.state,
+            AgentState::Ready
+                | AgentState::Paused
+                | AgentState::Interrupted
+                | AgentState::Preempted
+        ) {
+            return Err(KernelError::AgentNotReady {
+                agent_id,
+                state: entry.info.state,
+            });
+        }
+        let new_total = entry
+            .info
+            .token_budget_total
+            .checked_add(add_tokens)
+            .ok_or_else(|| KernelError::InvalidInput("token_budget_total overflow".to_string()))?;
+        i64::try_from(new_total).map_err(|_| {
+            KernelError::InvalidInput("token_budget_total exceeds signed 64-bit limit".to_string())
+        })?;
+        let resumed = resume_if_preempted && entry.info.state == AgentState::Preempted;
+        entry.info.token_budget_total = new_total;
+        entry.info.updated_at_ms = now_ms;
+        if resumed {
+            entry.info.state = AgentState::Ready;
+            entry.turn_token = entry.cap_root_token.child_token();
+        }
+        Ok((entry.info.clone(), resumed))
+    }
+
+    /// Removes `Terminated` agents from `agents`, `turn_gens`, `children` keys,
+    /// and surviving parents' `children` vectors.
+    pub fn remove_terminated_agents(&mut self, agent_ids: &[AgentId]) -> usize {
+        if agent_ids.is_empty() {
+            return 0;
+        }
+        let removed: HashSet<AgentId> = agent_ids
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.agents
+                    .get(id)
+                    .is_some_and(|e| e.info.state == AgentState::Terminated)
+            })
+            .collect();
+        if removed.is_empty() {
+            return 0;
+        }
+        for &id in &removed {
+            self.agents.remove(&id);
+            self.turn_gens.remove(&id);
+            self.children.remove(&id);
+        }
+        self.children.retain(|_, kids| {
+            kids.retain(|k| !removed.contains(k));
+            !kids.is_empty()
+        });
+        removed.len()
+    }
+
     /// Recursively terminates `agent_id` and all living descendants, cancelling tokens
     /// and refunding unused escrowed budget to any surviving parent outside the killed subtree.
     pub fn kill_cascade(
@@ -675,6 +758,7 @@ mod tests {
             current_turn: 0,
             created_at_ms: 0,
             updated_at_ms: 0,
+            model: None,
         }
     }
 
@@ -948,5 +1032,66 @@ mod tests {
         sched.set_current_turn(aid, 9, 6);
         assert_eq!(sched.get(aid).unwrap().current_turn, 9);
         assert_eq!(sched.current_turn_gen(aid), Some(2));
+    }
+
+    #[test]
+    fn top_up_budget_and_remove_terminated_agents() {
+        let mut sched = Scheduler::new();
+        let ele = mk_agent(AgentRole::Elephant, None, 20);
+        let eid = ele.agent_id;
+        sched.insert_agent(ele, None);
+        let child = mk_agent(AgentRole::Goldfish, Some(eid), 5);
+        let cid = child.agent_id;
+        sched.insert_agent(child, Some(15));
+
+        // Zero tokens rejected.
+        assert!(matches!(
+            sched.top_up_budget(eid, 0, true, 1),
+            Err(KernelError::InvalidInput(_))
+        ));
+        // Child/Goldfish rejected.
+        assert!(matches!(
+            sched.top_up_budget(cid, 50, false, 1),
+            Err(KernelError::InvalidInput(_))
+        ));
+        // Overflow past i64::MAX rejected.
+        assert!(matches!(
+            sched.top_up_budget(eid, i64::MAX as u64, false, 1),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // Inferring rejected with AgentNotReady.
+        sched.start_turn(eid, 2).unwrap();
+        assert!(matches!(
+            sched.top_up_budget(eid, 50, true, 3),
+            Err(KernelError::AgentNotReady {
+                state: AgentState::Inferring,
+                ..
+            })
+        ));
+
+        // Preempted can be topped up and optionally revived with fresh turn_token.
+        let old_tok = sched.turn_token(eid).unwrap();
+        sched.mark_preempted(eid, 4).unwrap();
+        assert!(old_tok.is_cancelled());
+        let (info, resumed) = sched.top_up_budget(eid, 500, true, 5).unwrap();
+        assert!(resumed);
+        assert_eq!(info.state, AgentState::Ready);
+        assert_eq!(info.token_budget_total, 515);
+        assert!(!sched.turn_token(eid).unwrap().is_cancelled());
+
+        // Preempted -> Ready via ResumeAgent remains illegal.
+        assert!(!is_legal_transition(
+            AgentState::Preempted,
+            AgentState::Ready
+        ));
+
+        // Kill child and prune it; parent's children map entry is cleaned up.
+        sched.kill_cascade(cid, 6).unwrap();
+        assert_eq!(sched.remove_terminated_agents(&[cid, eid]), 1);
+        assert!(sched.get(cid).is_none());
+        assert!(!sched.turn_gens.contains_key(&cid));
+        assert!(!sched.children.contains_key(&eid));
+        assert!(sched.get(eid).is_some());
     }
 }

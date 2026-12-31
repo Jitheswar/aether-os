@@ -369,6 +369,26 @@ impl SwarmManager {
         }
     }
 
+    /// Removes pruned agent records from every active swarm and recomputes `member_count`.
+    pub fn prune_agents(&mut self, agent_ids: &[AgentId]) -> usize {
+        if agent_ids.is_empty() {
+            return 0;
+        }
+        let prune_set: HashSet<AgentId> = agent_ids.iter().copied().collect();
+        let mut removed = 0usize;
+        for entry in self.active.values_mut() {
+            let before = entry.members.len();
+            entry.members.retain(|aid, _| !prune_set.contains(aid));
+            let delta = before - entry.members.len();
+            if delta > 0 {
+                removed += delta;
+                entry.info.member_count =
+                    entry.members.values().filter(|m| m.active).count() as u32;
+            }
+        }
+        removed
+    }
+
     /// Restores active swarms and their member records on daemon boot.
     pub fn restore_active(&mut self, swarms: Vec<(SwarmInfo, Vec<SwarmMemberInfo>)>) {
         self.active.clear();
@@ -435,6 +455,10 @@ mod tests {
 
         mgr.remove_agents_from_all_swarms(&[worker], 105);
         assert!(!mgr.is_active_member(sid, worker));
+
+        assert_eq!(mgr.prune_agents(&[worker]), 1);
+        assert!(mgr.members_of(sid).iter().all(|m| m.agent_id != worker));
+        assert_eq!(mgr.get(sid).unwrap().member_count, 1);
 
         let closed = mgr.commit_close(sid, 106).unwrap();
         assert_eq!(closed.state, SwarmState::Closed);
