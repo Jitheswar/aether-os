@@ -88,7 +88,10 @@ impl MonotonicClock {
             boot_instant: Instant::now(),
             boot_effective_ms,
             watermark_ms: AtomicI64::new(boot_effective_ms),
-            in_rollback: AtomicBool::new(rolled_back_at_boot),
+            // Leave `in_rollback` false so the initial `now_with_wall(boot_wall)`
+            // call in `start_daemon` latches the boot rollback episode and emits
+            // the critical `ClockRollbackDetected` audit entry exactly once.
+            in_rollback: AtomicBool::new(false),
             ever_rolled_back: AtomicBool::new(rolled_back_at_boot),
         }
     }
@@ -228,15 +231,6 @@ fn read_now_ms(ctx: &DaemonCtx, actor_uid: u32) -> i64 {
         }
     }
     ts
-}
-
-fn persist_clock_bg(ctx: &DaemonCtx, ts: i64) {
-    let st = ctx.state.clone();
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        handle.spawn_blocking(move || {
-            let _ = st.save_last_seen_ms(ts);
-        });
-    }
 }
 
 /// RAII guard that unconditionally clears Zone 2 and restores an agent from
@@ -1381,6 +1375,23 @@ async fn execute_bwrap_exec(
         }
     };
 
+    if ctx.seccomp_mode == SeccompMode::Required && !ctx.sandbox_caps.seccomp_available {
+        let err = proto_err(
+            ErrorCode::SandboxUnavailable,
+            "seccomp mode is required but startup probe found seccomp unavailable",
+        );
+        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "exec", &err).await;
+        return Err(err);
+    }
+    if ctx.effective_cgroup_mode == CgroupMode::Required && !ctx.sandbox_caps.cgroup_v2_available {
+        let err = proto_err(
+            ErrorCode::SandboxUnavailable,
+            "cgroup v2 mode is required but startup probe found cgroup v2 unavailable",
+        );
+        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "exec", &err).await;
+        return Err(err);
+    }
+
     let bin_path_raw = PathBuf::from(bin);
     let canon_bin = match tokio::task::spawn_blocking(move || canonicalize_exec_bin(&bin_path_raw))
         .await
@@ -1586,6 +1597,116 @@ async fn execute_http_fetch_audited(
     }
 }
 
+fn validate_or_create_backup_dir(prep_dir: &Path, euid: u32) -> Result<PathBuf, ProtocolError> {
+    match fs::symlink_metadata(prep_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(proto_err(
+                    ErrorCode::SandboxDenied,
+                    format!(
+                        "backup target_dir must be a real directory: {}",
+                        prep_dir.display()
+                    ),
+                ));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(prep_dir)
+                .map_err(|e| proto_err(ErrorCode::Internal, format!("create backup dir: {e}")))?;
+        }
+        Err(e) => {
+            return Err(proto_err(
+                ErrorCode::Internal,
+                format!("stat backup dir: {e}"),
+            ));
+        }
+    }
+    let dir_file = fs::File::from(open_dir_path_nosymlink(prep_dir).map_err(map_sandbox_err)?);
+    let meta = dir_file
+        .metadata()
+        .map_err(|e| proto_err(ErrorCode::Internal, format!("fstat backup dir: {e}")))?;
+    if meta.uid() != euid {
+        return Err(proto_err(
+            ErrorCode::SandboxDenied,
+            format!(
+                "backup target_dir {} is owned by uid {}, expected {euid}",
+                prep_dir.display(),
+                meta.uid()
+            ),
+        ));
+    }
+    if (meta.mode() & 0o077) != 0 {
+        // `open_dir_path_nosymlink` returns an `O_PATH` fd, which Linux rejects for `fchmod` (`EBADF`).
+        // Re-open with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`, verify `(dev, ino)` matches
+        // the `openat2`-validated fd to defeat TOCTOU swaps, then tighten via `fchmod`.
+        let chmod_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(prep_dir)
+            .map_err(|e| {
+                proto_err(
+                    ErrorCode::SandboxDenied,
+                    format!(
+                        "failed to reopen backup target_dir {} for chmod: {e}",
+                        prep_dir.display()
+                    ),
+                )
+            })?;
+        let chmod_meta = chmod_file
+            .metadata()
+            .map_err(|e| proto_err(ErrorCode::Internal, format!("fstat backup dir: {e}")))?;
+        if chmod_meta.dev() != meta.dev()
+            || chmod_meta.ino() != meta.ino()
+            || chmod_meta.uid() != euid
+        {
+            return Err(proto_err(
+                ErrorCode::SandboxDenied,
+                format!(
+                    "backup target_dir {} changed during validation",
+                    prep_dir.display()
+                ),
+            ));
+        }
+        chmod_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|e| {
+                proto_err(
+                    ErrorCode::SandboxDenied,
+                    format!(
+                        "failed to set backup target_dir {} permissions to 0o700: {e}",
+                        prep_dir.display()
+                    ),
+                )
+            })?;
+        let recheck = chmod_file
+            .metadata()
+            .map_err(|e| proto_err(ErrorCode::Internal, format!("re-fstat backup dir: {e}")))?;
+        if (recheck.mode() & 0o077) != 0 {
+            return Err(proto_err(
+                ErrorCode::SandboxDenied,
+                format!(
+                    "backup target_dir {} permissions remain too open ({:o})",
+                    prep_dir.display(),
+                    recheck.mode() & 0o777
+                ),
+            ));
+        }
+    }
+    let mut iter = fs::read_dir(prep_dir)
+        .map_err(|e| proto_err(ErrorCode::Internal, format!("read backup dir: {e}")))?;
+    if iter.next().is_some() {
+        return Err(proto_err(
+            ErrorCode::SandboxDenied,
+            format!("backup target_dir is not empty: {}", prep_dir.display()),
+        ));
+    }
+    fs::canonicalize(prep_dir)
+        .map_err(|e| proto_err(ErrorCode::Internal, format!("canonicalize backup dir: {e}")))
+}
+
 fn sha256_file_hex(path: &Path) -> Result<(u64, String), std::io::Error> {
     let bytes = fs::read(path)?;
     let mut hasher = Sha256::new();
@@ -1634,56 +1755,10 @@ async fn handle_backup(
     // Validate/create 0o700 target_dir and ensure it is completely empty (blocks dangling symlinks).
     let prep_dir = target_dir.clone();
     let euid = ctx.daemon_uid;
-    let canon_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, ProtocolError> {
-        match fs::symlink_metadata(&prep_dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(proto_err(
-                        ErrorCode::SandboxDenied,
-                        format!(
-                            "backup target_dir must be a real directory: {}",
-                            prep_dir.display()
-                        ),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(&prep_dir)
-                    .map_err(|e| {
-                        proto_err(ErrorCode::Internal, format!("create backup dir: {e}"))
-                    })?;
-            }
-            Err(e) => {
-                return Err(proto_err(
-                    ErrorCode::Internal,
-                    format!("stat backup dir: {e}"),
-                ));
-            }
-        }
-        let dir_file = fs::File::from(open_dir_path_nosymlink(&prep_dir).map_err(map_sandbox_err)?);
-        let meta = dir_file
-            .metadata()
-            .map_err(|e| proto_err(ErrorCode::Internal, format!("fstat backup dir: {e}")))?;
-        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-            let _ = fs::set_permissions(&prep_dir, fs::Permissions::from_mode(0o700));
-        }
-        let mut iter = fs::read_dir(&prep_dir)
-            .map_err(|e| proto_err(ErrorCode::Internal, format!("read backup dir: {e}")))?;
-        if iter.next().is_some() {
-            return Err(proto_err(
-                ErrorCode::SandboxDenied,
-                format!("backup target_dir is not empty: {}", prep_dir.display()),
-            ));
-        }
-        let canon = fs::canonicalize(&prep_dir)
-            .map_err(|e| proto_err(ErrorCode::Internal, format!("canonicalize backup dir: {e}")))?;
-        Ok(canon)
-    })
-    .await
-    .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
+    let canon_dir =
+        tokio::task::spawn_blocking(move || validate_or_create_backup_dir(&prep_dir, euid))
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
 
     let canon_dir = match canon_dir {
         Ok(d) => d,
@@ -2075,7 +2150,6 @@ async fn handle_delegate_goldfish(
             let mut k = lock_kernel(&ctx.kernel)?;
             k.commit_spawn_agent(prep.clone(), now);
         }
-        persist_clock_bg(ctx, now);
         ctx.metrics
             .delegations_total
             .fetch_add(1, Ordering::Relaxed);
@@ -2147,7 +2221,6 @@ async fn handle_delegate_goldfish(
                 }
             })
             .await;
-            persist_clock_bg(ctx, now);
         }
         refunded
     };
@@ -2375,7 +2448,6 @@ async fn dispatch_syscall(
                 let mut k = lock_kernel(&ctx.kernel)?;
                 k.commit_spawn_agent(prepared, now);
             }
-            persist_clock_bg(ctx, now);
 
             Ok(ResponsePayload::AgentSpawned {
                 agent,
@@ -2412,7 +2484,6 @@ async fn dispatch_syscall(
             .await
             .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
             .map_err(map_kernel_err)?;
-            persist_clock_bg(ctx, now);
             audit_normal(ctx, actor_uid, Some(agent_id), "AgentPaused", json!({})).await;
             Ok(ResponsePayload::AgentUpdated(info))
         }
@@ -2430,7 +2501,6 @@ async fn dispatch_syscall(
             .await
             .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
             .map_err(map_kernel_err)?;
-            persist_clock_bg(ctx, now);
             audit_normal(ctx, actor_uid, Some(agent_id), "AgentResumed", json!({})).await;
             Ok(ResponsePayload::AgentUpdated(info))
         }
@@ -2467,7 +2537,6 @@ async fn dispatch_syscall(
             let committed = lock_kernel(&ctx.kernel)?
                 .kill_agent(agent_id, now)
                 .map_err(map_kernel_err)?;
-            persist_clock_bg(ctx, now);
 
             if !committed.terminated_agents.is_empty() {
                 let semfs = ctx.semfs.clone();
@@ -2571,7 +2640,7 @@ async fn dispatch_syscall(
 
             let st = ctx.state.clone();
             let rec_db = record.clone();
-            tokio::task::spawn_blocking(move || st.save_cap(&rec_db))
+            tokio::task::spawn_blocking(move || st.save_cap(&rec_db, now))
                 .await
                 .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
                 .map_err(map_kernel_err)?;
@@ -2642,7 +2711,7 @@ async fn dispatch_syscall(
 
             let st = ctx.state.clone();
             let rec_db = record.clone();
-            tokio::task::spawn_blocking(move || st.save_cap(&rec_db))
+            tokio::task::spawn_blocking(move || st.save_cap(&rec_db, now))
                 .await
                 .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
                 .map_err(map_kernel_err)?;
@@ -2674,7 +2743,7 @@ async fn dispatch_syscall(
             if !to_revoke.is_empty() {
                 let st = ctx.state.clone();
                 let ids_db = to_revoke.clone();
-                tokio::task::spawn_blocking(move || st.mark_caps_revoked(&ids_db))
+                tokio::task::spawn_blocking(move || st.mark_caps_revoked(&ids_db, now))
                     .await
                     .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
                     .map_err(map_kernel_err)?;
@@ -3237,7 +3306,6 @@ async fn handle_preempt(
     .await
     .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
     .map_err(map_kernel_err)?;
-    persist_clock_bg(ctx, now);
 
     ctx.metrics.turns_preempted.fetch_add(1, Ordering::Relaxed);
     audit_critical(
@@ -3628,7 +3696,70 @@ async fn handle_ask_inner(
             )
             .await?;
 
-            for tc in resp.tool_calls {
+            let mut pending = resp.tool_calls.into_iter();
+            while let Some(tc) = pending.next() {
+                if combined_cancel.0.is_cancelled() {
+                    let tnow = read_now_ms(ctx, actor_uid);
+                    let cancelled_payload =
+                        r#"{"error":{"code":"Cancelled","message":"tool execution cancelled"}}"#;
+                    for rem_tc in std::iter::once(tc).chain(pending) {
+                        append_and_persist_history(
+                            ctx,
+                            agent_id,
+                            MessageRole::Tool,
+                            cancelled_payload.to_string(),
+                            HistoryPageOptions {
+                                tool_calls: None,
+                                tool_call_id: Some(rem_tc.call_id),
+                                tool_group_id: Some(tool_group_id),
+                                priority: None,
+                            },
+                            tnow,
+                        )
+                        .await?;
+                    }
+                    let (transitioned, budget_remaining) = {
+                        let mut k = lock_kernel(&ctx.kernel)?;
+                        k.clear_ephemeral(agent_id);
+                        let st = k.get_agent(agent_id).map(|a| a.state);
+                        let transitioned = if matches!(
+                            st,
+                            Some(AgentState::Inferring | AgentState::WaitingTool)
+                        ) {
+                            k.transition_agent(agent_id, AgentState::Ready, tnow)
+                                .is_ok()
+                        } else {
+                            false
+                        };
+                        k.record_event(
+                            "TurnCompleted",
+                            Some(agent_id),
+                            json!({ "outcome": "Cancelled", "steps": step + 1, "tokens_used": turn_tokens_used }),
+                            tnow,
+                        );
+                        let rem = k
+                            .get_agent(agent_id)
+                            .map(|a| a.token_budget_total.saturating_sub(a.token_budget_used))
+                            .unwrap_or(0);
+                        (transitioned, rem)
+                    };
+                    if transitioned {
+                        let st = ctx.state.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st.update_agent_state(agent_id, AgentState::Ready, tnow)
+                        })
+                        .await;
+                    }
+                    ctx.metrics.turns_cancelled.fetch_add(1, Ordering::Relaxed);
+                    guard.disarm();
+                    return Ok(ResponsePayload::AskResult {
+                        outcome: AskOutcome::Cancelled,
+                        answer: None,
+                        steps_taken: step + 1,
+                        tokens_used: turn_tokens_used,
+                        budget_remaining,
+                    });
+                }
                 {
                     let now_ts = read_now_ms(ctx, actor_uid);
                     if let Ok(mut k) = lock_kernel(&ctx.kernel) {
@@ -3660,9 +3791,28 @@ async fn handle_ask_inner(
                         );
                     }
                 }
-                // N5: If agent turn token was cancelled while tool ran (e.g. PauseAgent during bwrap),
-                // return AskOutcome::Cancelled cleanly.
+                // N5/M4: If agent turn token was cancelled while tool ran (e.g. PauseAgent during bwrap),
+                // append deterministic cancelled Tool replies for this and any remaining calls in the
+                // group so Zone 1 never contains an orphaned Assistant(tool_calls) page.
                 if combined_cancel.0.is_cancelled() {
+                    let cancelled_payload =
+                        r#"{"error":{"code":"Cancelled","message":"tool execution cancelled"}}"#;
+                    for rem_tc in std::iter::once(tc).chain(pending) {
+                        append_and_persist_history(
+                            ctx,
+                            agent_id,
+                            MessageRole::Tool,
+                            cancelled_payload.to_string(),
+                            HistoryPageOptions {
+                                tool_calls: None,
+                                tool_call_id: Some(rem_tc.call_id),
+                                tool_group_id: Some(tool_group_id),
+                                priority: None,
+                            },
+                            tnow,
+                        )
+                        .await?;
+                    }
                     let (transitioned, budget_remaining) = {
                         let mut k = lock_kernel(&ctx.kernel)?;
                         k.clear_ephemeral(agent_id);
@@ -3786,7 +3936,6 @@ async fn handle_ask_inner(
         .await
         .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
         .map_err(map_kernel_err)?;
-        persist_clock_bg(ctx, now);
 
         ctx.metrics.turns_completed.fetch_add(1, Ordering::Relaxed);
         drop(combined_cancel);
@@ -3829,7 +3978,6 @@ async fn handle_ask_inner(
     .await
     .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
     .map_err(map_kernel_err)?;
-    persist_clock_bg(ctx, now);
 
     ctx.metrics.turns_completed.fetch_add(1, Ordering::Relaxed);
     drop(combined_cancel);
@@ -4425,9 +4573,15 @@ mod tests {
         let clock = MonotonicClock::new(10_000, Some(20_000));
         assert!(clock.clock_rollback_detected());
 
+        // First boot read latches the rollback episode so start_daemon logs ClockRollbackDetected.
         let (t1, entered1) = clock.now_with_wall(10_000);
         assert!(t1 >= 20_000);
-        assert!(!entered1, "already latched at boot");
+        assert!(entered1, "boot rollback episode must emit once");
+
+        // Subsequent reads during the same episode must not double-log.
+        let (t1b, entered1b) = clock.now_with_wall(10_000);
+        assert!(t1b >= 20_000);
+        assert!(!entered1b, "same rollback episode must not double-log");
 
         // Recover clock past watermark -> clears in_rollback latch.
         let (t2, entered2) = clock.now_with_wall(25_000);
@@ -4441,6 +4595,24 @@ mod tests {
         let (t4, entered4) = clock.now_with_wall(19_000);
         assert!(t4 >= 25_000);
         assert!(!entered4);
+    }
+
+    #[test]
+    fn validate_backup_dir_rejects_wrong_uid_and_tightens_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("bk");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let euid = unsafe { libc::geteuid() };
+
+        // Wrong expected UID must fail closed with SandboxDenied.
+        let wrong_uid = euid.wrapping_add(1);
+        let err = validate_or_create_backup_dir(&target, wrong_uid).unwrap_err();
+        assert_eq!(err.code, ErrorCode::SandboxDenied);
+
+        // Matching UID tightens 0o755 -> 0o700 and succeeds.
+        let canon = validate_or_create_backup_dir(&target, euid).unwrap();
+        assert_eq!(fs::metadata(&canon).unwrap().mode() & 0o777, 0o700);
     }
 
     #[test]

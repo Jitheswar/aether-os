@@ -149,6 +149,32 @@ pub fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
     }
 }
 
+/// Concrete marker error returned by [`SsrfSafeResolver`] so `reqwest::Error`'s
+/// `source()` chain can be reliably classified as [`ErrorCode::SandboxDenied`]
+/// even though `reqwest::Error::fmt` omits its inner source.
+#[derive(Debug, Clone)]
+pub struct SsrfDeniedError(pub String);
+
+impl std::fmt::Display for SsrfDeniedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SsrfDeniedError {}
+
+/// Walks the full `std::error::Error::source()` chain looking for [`SsrfDeniedError`].
+fn find_ssrf_denied(err: &(dyn std::error::Error + 'static)) -> Option<String> {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(ssrf) = e.downcast_ref::<SsrfDeniedError>() {
+            return Some(ssrf.0.clone());
+        }
+        cur = e.source();
+    }
+    None
+}
+
 /// Custom DNS resolver that enforces the SSRF IP blocklist on every resolved address
 /// before reqwest connects, preserving dual-stack address order.
 pub struct SsrfSafeResolver {
@@ -170,11 +196,10 @@ impl Resolve for SsrfSafeResolver {
             let stripped = host.trim_matches(['[', ']']);
             if let Ok(ip) = stripped.parse::<IpAddr>() {
                 if is_blocked_ip(ip, allow_loopback) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("blocked target IP address {ip}"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
+                    return Err(
+                        Box::new(SsrfDeniedError(format!("blocked target IP address {ip}")))
+                            as Box<dyn std::error::Error + Send + Sync>,
+                    );
                 }
                 let addrs: Addrs = Box::new(std::iter::once(SocketAddr::new(ip, 0)));
                 return Ok(addrs);
@@ -194,19 +219,18 @@ impl Resolve for SsrfSafeResolver {
             let mut addrs: Vec<SocketAddr> = Vec::new();
             for sa in resolved {
                 if is_blocked_ip(sa.ip(), allow_loopback) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("host {host} resolved to blocked IP {}", sa.ip()),
-                    ))
+                    return Err(Box::new(SsrfDeniedError(format!(
+                        "host {host} resolved to blocked IP {}",
+                        sa.ip()
+                    )))
                         as Box<dyn std::error::Error + Send + Sync>);
                 }
                 addrs.push(sa);
             }
             if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("DNS resolution returned no addresses for {host}"),
-                ))
+                return Err(Box::new(SsrfDeniedError(format!(
+                    "DNS resolution returned no addresses for {host}"
+                )))
                     as Box<dyn std::error::Error + Send + Sync>);
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
@@ -474,19 +498,15 @@ pub async fn execute_http_fetch(
                 match res {
                     Ok(r) => r,
                     Err(e) => {
-                        let msg = e.to_string();
-                        if msg.contains("blocked target IP")
-                            || msg.contains("resolved to blocked IP")
-                            || msg.contains("DNS resolution returned no addresses")
-                        {
+                        if let Some(ssrf_msg) = find_ssrf_denied(&e) {
                             return Err(ProtocolError {
                                 code: ErrorCode::SandboxDenied,
-                                message: msg,
+                                message: ssrf_msg,
                             });
                         }
                         return Err(ProtocolError {
                             code: ErrorCode::Internal,
-                            message: format!("HTTP fetch failed: {msg}"),
+                            message: format!("HTTP fetch failed: {e}"),
                         });
                     }
                 }
@@ -747,5 +767,41 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, ErrorCode::SandboxDenied);
+    }
+
+    #[tokio::test]
+    async fn dns_resolved_private_ip_via_reqwest_returns_sandbox_denied() {
+        let client = build_net_client(false).unwrap();
+        let sem = Arc::new(Semaphore::new(NET_OP_PERMITS));
+        let cap = CapabilityScope::Net {
+            allowed_hosts: vec!["localhost".into()],
+            allowed_ports: vec![8080],
+            allow_http: true,
+            max_response_bytes: 1024,
+        };
+
+        let err = execute_http_fetch(
+            &client,
+            &sem,
+            &cap,
+            HttpMethod::Get,
+            "http://localhost:8080/",
+            &[],
+            5000,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            err.code,
+            ErrorCode::SandboxDenied,
+            "expected SandboxDenied for DNS-resolved loopback, got {err:?}"
+        );
+        assert!(
+            err.message.contains("resolved to blocked IP"),
+            "unexpected message: {}",
+            err.message
+        );
     }
 }

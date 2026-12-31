@@ -1048,7 +1048,7 @@ async fn run_events_follow(
                     if !json {
                         eprintln!("warning: events dropped before seq {dropped}");
                     }
-                    after_seq = after_seq.max(dropped.saturating_sub(1));
+                    after_seq = after_seq.max(dropped);
                 }
                 let mut stdout = std::io::stdout().lock();
                 for ev in &events {

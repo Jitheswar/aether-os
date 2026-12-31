@@ -297,23 +297,14 @@ impl StateStore {
     }
 
     fn upsert_last_seen_ms(conn: &Connection, ts_ms: i64) -> Result<(), KernelError> {
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT value FROM daemon_meta WHERE key = 'last_seen_ms'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(db_err)?;
-        let prev = existing
-            .as_deref()
-            .and_then(|s| s.trim().parse::<i64>().ok())
-            .unwrap_or(0);
-        let next = prev.max(ts_ms);
         conn.execute(
             "INSERT INTO daemon_meta (key, value) VALUES ('last_seen_ms', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![next.to_string()],
+             ON CONFLICT(key) DO UPDATE SET value = CASE
+                 WHEN CAST(excluded.value AS INTEGER) > CAST(value AS INTEGER)
+                 THEN excluded.value
+                 ELSE value
+             END",
+            params![ts_ms.to_string()],
         )
         .map_err(db_err)?;
         Ok(())
@@ -345,13 +336,16 @@ impl StateStore {
             .map_err(|_| KernelError::Storage("state.db mutex poisoned".to_string()))
     }
 
-    fn with_tx<T, F>(&self, f: F) -> Result<T, KernelError>
+    fn with_tx<T, F>(&self, now_ms: i64, f: F) -> Result<T, KernelError>
     where
         F: FnOnce(&Connection) -> Result<T, KernelError>,
     {
         let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
-        let res = f(&conn);
+        let res = f(&conn).and_then(|val| {
+            Self::upsert_last_seen_ms(&conn, now_ms)?;
+            Ok(val)
+        });
         match res {
             Ok(val) => {
                 conn.execute_batch("COMMIT").map_err(db_err)?;
@@ -368,7 +362,7 @@ impl StateStore {
     /// Startup crash recovery: transitions any agent left in `Inferring` or `WaitingTool`
     /// to `Interrupted` in a single transaction and returns the reconciled `AgentId`s.
     pub fn reconcile_on_startup(&self, now_ms: i64) -> Result<Vec<AgentId>, KernelError> {
-        self.with_tx(|conn| {
+        self.with_tx(now_ms, |conn| {
             let mut stmt = conn
                 .prepare("SELECT agent_id FROM agents WHERE state IN ('Inferring', 'WaitingTool')")
                 .map_err(db_err)?;
@@ -398,7 +392,7 @@ impl StateStore {
     /// Atomically persists a validated spawn bundle (optional parent escrow update,
     /// new agent row, Zone 0 page, and initial capabilities).
     pub fn persist_spawn(&self, prepared: &PreparedSpawn) -> Result<(), KernelError> {
-        self.with_tx(|conn| {
+        self.with_tx(prepared.agent.updated_at_ms, |conn| {
             if let Some(parent) = &prepared.updated_parent {
                 conn.execute(
                     "UPDATE agents SET token_budget_total = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
@@ -420,10 +414,7 @@ impl StateStore {
     }
 
     pub fn save_agent(&self, agent: &AgentInfo) -> Result<(), KernelError> {
-        let conn = self.lock_conn()?;
-        insert_agent_row(&conn, agent)?;
-        enforce_sqlite_sidecar_0600(&self.db_path);
-        Ok(())
+        self.with_tx(agent.updated_at_ms, |conn| insert_agent_row(conn, agent))
     }
 
     pub fn update_agent_state(
@@ -432,13 +423,14 @@ impl StateStore {
         state: AgentState,
         now_ms: i64,
     ) -> Result<(), KernelError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE agents SET state = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
-            params![state_to_str(state), now_ms, agent_id.to_string()],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "UPDATE agents SET state = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
+                params![state_to_str(state), now_ms, agent_id.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     pub fn update_agent_budget_and_state(
@@ -448,18 +440,19 @@ impl StateStore {
         state: AgentState,
         now_ms: i64,
     ) -> Result<(), KernelError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE agents SET token_budget_used = ?1, state = ?2, updated_at_ms = ?3 WHERE agent_id = ?4",
-            params![
-                budget_used as i64,
-                state_to_str(state),
-                now_ms,
-                agent_id.to_string()
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "UPDATE agents SET token_budget_used = ?1, state = ?2, updated_at_ms = ?3 WHERE agent_id = ?4",
+                params![
+                    budget_used as i64,
+                    state_to_str(state),
+                    now_ms,
+                    agent_id.to_string()
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     pub fn update_agent_turn_budget_and_state(
@@ -470,33 +463,31 @@ impl StateStore {
         state: AgentState,
         now_ms: i64,
     ) -> Result<(), KernelError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE agents SET token_budget_used = ?1, current_turn = ?2, state = ?3, updated_at_ms = ?4 WHERE agent_id = ?5",
-            params![
-                budget_used as i64,
-                current_turn as i64,
-                state_to_str(state),
-                now_ms,
-                agent_id.to_string()
-            ],
-        )
-        .map_err(db_err)?;
-        Ok(())
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "UPDATE agents SET token_budget_used = ?1, current_turn = ?2, state = ?3, updated_at_ms = ?4 WHERE agent_id = ?5",
+                params![
+                    budget_used as i64,
+                    current_turn as i64,
+                    state_to_str(state),
+                    now_ms,
+                    agent_id.to_string()
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
-    pub fn save_cap(&self, cap: &CapabilityRecord) -> Result<(), KernelError> {
-        let conn = self.lock_conn()?;
-        insert_cap_row(&conn, cap)?;
-        enforce_sqlite_sidecar_0600(&self.db_path);
-        Ok(())
+    pub fn save_cap(&self, cap: &CapabilityRecord, now_ms: i64) -> Result<(), KernelError> {
+        self.with_tx(now_ms, |conn| insert_cap_row(conn, cap))
     }
 
-    pub fn mark_caps_revoked(&self, cap_ids: &[CapId]) -> Result<(), KernelError> {
+    pub fn mark_caps_revoked(&self, cap_ids: &[CapId], now_ms: i64) -> Result<(), KernelError> {
         if cap_ids.is_empty() {
             return Ok(());
         }
-        self.with_tx(|conn| {
+        self.with_tx(now_ms, |conn| {
             let mut stmt = conn
                 .prepare("UPDATE capabilities SET revoked = 1 WHERE cap_id = ?1")
                 .map_err(db_err)?;
@@ -513,7 +504,7 @@ impl StateStore {
         kill: &KillAgentResult,
         now_ms: i64,
     ) -> Result<(), KernelError> {
-        self.with_tx(|conn| {
+        self.with_tx(now_ms, |conn| {
             for aid in &kill.terminated_agents {
                 conn.execute(
                     "UPDATE agents
@@ -549,7 +540,7 @@ impl StateStore {
         appended: &VcmPage,
         evicted: &[VcmPage],
     ) -> Result<(), KernelError> {
-        self.with_tx(|conn| {
+        self.with_tx(appended.created_at_ms, |conn| {
             for ev in evicted {
                 conn.execute(
                     "UPDATE vcm_pages SET evicted = 1 WHERE page_id = ?1",
@@ -902,5 +893,87 @@ mod tests {
             [],
         );
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn last_seen_ms_advances_monotonically_inside_write_txs() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        let kernel = Kernel::new(vec![]);
+        let prepared = kernel
+            .prepare_spawn_agent(
+                SpawnAgentParams {
+                    name: "clock-ele".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: None,
+                    system_prompt: "sys".into(),
+                    token_budget: 500,
+                    max_context_tokens: 1024,
+                    priority: 100,
+                    initial_scopes: vec![],
+                    path_bounds: None,
+                    ttl_secs: Some(3600),
+                },
+                1000,
+            )
+            .unwrap();
+        let aid = prepared.agent.agent_id;
+        store.persist_spawn(&prepared).unwrap();
+        assert_eq!(store.load_last_seen_ms().unwrap(), Some(1000));
+
+        // CapGrant advances last_seen_ms monotonically.
+        let cap = CapabilityRecord {
+            cap_id: CapId::new(),
+            owner_agent_id: aid,
+            parent_cap_id: None,
+            scope: CapabilityScope::Infer {
+                max_tokens_per_turn: 64,
+            },
+            expires_at_ms: 99_999,
+            revoked: false,
+            created_at_ms: 2500,
+        };
+        store.save_cap(&cap, 2500).unwrap();
+        assert_eq!(store.load_last_seen_ms().unwrap(), Some(2500));
+
+        // Older timestamp must never move last_seen_ms backwards.
+        let older_cap = CapabilityRecord {
+            cap_id: CapId::new(),
+            created_at_ms: 1500,
+            ..cap.clone()
+        };
+        store.save_cap(&older_cap, 1500).unwrap();
+        assert_eq!(store.load_last_seen_ms().unwrap(), Some(2500));
+
+        // VCM history append advances last_seen_ms.
+        let p = VcmPage {
+            page_id: PageId::new(),
+            agent_id: aid,
+            zone: VcmZone::AppendOnlyHistory,
+            seq: 1,
+            role: MessageRole::User,
+            content: "hello".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            tool_group_id: None,
+            token_count: 2,
+            priority: 100,
+            last_accessed_turn: 1,
+            evicted: false,
+            created_at_ms: 3000,
+        };
+        store.persist_history_append(&p, &[]).unwrap();
+        assert_eq!(store.load_last_seen_ms().unwrap(), Some(3000));
+
+        // CapRevoke advances last_seen_ms.
+        store.mark_caps_revoked(&[cap.cap_id], 4200).unwrap();
+        assert_eq!(store.load_last_seen_ms().unwrap(), Some(4200));
+
+        // Agent state update advances last_seen_ms.
+        store
+            .update_agent_state(aid, AgentState::Paused, 5000)
+            .unwrap();
+        assert_eq!(store.load_last_seen_ms().unwrap(), Some(5000));
     }
 }

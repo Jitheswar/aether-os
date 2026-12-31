@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use aether_proto::{
     read_frame, write_frame, AgentRole, AgentState, AskOutcome, AuditEntryView, BackupManifest,
-    CapabilityScope, ErrorCode, HttpMethod, ProtocolError, RequestEnvelope, ResponseEnvelope,
-    ResponsePayload, SyscallRequest, SyscallResponse, VcmZone,
+    CapabilityScope, ErrorCode, HttpMethod, MessageRole, ProtocolError, RequestEnvelope,
+    ResponseEnvelope, ResponsePayload, SyscallRequest, SyscallResponse, VcmZone,
 };
 use aetherd::{start_daemon, DaemonConfig, DaemonError, DaemonHandle, ProviderConfig};
 use rusqlite::{Connection, OpenFlags};
@@ -2066,6 +2066,63 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
         "bwrap was not cancelled promptly: {elapsed:?}"
     );
 
+    // M4: Zone 1 must never contain an orphaned Assistant(tool_calls) page without matching Tool replies.
+    match call_ok(&sock, SyscallRequest::VcmInspect { agent_id: aid }).await {
+        ResponsePayload::VcmInspected(info) => {
+            let z1: Vec<_> = info
+                .resident_pages
+                .iter()
+                .filter(|p| p.zone == VcmZone::AppendOnlyHistory)
+                .collect();
+            let last = z1.last().expect("Zone 1 must not be empty after cancel");
+            assert_eq!(last.role, MessageRole::Tool, "last Zone 1 page: {last:?}");
+            assert!(
+                last.content_preview.contains("Cancelled"),
+                "expected cancelled tool error payload, got: {}",
+                last.content_preview
+            );
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    {
+        let conn = Connection::open(real_st.join("state.db")).unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT tool_group_id, tool_calls_json FROM vcm_pages
+                 WHERE agent_id = ?1 AND zone = 'AppendOnlyHistory' AND role = 'Assistant'
+                   AND tool_calls_json IS NOT NULL",
+            )
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([aid.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            !rows.is_empty(),
+            "expected at least one Assistant(tool_calls) page"
+        );
+        for (gid, calls_json) in rows {
+            let calls: Vec<serde_json::Value> = serde_json::from_str(&calls_json).unwrap();
+            for c in calls {
+                let cid = c["call_id"].as_str().unwrap();
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM vcm_pages
+                         WHERE agent_id = ?1 AND zone = 'AppendOnlyHistory' AND role = 'Tool'
+                           AND tool_group_id = ?2 AND tool_call_id = ?3",
+                        rusqlite::params![aid.to_string(), gid, cid],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    count, 1,
+                    "missing matching Tool reply for group={gid} call_id={cid}"
+                );
+            }
+        }
+    }
+
     call_ok(&sock, SyscallRequest::ResumeAgent { agent_id: aid }).await;
 
     // N8: Two-phase VCM append leaves in-memory Zone 1 unchanged when state.db INSERT fails.
@@ -2226,6 +2283,93 @@ print(f"{r1}:{e1}|{r2}:{e2}|{nofile}")
 
     handle.shutdown();
     handle.wait().await.expect("clean daemon shutdown");
+
+    // M2: Required cgroup_v2 unavailable at startup probe -> DaemonHealth healthy=false and Exec fails closed with SandboxUnavailable.
+    let tmp_m2 = short_tempdir();
+    let st_m2 = tmp_m2.path().join("st");
+    let ws_m2 = tmp_m2.path().join("ws");
+    fs::create_dir_all(&ws_m2).unwrap();
+    let sock_m2 = st_m2.join("aetherd.sock");
+    let h_m2 = start_daemon(DaemonConfig {
+        state_dir: st_m2,
+        socket_path: sock_m2.clone(),
+        provider: ProviderConfig::Deterministic,
+        max_concurrent_turns: 2,
+        bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+        systemd_run_bin: PathBuf::from("/nonexistent/systemd-run"),
+        cgroup_mode: aether_sandbox::CgroupMode::Required,
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("daemon stays up when required cgroup_v2 is unavailable");
+    match call_ok(&sock_m2, SyscallRequest::DaemonHealth).await {
+        ResponsePayload::Health(h) => {
+            assert!(!h.healthy);
+            assert!(!h.sandbox.cgroup_v2_available);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    let (aid_m2, caps_m2) = match call_ok(
+        &sock_m2,
+        SyscallRequest::SpawnAgent {
+            name: "m2-ele".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 500,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Exec {
+                allowed_bins: vec![PathBuf::from("/usr/bin/true")],
+                workdir: ws_m2.clone(),
+                ro_binds: vec![ws_m2.clone()],
+                rw_binds: vec![],
+            }],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent.agent_id, capabilities),
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let err_m2 = call_err(
+        &sock_m2,
+        SyscallRequest::Exec {
+            agent_id: aid_m2,
+            cap_id: caps_m2[0].cap_id,
+            bin: "/usr/bin/true".into(),
+            args: vec![],
+            timeout_ms: Some(5000),
+        },
+    )
+    .await;
+    assert_eq!(err_m2.code, ErrorCode::SandboxUnavailable);
+    let m2_metrics = match call_ok(&sock_m2, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => m,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert!(
+        m2_metrics.sandbox_denials >= 1,
+        "expected sandbox_denials >= 1 on SandboxUnavailable"
+    );
+    let m2_audit = match call_ok(&sock_m2, SyscallRequest::AuditTail { limit: Some(50) }).await {
+        ResponsePayload::AuditEntries(entries) => entries,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert!(
+        m2_audit.iter().any(|e| {
+            e.event_type == "SandboxDenied"
+                && e.payload.get("code").and_then(|v| v.as_str()) == Some("SandboxUnavailable")
+        }),
+        "expected critical SandboxDenied audit for SandboxUnavailable: {m2_audit:?}"
+    );
+    h_m2.shutdown();
+    h_m2.wait().await.expect("clean daemon shutdown");
 }
 
 #[tokio::test]
@@ -2282,11 +2426,24 @@ async fn v1_pillar3_protocol_versioning_and_clock_rollback() {
         }
     }
 
-    // 3. Health warns on clock rollback without failing healthy.
+    // 3. Health warns on clock rollback without failing healthy, and B2 audit log records ClockRollbackDetected once.
     match call_ok(&sock, SyscallRequest::DaemonHealth).await {
         ResponsePayload::Health(h) => {
             assert!(h.healthy);
             assert!(h.clock_rollback_detected);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    match call_ok(&sock, SyscallRequest::AuditTail { limit: Some(50) }).await {
+        ResponsePayload::AuditEntries(entries) => {
+            let rb_count = entries
+                .iter()
+                .filter(|e| e.event_type == "ClockRollbackDetected")
+                .count();
+            assert_eq!(
+                rb_count, 1,
+                "expected exactly 1 ClockRollbackDetected audit entry at boot, got {entries:?}"
+            );
         }
         other => panic!("unexpected payload: {other:?}"),
     }
@@ -2358,6 +2515,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             initial_scopes: vec![CapabilityScope::Net {
                 allowed_hosts: vec![
                     "127.0.0.1".into(),
+                    "localhost".into(),
                     "169.254.169.254".into(),
                     "::ffff:127.0.0.1".into(),
                 ],
@@ -2380,6 +2538,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
     let net_cap1 = caps1[0].cap_id;
     for url in [
         "http://127.0.0.1:8080/",
+        "http://localhost:8080/",
         "http://169.254.169.254/latest/meta-data/",
         "http://[::ffff:127.0.0.1]:8080/",
     ] {
@@ -2397,6 +2556,27 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
         .await;
         assert_eq!(err.code, ErrorCode::SandboxDenied, "url={url}");
     }
+    // B1: Verify DNS-resolved SSRF block emits critical SandboxDenied audit and increments sandbox_denials.
+    let net_metrics = match call_ok(&sock1, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => m,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert_eq!(net_metrics.sandbox_denials, 4);
+    let net_audit = match call_ok(&sock1, SyscallRequest::AuditTail { limit: Some(50) }).await {
+        ResponsePayload::AuditEntries(entries) => entries,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let dns_denied = net_audit.iter().any(|e| {
+        e.event_type == "SandboxDenied"
+            && e.payload
+                .get("message")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.contains("localhost") && m.contains("resolved to blocked IP"))
+    });
+    assert!(
+        dns_denied,
+        "expected critical SandboxDenied audit for localhost DNS resolution: {net_audit:?}"
+    );
     h_default.shutdown();
     h_default.wait().await.unwrap();
 

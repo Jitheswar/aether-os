@@ -236,7 +236,8 @@ fn jittered_backoff(base: Duration, attempt: u32) -> Duration {
     if max_jitter_ms == 0 {
         return exp;
     }
-    let rand_u64 = u64::from_le_bytes(Uuid::new_v4().as_bytes()[..8].try_into().unwrap());
+    let b = Uuid::new_v4().into_bytes();
+    let rand_u64 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     let jitter_ms = rand_u64 % (max_jitter_ms + 1);
     exp.saturating_add(Duration::from_millis(jitter_ms))
 }
@@ -531,6 +532,8 @@ impl InferenceProvider for OpenAiCompatProvider {
                     if cl > MAX_RESPONSE_BYTES as u64 {
                         if let Some(p) = probe {
                             p.fail();
+                        } else {
+                            self.breaker.record_upstream_failure();
                         }
                         return Err(KernelError::InferenceFailed(format!(
                             "OpenAI response content-length {cl} exceeds {MAX_RESPONSE_BYTES} byte limit"
@@ -539,12 +542,28 @@ impl InferenceProvider for OpenAiCompatProvider {
                 }
 
                 let mut buf = Vec::new();
-                while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                    KernelError::InferenceFailed(format!("read OpenAI response body: {e}"))
-                })? {
+                loop {
+                    let chunk_opt = match resp.chunk().await {
+                        Ok(c) => c,
+                        Err(e) => {
+                            if let Some(p) = probe {
+                                p.fail();
+                            } else {
+                                self.breaker.record_upstream_failure();
+                            }
+                            return Err(KernelError::InferenceFailed(format!(
+                                "read OpenAI response body: {e}"
+                            )));
+                        }
+                    };
+                    let Some(chunk) = chunk_opt else {
+                        break;
+                    };
                     if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
                         if let Some(p) = probe {
                             p.fail();
+                        } else {
+                            self.breaker.record_upstream_failure();
                         }
                         return Err(KernelError::InferenceFailed(format!(
                             "OpenAI response body exceeds {MAX_RESPONSE_BYTES} byte limit"

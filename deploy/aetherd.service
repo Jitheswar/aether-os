@@ -11,7 +11,7 @@
 
 [Unit]
 Description=AetherOS v1.0 User-Space AI Kernel Daemon
-Documentation=file:///home/jitheswar/Projects/OS/README.md
+Documentation=https://github.com/Jitheswar/aether-os
 After=default.target
 
 [Service]
