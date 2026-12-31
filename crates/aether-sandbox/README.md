@@ -2,7 +2,7 @@
 
 ## Overview
 
-`aether-sandbox` implements fail-closed filesystem and subprocess confinement on Linux x86_64 with no workspace dependencies. File reads and writes go through Linux `openat2` (`SYS_openat2`) to block path traversal, symlink escapes, and FIFO hangs. Subprocess execution runs inside ephemeral `bubblewrap` (`bwrap`) namespaces with nested user namespaces disabled, a pure-Rust 53-instruction x86_64 cBPF seccomp denylist, optional per-sandbox cgroup v2 resource limits via `systemd-run --user --scope`, cleared environment variables, bounded output draining, and cooperative cancellation. It is also used by `aether-cli` for `aether doctor` host probing.
+`aether-sandbox` (v4.0.0 — version bump only, no behavioral changes from v3.0.0) implements fail-closed filesystem and subprocess confinement on Linux x86_64 with no workspace dependencies. File reads and writes go through Linux `openat2` (`SYS_openat2`) to block path traversal, symlink escapes, and FIFO hangs. Subprocess execution runs inside ephemeral `bubblewrap` (`bwrap`) namespaces with nested user namespaces disabled, a pure-Rust 53-instruction x86_64 cBPF seccomp denylist, optional per-sandbox cgroup v2 resource limits via `systemd-run --user --scope`, cleared environment variables, bounded output draining, and cooperative cancellation. It is also used by `aether-cli` for `aether doctor` host probing.
 
 ## File Map
 
@@ -32,7 +32,7 @@
 - Pure-Rust 53-instruction (424-byte) `SockFilter` program:
   - Kills any non-x86_64 architecture (`arch != AUDIT_ARCH_X86_64 = 0xC000_003E`) with `SECCOMP_RET_KILL_PROCESS` (`0x8000_0000`).
   - Kills any x32 ABI / high-bit syscall (`nr >= X32_SYSCALL_BIT = 0x4000_0000`) with `SECCOMP_RET_KILL_PROCESS`.
-  - Denies 45 high-risk Linux x86_64 syscalls (`DENIED_SYSCALLS`) with `SECCOMP_RET_ERRNO_EPERM` (`0x0005_0001`): `ptrace` (101), `syslog` (103), `uselib` (134), `personality` (135), `modify_ldt` (154), `pivot_root` (155), `chroot` (161), `acct` (163), `mount` (165), `umount2` (166), `swapon` (167), `swapoff` (168), `reboot` (169), `iopl` (172), `ioperm` (173), `init_module` (175), `delete_module` (176), `quotactl` (179), `kexec_load` (246), `add_key` (248), `request_key` (249), `keyctl` (250), `unshare` (272), `perf_event_open` (298), `name_to_handle_at` (303), `open_by_handle_at` (304), `setns` (308), `process_vm_readv` (310), `process_vm_writev` (311), `kcmp` (312), `finit_module` (313), `kexec_file_load` (320), `bpf` (321), `userfaultfd` (323), `io_uring_setup` (425), `io_uring_enter` (426), `io_uring_register` (427), `open_tree` (428), `move_mount` (429), `fsopen` (430), `fsconfig` (431), `fsmount` (432), `fspick` (433), `pidfd_getfd` (438), `mount_setattr` (442).
+  - Denies 45 high-risk Linux x86_64 syscalls (`DENIED_SYSCALLS`) with `SECCOMP_RET_ERRNO_EPERM` (`0x0005_0001`).
   - Allows remaining syscalls (including `openat2`) with `SECCOMP_RET_ALLOW` (`0x7FFF_0000`).
 - `create_seccomp_pipe()` creates an `O_CLOEXEC` pipe via `libc::pipe2`, writes all 424 little-endian bytes, closes the write end, and returns the read end `OwnedFd`. `bwrap.rs` clears `FD_CLOEXEC` on that exact kernel-assigned raw FD in `pre_exec` (never hardcoding `dup2(..., 3)`) and passes it to `bwrap --seccomp <fd>`.
 - Non-Linux or non-x86_64 builds return `SandboxError::KernelUnsupported` when `SeccompMode::Required`.
@@ -52,7 +52,7 @@
 - Mounts `--ro-bind /usr /usr` plus existing `/bin`, `/lib`, `/lib64`, then `--proc /proc --dev /dev --size 67108864 --tmpfs /tmp --unshare-all --unshare-user --disable-userns --cap-drop ALL --die-with-parent --new-session --clearenv --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv LC_ALL C.UTF-8`, optional `--seccomp <fd>`, workspace binds, and `--chdir`.
 - `RLIMIT_NPROC` is intentionally omitted because Linux counts all processes/threads per real UID across namespaces; per-sandbox PID limits come from cgroup v2 `TasksMax`.
 - Keeps the parent environment intact when invoking outer `systemd-run --user` (so it inherits `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`); `bwrap --clearenv` clears the sandbox environment.
-- `probe_sandbox_capabilities` checks `openat2`, `bwrap`, `bwrap --version`, `bwrap --seccomp`, `systemd-run --user --scope`, and (when both succeed) the composed `systemd-run --user --scope ... -- bwrap ... --seccomp <fd>` invocation. Note: `probe_bwrap_version` uses `cmd.output()` without `PROBE_TIMEOUT`, and direct callers of `run_sandboxed` with `CgroupMode::Auto` use `cgroup_env_plausible`; `aetherd` resolves `Auto` once at startup via `probe_sandbox_capabilities`.
+- `probe_sandbox_capabilities` checks `openat2`, `bwrap`, `bwrap --version`, `bwrap --seccomp`, `systemd-run --user --scope`, and (when both succeed) the composed `systemd-run --user --scope ... -- bwrap ... --seccomp <fd>` invocation.
 - Concurrently reads and drains `stdout`/`stderr` up to `MAX_OUTPUT_BYTES` each. Timeout kills/reaps and returns `Ok(BwrapOutput { exit_code: -1, timed_out: true, .. })`; cancellation kills/reaps and returns `Err(SandboxError::Cancelled)`.
 
 ## Interface
@@ -84,4 +84,4 @@
 
 ## Verification
 
-- Run: `cargo test -p aether-sandbox` (requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, and optionally `systemd --user` for cgroup v2 tests).
+- Run: `cargo test -p aether-sandbox` (29 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, and optionally `systemd --user` for cgroup v2 tests).

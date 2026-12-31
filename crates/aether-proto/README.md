@@ -2,55 +2,55 @@
 
 ## Overview
 
-`aether-proto` (v3.0.0) is the leaf wire-protocol crate shared by `aether-kernel`, `aetherd`, and `aether-cli`. It has no workspace dependencies and defines all identifier types, capability scopes, protocol v4 RPC envelopes, syscall request/response enums (53 requests / 49 responses), 12 error codes, telemetry DTOs, and the length-prefixed JSON framing codec used over the Unix Domain Socket (UDS).
+`aether-proto` (v4.0.0) is the leaf wire-protocol crate shared by `aether-kernel`, `aetherd`, and `aether-cli`. It has no workspace dependencies, contains zero `unsafe` blocks, and defines all identifier types, safe-Rust `SecretString`, 10 `CapabilityScope` variants, protocol v5 RPC envelopes, syscall request/response enums (60 requests / 56 responses), 13 error codes, telemetry DTOs, and the length-prefixed JSON framing codec used over the Unix Domain Socket (UDS).
 
 ## File Map
 
 | File | Responsibility |
 | :--- | :--- |
 | `src/lib.rs` | Re-exports `codec`, `syscall`, and `types` items at the crate root. |
-| `src/types.rs` | Protocol version constants (`PROTOCOL_VERSION = 4`), core newtypes (`AgentId`, `CapId`, `PageId`, `SwarmId`, `CheckpointId`, `ApprovalId`, `TriggerId`), lifecycle/role/zone/HTTP/swarm/approval/trigger enums, 9 `CapabilityScope` variants, 12 `ErrorCode`s, and DTO structs (including `CheckpointInfo`, `VcmCompactResult`, `PendingApprovalRecord`, `TriggerInfo`, `SwarmInfo`, `SwarmMemberInfo`, `SwarmPostView`, `SwarmTaskSpec`, `SwarmWorkerResult`, `BackupVerifyResult`, `MetricsSnapshot`, `HealthReport`, `SandboxCapabilities`, `BackupManifest`, `AuditCheckpointRecord`, `AgentInfo`, `CapabilityRecord`, `VcmPageInfo`, `VcmInspectInfo`, `SemFsHit`, `KernelEvent`, `AuditEntryView`, `AuditVerifyResult`, `DaemonStatus`). |
-| `src/syscall.rs` | RPC envelopes (`RequestEnvelope`, `ResponseEnvelope`, `RawRequestHeader`, `ProtocolError`, `SyscallResponse`) and the `SyscallRequest` (53 variants) / `ResponsePayload` (49 variants) enums. |
+| `src/types.rs` | Protocol version constants (`PROTOCOL_VERSION = 5`), core newtypes (`AgentId`, `CapId`, `PageId`, `SwarmId`, `CheckpointId`, `ApprovalId`, `TriggerId`), safe-Rust `SecretString`, lifecycle/role/zone/HTTP/swarm/approval/trigger enums, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), 13 `ErrorCode`s (incl. `RateLimited`), and DTO structs (incl. `SecretMetadata`, `ProviderProfileInfo`, `ProviderHealth`, `PruneSkippedAgent`, `AgentPruneResult`, `CheckpointInfo`, `VcmCompactResult`, `PendingApprovalRecord`, `TriggerInfo`, `SwarmInfo`, `SwarmMemberInfo`, `SwarmPostView`, `SwarmTaskSpec`, `SwarmWorkerResult`, `BackupVerifyResult`, `MetricsSnapshot`, `HealthReport`, `SandboxCapabilities`, `BackupManifest`, `AuditCheckpointRecord`, `AgentInfo`, `CapabilityRecord`, `VcmPageInfo`, `VcmInspectInfo`, `SemFsHit`, `KernelEvent`, `AuditEntryView`, `AuditVerifyResult`, `DaemonStatus`). |
+| `src/syscall.rs` | RPC envelopes (`RequestEnvelope`, `ResponseEnvelope`, `RawRequestHeader`, `ProtocolError`, `SyscallResponse`) and the `SyscallRequest` (60 variants) / `ResponsePayload` (56 variants) enums. |
 | `src/codec.rs` | Sync `encode_frame` / `decode_frame` and async Tokio `read_frame` / `write_frame` enforcing `MAX_FRAME_BYTES`. |
 
-## Wire Framing & Protocol v4 Compatibility
+## Wire Framing & Protocol v5 Compatibility
 
 Frames use a 4-byte big-endian `u32` payload length prefix followed by UTF-8 JSON bytes:
 
 - `MAX_FRAME_BYTES: usize = 1_048_576` (1 MiB).
-- `PROTOCOL_VERSION: u16 = 4` (`v0.1 = 1`, `v1.0 = 2`, `v2.0 = 3`, `v3.0 = 4`). `RequestEnvelope` and `ResponseEnvelope` default missing `protocol_version` to `1` (`default_legacy_protocol_version()`).
-- `RawRequestHeader` performs two-phase decoding: `is_supported_protocol_version` / `check_version()` validates `1..=PROTOCOL_VERSION` (`1..=4`) before deserializing `syscall: serde_json::Value`, returning `ErrorCode::UnsupportedProtocolVersion` on `0` or `>= 5`. Server responses carry `protocol_version = 4`.
-- Backward-compatible `#[serde(default)]` fields:
-  - `CapabilityRecord.require_approval: bool` defaults to `false`.
-  - `SyscallRequest::{SpawnAgent, CapGrant, CapAttenuate, AgentFork}.require_approval: bool` defaults to `false`.
-  - `VcmPageInfo.summary_covers_until_seq: Option<u64>` defaults to `None`.
-  - `MetricsSnapshot` v3.0 fields (`checkpoints_total`, `vcm_compactions_total`, `approvals_pending`, `approvals_approved_total`, `approvals_denied_total`, `approvals_expired_total`, `triggers_active`, `trigger_fires_total`, `trigger_skips_total`, `trigger_auto_pauses_total`) and v2.0 fields (`swarms_active`, `swarm_posts_total`, `parallel_delegations_total`, `turn_queue_depth`) all default to `0`.
-  - `CapabilityScope::Net.allowed_methods` defaults to `[HttpMethod::Get, HttpMethod::Head]` (`default_net_allowed_methods()`).
-  - `HttpFetch.body_utf8` defaults to `None`; `DelegateSwarm.workers_can_read` defaults to `false`; `SwarmRead.wait_ms` defaults to `None`.
-  - `DaemonStatus.sandbox` defaults to `SandboxCapabilities::default()`; `VcmInspectInfo.chars_per_token_milli` defaults to `4000` (`default_chars_per_token_milli()`).
+- `PROTOCOL_VERSION: u16 = 5` (`v0.1 = 1`, `v1.0 = 2`, `v2.0 = 3`, `v3.0 = 4`, `v4.0 = 5`). `RequestEnvelope` and `ResponseEnvelope` default missing `protocol_version` to `1` (`default_legacy_protocol_version()`).
+- `RawRequestHeader` performs two-phase decoding: `is_supported_protocol_version` / `check_version()` validates `1..=PROTOCOL_VERSION` (`1..=5`) before deserializing `syscall: serde_json::Value`, returning `ErrorCode::UnsupportedProtocolVersion` on `0` or `>= 6`. Server responses carry `protocol_version = 5`.
+- Backward-compatible `#[serde(default)]` v4.0 additions:
+  - `CapabilityScope::Infer.allowed_models: Vec<String>` defaults to empty (unrestricted).
+  - `AgentInfo.model: Option<String>` and `SwarmTaskSpec.model: Option<String>` default to `None`.
+  - `CapabilityRecord.max_calls_per_minute: Option<u32>` defaults to `None`.
+  - `HealthReport.provider_circuits: Vec<ProviderHealth>` defaults to empty.
+  - `AgentPruneResult.deleted_swarm_members: usize` defaults to `0`.
+  - `SyscallRequest`: `model` on `SpawnAgent`/`AgentFork`/`Ask`/`VcmCompact`/`DelegateGoldfish`, `max_calls_per_minute` on `SpawnAgent`/`AgentFork`/`CapGrant`/`CapAttenuate`, `auth_secret` on `HttpFetch`, `resume_if_preempted` on `AgentTopUpBudget`, `dry_run` on `AgentPrune`.
+  - `MetricsSnapshot` v4.0 fields (`secrets_stored`, `secret_injections_total`, `secret_denials_total`, `rate_limit_denials_total`, `provider_fallbacks_total`, `budget_topups_total`, `agents_pruned_total`) plus all v2.0/v3.0 counter/gauge fields default to `0`.
+- Inherited v2.0/v3.0 defaults remain intact (`require_approval = false`, `summary_covers_until_seq = None`, `Net.allowed_methods = [Get, Head]`, `chars_per_token_milli = 4000`).
 
-## Key v3.0 Additions
+## Key v4.0 Additions
 
-- **New IDs**: `CheckpointId(pub Uuid)`, `ApprovalId(pub Uuid)`, `TriggerId(pub Uuid)`.
-- **New DTOs & Enums**:
-  - `CheckpointInfo`, `VcmCompactResult` (includes `summary_covers_until_seq: Option<u64>`).
-  - `ApprovalStatus` (`Pending`, `Approved`, `Denied`, `Expired`, `Cancelled`), `ApprovalDecision` (`Approved`, `Denied`), `PendingApprovalRecord`.
-  - `TriggerKind` (`Interval { interval_ms }`, `OneShot { delay_ms }`, `SwarmMention { swarm_id, mention_tag }`), `TriggerState` (`Active`, `Paused`, `Disabled`), `TriggerInfo`.
-- **Approval & Compaction Fields**: `#[serde(default)] require_approval: bool` on `CapabilityRecord` and `SyscallRequest::{SpawnAgent, CapGrant, CapAttenuate, AgentFork}`; `#[serde(default)] summary_covers_until_seq: Option<u64>` on `VcmPageInfo`.
-- **MetricsSnapshot (35 fields -> 39 Prometheus series)**: 33 scalar `u64` fields + 2 `LatencyStats` structs (`inference_latency`, `exec_latency`, each expanding to `_count`, `_sum_ms`, `_max_ms`). v3.0 adds 10 `#[serde(default)]` scalar fields (8 counters + 2 gauges: `approvals_pending`, `triggers_active`).
-- **12 New Syscalls (`SyscallRequest`)**: `AgentCheckpoint`, `AgentCheckpointList`, `AgentCheckpointDelete`, `AgentRewind`, `AgentFork`, `VcmCompact`, `ApprovalList`, `ApprovalDecide`, `TriggerCreate`, `TriggerList`, `TriggerSetState`, `TriggerDelete`.
-- **12 New Responses (`ResponsePayload`)**: `CheckpointCreated`, `CheckpointList`, `CheckpointDeleted`, `AgentRewound`, `AgentForked`, `VcmCompacted`, `ApprovalList`, `ApprovalDecided`, `TriggerCreated`, `TriggerList`, `TriggerUpdated`, `TriggerDeleted`.
+- **`SecretString`**: `#[serde(transparent)]` wrapper around `String` exposing `new`, `as_str`, `len`, `is_empty`; manual `Debug` formats `"[REDACTED]"`; `Display` intentionally unimplemented; `Drop` calls `self.0.clear()`. Used only in `SyscallRequest::SecretSet.value` and daemon-internal secret loading.
+- **`ErrorCode::RateLimited`** (13 total `ErrorCode` variants).
+- **`CapabilityScope::SecretUse { secret_name, allowed_hosts, header_name, scheme_prefix }`** (10 total `CapabilityScope` variants) and **`Infer.allowed_models`**.
+- **5 New DTOs**: `SecretMetadata`, `ProviderProfileInfo`, `ProviderHealth`, `PruneSkippedAgent`, `AgentPruneResult`.
+- **MetricsSnapshot (42 fields -> 46 Prometheus series)**: 40 scalar `u64` fields + 2 `LatencyStats` structs (`inference_latency`, `exec_latency`, each expanding to `_count`, `_sum_ms`, `_max_ms`). v4.0 adds 7 `#[serde(default)]` scalar fields (6 counters + 1 gauge: `secrets_stored`).
+- **7 New Syscalls (`SyscallRequest`, 53 -> 60)**: `SecretSet`, `SecretList`, `SecretDelete`, `ProviderList`, `AgentTopUpBudget`, `AuditQuery`, `AgentPrune`.
+- **7 New Responses (`ResponsePayload`, 49 -> 56)**: `SecretStored`, `SecretList`, `SecretDeleted`, `ProviderList`, `AgentBudgetToppedUp`, `AuditQueryResult`, `AgentsPruned`.
 
 ## Invariants
 
-- Strictly leaf crate with zero workspace dependencies and zero I/O beyond Tokio `io-util` framing.
-- `is_supported_protocol_version` accepts `1..=4` and rejects `0` and `>= 5`.
+- Strictly leaf crate with zero workspace dependencies, zero `unsafe` blocks, and zero I/O beyond Tokio `io-util` framing.
+- `is_supported_protocol_version` accepts `1..=5` and rejects `0` and `>= 6`.
+- `SecretString` never appears in response, `KernelEvent`, or `AuditEntry` DTOs.
 - Frames exceeding `MAX_FRAME_BYTES` (`1_048_576`) are rejected before JSON decoding.
-- All v2.0/v3.0 additive fields carry `#[serde(default)]` so v1–v3 clients remain wire-compatible.
+- All v2.0–v4.0 additive fields carry `#[serde(default)]` so v1–v5 clients remain wire-compatible.
 
 ## Side Effects
 
-- None (pure data types, serde serialization, and byte-slice/async stream framing).
+- None (pure data types, serde serialization, buffer clearing on `SecretString::drop`, and byte-slice/async stream framing).
 
 ## Dependencies
 
@@ -59,4 +59,4 @@ Frames use a 4-byte big-endian `u32` payload length prefix followed by UTF-8 JSO
 
 ## Verification
 
-- Run: `cargo test -p aether-proto` (15 passed)
+- Run: `cargo test -p aether-proto` (16 passed)
