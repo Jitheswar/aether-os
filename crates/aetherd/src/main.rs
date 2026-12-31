@@ -201,10 +201,19 @@ async fn main() {
         "aetherd listening"
     );
 
-    wait_for_shutdown_signal().await;
-    handle.shutdown();
+    let shutdown_tok = handle.shutdown_token();
+    let wait_fut = handle.wait();
+    tokio::pin!(wait_fut);
 
-    if let Err(err) = handle.wait().await {
+    let result = tokio::select! {
+        res = &mut wait_fut => res,
+        _ = wait_for_shutdown_signal() => {
+            shutdown_tok.cancel();
+            wait_fut.await
+        }
+    };
+
+    if let Err(err) = result {
         tracing::error!(error = %err, "aetherd exited with error");
         std::process::exit(1);
     }

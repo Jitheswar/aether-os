@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 thiserror.workspace = true
 libc.workspace = true
-tracing.workspace = true
 tokio = { workspace = true, features = ["macros", "process", "time", "io-util"] }
 tokio-util.workspace = true
 uuid.workspace = true

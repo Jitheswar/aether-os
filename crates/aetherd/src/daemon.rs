@@ -92,6 +92,10 @@ impl DaemonHandle {
         self.shutdown.cancel();
     }
 
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
+    }
+
     pub async fn wait(mut self) -> Result<(), DaemonError> {
         if let Some(task) = self.task.take() {
             task.await.map_err(|e| DaemonError::Join(e.to_string()))?
@@ -103,6 +107,7 @@ impl DaemonHandle {
 
 struct DaemonCtx {
     kernel: Arc<Mutex<Kernel>>,
+    mutation_lock: Arc<tokio::sync::Mutex<()>>,
     state: StateStore,
     audit: AuditActor,
     semfs: SemFsStore,
@@ -339,6 +344,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     let shutdown = CancellationToken::new();
     let ctx = Arc::new(DaemonCtx {
         kernel: Arc::new(Mutex::new(kernel)),
+        mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         state,
         audit,
         semfs,
@@ -629,6 +635,15 @@ async fn audit_if_sandbox_denied(
             json!({ "op": op, "code": err.code, "message": err.message }),
         )
         .await;
+    } else if err.code == ErrorCode::BudgetPreempted {
+        let _ = audit_critical(
+            ctx,
+            actor_uid,
+            agent_id,
+            "BudgetPreempted",
+            json!({ "op": op, "code": err.code, "message": err.message }),
+        )
+        .await;
     }
 }
 
@@ -636,6 +651,32 @@ fn canonicalize_dir_nosymlink(path: &Path) -> Result<PathBuf, SandboxError> {
     let _fd = open_dir_path_nosymlink(path)?;
     fs::canonicalize(path)
         .map_err(|e| SandboxError::Io(format!("canonicalize {}: {e}", path.display())))
+}
+
+fn canonicalize_exec_bin(path: &Path) -> Result<PathBuf, SandboxError> {
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(SandboxError::PathEscape(format!(
+            "Exec binary path must be absolute without '..': {}",
+            path.display()
+        )));
+    }
+    let canon = fs::canonicalize(path).map_err(|e| {
+        SandboxError::BinNotAllowed(format!("Exec binary {} invalid: {e}", path.display()))
+    })?;
+    let meta = fs::metadata(&canon).map_err(|e| {
+        SandboxError::BinNotAllowed(format!("Exec binary {} stat failed: {e}", canon.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(SandboxError::BinNotAllowed(format!(
+            "Exec binary {} is not a regular file",
+            canon.display()
+        )));
+    }
+    Ok(canon)
 }
 
 fn canonicalize_scope(scope: CapabilityScope) -> Result<CapabilityScope, SandboxError> {
@@ -664,8 +705,22 @@ fn canonicalize_scope(scope: CapabilityScope) -> Result<CapabilityScope, Sandbox
             for p in rw_binds {
                 rw.push(canonicalize_dir_nosymlink(&p)?);
             }
+            let mut canon_bins = Vec::with_capacity(allowed_bins.len());
+            for bin in allowed_bins {
+                let canon_bin = canonicalize_exec_bin(&bin)?;
+                if rw.iter().any(|r| canon_bin.starts_with(r)) {
+                    return Err(SandboxError::PathEscape(format!(
+                        "Exec allowed_bin {} resolves to {} inside rw_bind",
+                        bin.display(),
+                        canon_bin.display()
+                    )));
+                }
+                if !canon_bins.contains(&canon_bin) {
+                    canon_bins.push(canon_bin);
+                }
+            }
             Ok(CapabilityScope::Exec {
-                allowed_bins,
+                allowed_bins: canon_bins,
                 workdir,
                 ro_binds: ro,
                 rw_binds: rw,
@@ -945,6 +1000,19 @@ async fn execute_bwrap_exec(
         }
     };
 
+    let bin_path_raw = PathBuf::from(bin);
+    let canon_bin = match tokio::task::spawn_blocking(move || canonicalize_exec_bin(&bin_path_raw))
+        .await
+        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+    {
+        Ok(p) => p,
+        Err(e) => {
+            let pe = map_sandbox_err(e);
+            audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "exec", &pe).await;
+            return Err(pe);
+        }
+    };
+
     let _heavy = ctx
         .heavy_ops
         .clone()
@@ -955,7 +1023,7 @@ async fn execute_bwrap_exec(
     let spec = BwrapSpec {
         bwrap_bin: ctx.bwrap_bin.clone(),
         allowed_bins,
-        bin: PathBuf::from(bin),
+        bin: canon_bin,
         args,
         workdir,
         ro_binds,
@@ -997,6 +1065,7 @@ async fn execute_semfs_query(
     agent_id: AgentId,
     query: &str,
     top_k: usize,
+    require_fs_read: bool,
 ) -> Result<Vec<aether_proto::SemFsHit>, ProtocolError> {
     let (fs_roots, query_prefixes) = {
         let now = now_ms();
@@ -1021,6 +1090,15 @@ async fn execute_semfs_query(
         let err = proto_err(
             ErrorCode::CapabilityDenied,
             format!("agent {agent_id} holds no active SemFsQuery capability"),
+        );
+        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "semfs_query", &err).await;
+        return Err(err);
+    }
+
+    if require_fs_read && fs_roots.is_empty() {
+        let err = proto_err(
+            ErrorCode::CapabilityDenied,
+            format!("agent {agent_id} holds no active FsRead capability for SemFS recall"),
         );
         audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "semfs_query", &err).await;
         return Err(err);
@@ -1081,10 +1159,18 @@ async fn dispatch_syscall(
             path_bounds,
             ttl_secs,
         } => {
+            let _mutation = ctx.mutation_lock.lock().await;
+
             // Canonicalize directory paths via openat2 outside Kernel mutex.
             let mut canon_scopes = Vec::with_capacity(initial_scopes.len());
             for scope in initial_scopes {
-                canon_scopes.push(canonicalize_scope_blocking(scope).await?);
+                match canonicalize_scope_blocking(scope).await {
+                    Ok(cs) => canon_scopes.push(cs),
+                    Err(pe) => {
+                        audit_if_sandbox_denied(ctx, actor_uid, parent_id, "SpawnAgent", &pe).await;
+                        return Err(pe);
+                    }
+                }
             }
             let canon_bounds = match path_bounds {
                 Some(bounds) => {
@@ -1094,8 +1180,21 @@ async fn dispatch_syscall(
                             tokio::task::spawn_blocking(move || canonicalize_dir_nosymlink(&b))
                                 .await
                                 .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
-                                .map_err(map_sandbox_err)?;
-                        out.push(cb);
+                                .map_err(map_sandbox_err);
+                        match cb {
+                            Ok(dir) => out.push(dir),
+                            Err(pe) => {
+                                audit_if_sandbox_denied(
+                                    ctx,
+                                    actor_uid,
+                                    parent_id,
+                                    "SpawnAgent",
+                                    &pe,
+                                )
+                                .await;
+                                return Err(pe);
+                            }
+                        }
                     }
                     Some(out)
                 }
@@ -1194,6 +1293,7 @@ async fn dispatch_syscall(
         }
 
         SyscallRequest::PauseAgent { agent_id } => {
+            let _mutation = ctx.mutation_lock.lock().await;
             let now = now_ms();
             let info = lock_kernel(&ctx.kernel)?
                 .pause_agent(agent_id, now)
@@ -1210,6 +1310,7 @@ async fn dispatch_syscall(
         }
 
         SyscallRequest::ResumeAgent { agent_id } => {
+            let _mutation = ctx.mutation_lock.lock().await;
             let now = now_ms();
             let info = lock_kernel(&ctx.kernel)?
                 .resume_agent(agent_id, now)
@@ -1226,6 +1327,7 @@ async fn dispatch_syscall(
         }
 
         SyscallRequest::KillAgent { agent_id } => {
+            let _mutation = ctx.mutation_lock.lock().await;
             let now = now_ms();
             // 1. Validate and preview cascade without mutating Kernel.
             let preview = {
@@ -1303,7 +1405,14 @@ async fn dispatch_syscall(
             scope,
             ttl_secs,
         } => {
-            let scope = canonicalize_scope_blocking(scope).await?;
+            let _mutation = ctx.mutation_lock.lock().await;
+            let scope = match canonicalize_scope_blocking(scope).await {
+                Ok(s) => s,
+                Err(pe) => {
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "CapGrant", &pe).await;
+                    return Err(pe);
+                }
+            };
             let now = now_ms();
             let record = {
                 let k = lock_kernel(&ctx.kernel)?;
@@ -1347,7 +1456,21 @@ async fn dispatch_syscall(
             scope,
             ttl_secs,
         } => {
-            let scope = canonicalize_scope_blocking(scope).await?;
+            let _mutation = ctx.mutation_lock.lock().await;
+            let scope = match canonicalize_scope_blocking(scope).await {
+                Ok(s) => s,
+                Err(pe) => {
+                    audit_if_sandbox_denied(
+                        ctx,
+                        actor_uid,
+                        Some(target_agent_id),
+                        "CapAttenuate",
+                        &pe,
+                    )
+                    .await;
+                    return Err(pe);
+                }
+            };
             let now = now_ms();
             let record = {
                 let k = lock_kernel(&ctx.kernel)?;
@@ -1399,6 +1522,7 @@ async fn dispatch_syscall(
         }
 
         SyscallRequest::CapRevoke { cap_id } => {
+            let _mutation = ctx.mutation_lock.lock().await;
             let now = now_ms();
             let (owner, to_revoke) = {
                 let k = lock_kernel(&ctx.kernel)?;
@@ -1583,6 +1707,7 @@ async fn dispatch_syscall(
                 agent_id,
                 &query,
                 top_k.unwrap_or(DEFAULT_SEMFS_TOP_K),
+                false,
             )
             .await?;
             Ok(ResponsePayload::SemFsQueryResult { hits })
@@ -1902,9 +2027,9 @@ async fn handle_ask(
         .map_err(map_kernel_err)?;
     }
 
-    // 2. Optional SemFS recall into Zone 2.
+    // 2. Optional SemFS recall into Zone 2 (requires BOTH active SemFsQuery + FsRead caps).
     if let Some(q) = recall_query {
-        let hits = execute_semfs_query(ctx, actor_uid, agent_id, &q, recall_k).await?;
+        let hits = execute_semfs_query(ctx, actor_uid, agent_id, &q, recall_k, true).await?;
         if !hits.is_empty() {
             let mut text = String::from("Relevant recalled context:\n");
             for (i, h) in hits.iter().enumerate() {
@@ -1930,7 +2055,7 @@ async fn handle_ask(
 
     for step in 0..max_steps.max(1) {
         // 3. Pre-flight budget check & prompt assembly.
-        let req = {
+        let req_res: Result<Option<InferenceRequest>, ProtocolError> = (|| {
             let now = now_ms();
             let k = lock_kernel(&ctx.kernel)?;
             let agent = k
@@ -1951,7 +2076,7 @@ async fn handle_ask(
                 .map(|m| estimate_page_tokens(&m.content, m.tool_calls.as_deref()) as u64)
                 .sum();
             if agent.token_budget_used.saturating_add(est_prompt) > agent.token_budget_total {
-                None
+                Ok(None)
             } else {
                 let infer_max = k
                     .active_caps_for_agent(agent_id, now)
@@ -1974,13 +2099,20 @@ async fn handle_ask(
                     .token_budget_total
                     .saturating_sub(agent.token_budget_used);
                 let max_tokens = infer_max.min(remaining.max(1).min(u32::MAX as u64) as u32);
-                Some(InferenceRequest {
+                Ok(Some(InferenceRequest {
                     model: ctx.provider_model.clone(),
                     messages,
                     tools: tools.clone(),
                     max_tokens,
                     temperature: 0.0,
-                })
+                }))
+            }
+        })();
+        let req = match req_res {
+            Ok(r) => r,
+            Err(pe) => {
+                audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "Ask", &pe).await;
+                return Err(pe);
             }
         };
 
@@ -2002,19 +2134,31 @@ async fn handle_ask(
         let resp = tokio::select! {
             _ = combined_cancel.0.cancelled() => {
                 let now = now_ms();
-                let budget_remaining = {
+                let (transitioned, budget_remaining) = {
                     let mut k = lock_kernel(&ctx.kernel)?;
                     k.clear_ephemeral(agent_id);
-                    let _ = k.transition_agent(agent_id, AgentState::Ready, now);
-                    k.get_agent(agent_id)
+                    let st = k.get_agent(agent_id).map(|a| a.state);
+                    let transitioned = if matches!(
+                        st,
+                        Some(AgentState::Inferring | AgentState::WaitingTool)
+                    ) {
+                        k.transition_agent(agent_id, AgentState::Ready, now).is_ok()
+                    } else {
+                        false
+                    };
+                    let remaining = k
+                        .get_agent(agent_id)
                         .map(|a| a.token_budget_total.saturating_sub(a.token_budget_used))
-                        .unwrap_or(0)
+                        .unwrap_or(0);
+                    (transitioned, remaining)
                 };
-                let st = ctx.state.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    st.update_agent_state(agent_id, AgentState::Ready, now)
-                })
-                .await;
+                if transitioned {
+                    let st = ctx.state.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        st.update_agent_state(agent_id, AgentState::Ready, now)
+                    })
+                    .await;
+                }
                 guard.disarm();
                 return Ok(ResponsePayload::AskResult {
                     outcome: AskOutcome::Cancelled,
@@ -2245,6 +2389,107 @@ fn format_tool_error(err: &ProtocolError) -> String {
     .to_string()
 }
 
+fn normalize_ask_fs_rel_path(
+    cap_root: &Path,
+    args: &serde_json::Value,
+    raw_rel_path: &str,
+) -> Result<String, ProtocolError> {
+    let raw_path = Path::new(raw_rel_path);
+    let combined = if let Some(root_str) = args.get("root").and_then(|v| v.as_str()) {
+        let arg_root = Path::new(root_str);
+        if !arg_root.is_absolute()
+            || arg_root
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(proto_err(
+                ErrorCode::SandboxDenied,
+                format!("invalid root argument: {root_str}"),
+            ));
+        }
+        let sub_root = arg_root.strip_prefix(cap_root).map_err(|_| {
+            proto_err(
+                ErrorCode::CapabilityDenied,
+                format!(
+                    "root {root_str} is outside capability root {}",
+                    cap_root.display()
+                ),
+            )
+        })?;
+        if raw_path.is_absolute() {
+            if !raw_path.starts_with(arg_root)
+                || raw_path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(proto_err(
+                    ErrorCode::SandboxDenied,
+                    format!("path {raw_rel_path} escapes requested root {root_str}"),
+                ));
+            }
+            raw_path
+                .strip_prefix(cap_root)
+                .map_err(|_| {
+                    proto_err(
+                        ErrorCode::SandboxDenied,
+                        format!("path {raw_rel_path} is outside capability root"),
+                    )
+                })?
+                .to_path_buf()
+        } else {
+            if raw_path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(proto_err(
+                    ErrorCode::SandboxDenied,
+                    format!("path traversal rejected: {raw_rel_path}"),
+                ));
+            }
+            if sub_root.as_os_str().is_empty() {
+                raw_path.to_path_buf()
+            } else {
+                sub_root.join(raw_path)
+            }
+        }
+    } else if raw_path.is_absolute() {
+        if raw_path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(proto_err(
+                ErrorCode::SandboxDenied,
+                format!("path traversal rejected: {raw_rel_path}"),
+            ));
+        }
+        raw_path
+            .strip_prefix(cap_root)
+            .map_err(|_| {
+                proto_err(
+                    ErrorCode::SandboxDenied,
+                    format!(
+                        "path {raw_rel_path} is outside capability root {}",
+                        cap_root.display()
+                    ),
+                )
+            })?
+            .to_path_buf()
+    } else {
+        return Ok(raw_rel_path.to_string());
+    };
+
+    let s = combined
+        .to_str()
+        .ok_or_else(|| proto_err(ErrorCode::InvalidRequest, "path is not valid UTF-8"))?;
+    if s.is_empty() {
+        return Err(proto_err(
+            ErrorCode::SandboxDenied,
+            "normalized relative path is empty",
+        ));
+    }
+    Ok(s.to_string())
+}
+
 async fn run_ask_tool(
     ctx: &DaemonCtx,
     actor_uid: u32,
@@ -2252,12 +2497,37 @@ async fn run_ask_tool(
     tool_name: &str,
     args: &serde_json::Value,
 ) -> String {
+    let mut normalized_args = args.clone();
+    if tool_name == "exec" {
+        if let Some(bin_str) = args.get("bin").and_then(|v| v.as_str()) {
+            let bin_pb = PathBuf::from(bin_str);
+            match tokio::task::spawn_blocking(move || canonicalize_exec_bin(&bin_pb)).await {
+                Ok(Ok(canon)) => {
+                    if let Some(obj) = normalized_args.as_object_mut() {
+                        obj.insert(
+                            "bin".to_string(),
+                            serde_json::Value::String(canon.to_string_lossy().into_owned()),
+                        );
+                    }
+                }
+                Ok(Err(e)) => {
+                    let pe = map_sandbox_err(e);
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                    return format_tool_error(&pe);
+                }
+                Err(e) => {
+                    return format_tool_error(&proto_err(ErrorCode::Internal, e.to_string()));
+                }
+            }
+        }
+    }
+
     let resolved = {
         let k = match lock_kernel(&ctx.kernel) {
             Ok(g) => g,
             Err(e) => return format_tool_error(&e),
         };
-        k.resolve_tool_cap(agent_id, tool_name, args, now_ms())
+        k.resolve_tool_cap(agent_id, tool_name, &normalized_args, now_ms())
     };
     let (cap, cap_token) = match resolved {
         Ok(v) => v,
@@ -2276,7 +2546,19 @@ async fn run_ask_tool(
                     "fs_read missing 'rel_path' string",
                 ));
             };
-            match execute_fs_read(ctx, actor_uid, agent_id, &cap, rel_path).await {
+            let CapabilityScope::FsRead { root: cap_root } = &cap.scope else {
+                let pe = proto_err(ErrorCode::CapabilityDenied, "capability is not FsRead");
+                audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                return format_tool_error(&pe);
+            };
+            let eff_rel = match normalize_ask_fs_rel_path(cap_root, args, rel_path) {
+                Ok(p) => p,
+                Err(pe) => {
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                    return format_tool_error(&pe);
+                }
+            };
+            match execute_fs_read(ctx, actor_uid, agent_id, &cap, &eff_rel).await {
                 Ok((content, _)) => content,
                 Err(pe) => format_tool_error(&pe),
             }
@@ -2294,13 +2576,25 @@ async fn run_ask_tool(
                     "fs_write missing 'content_utf8' string",
                 ));
             };
-            match execute_fs_write(ctx, actor_uid, agent_id, &cap, rel_path, content).await {
+            let CapabilityScope::FsWrite { root: cap_root } = &cap.scope else {
+                let pe = proto_err(ErrorCode::CapabilityDenied, "capability is not FsWrite");
+                audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                return format_tool_error(&pe);
+            };
+            let eff_rel = match normalize_ask_fs_rel_path(cap_root, args, rel_path) {
+                Ok(p) => p,
+                Err(pe) => {
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                    return format_tool_error(&pe);
+                }
+            };
+            match execute_fs_write(ctx, actor_uid, agent_id, &cap, &eff_rel, content).await {
                 Ok(bytes) => json!({ "bytes": bytes }).to_string(),
                 Err(pe) => format_tool_error(&pe),
             }
         }
         "exec" => {
-            let Some(bin) = args.get("bin").and_then(|v| v.as_str()) else {
+            let Some(bin) = normalized_args.get("bin").and_then(|v| v.as_str()) else {
                 return format_tool_error(&proto_err(
                     ErrorCode::InvalidRequest,
                     "exec missing 'bin' string",
@@ -2357,7 +2651,7 @@ async fn run_ask_tool(
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_SEMFS_TOP_K);
-            match execute_semfs_query(ctx, actor_uid, agent_id, query, top_k).await {
+            match execute_semfs_query(ctx, actor_uid, agent_id, query, top_k, true).await {
                 Ok(hits) => serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string()),
                 Err(pe) => format_tool_error(&pe),
             }

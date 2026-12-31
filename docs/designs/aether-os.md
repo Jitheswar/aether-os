@@ -243,7 +243,7 @@ LLM prompts and tool JSON schemas **never contain raw `CapId` UUIDs** (preventin
 #### `openat2` Confined File I/O (`aether-sandbox/src/openat2.rs`)
 
 *   `#[repr(C)] struct OpenHow { flags: u64, mode: u64, resolve: u64 }` with `RESOLVE_NO_MAGICLINKS = 0x02`, `RESOLVE_NO_SYMLINKS = 0x04`, `RESOLVE_BENEATH = 0x08`.
-*   **Root directory open (blocks root symlink TOCTOU)**: Opens `canonical_root` via `openat2(AT_FDCWD, root, OpenHow { flags: (O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW) as u64, mode: 0, resolve: RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS })`, immediately wrapped in `OwnedFd`.
+*   **Root directory open (blocks root symlink TOCTOU)**: Opens `canonical_root` via `openat2(AT_FDCWD, root, OpenHow { flags: (O_RDONLY | O_DIRECTORY | O_CLOEXEC) as u64, mode: 0, resolve: RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS })`, immediately wrapped in `OwnedFd`. (`O_NOFOLLOW` is intentionally omitted with `O_DIRECTORY` on Linux 7.3 because combining them reports `ENOTDIR` instead of `ELOOP` on a leaf symlink; `RESOLVE_NO_SYMLINKS` rejects symlinks at every path component with `ELOOP` -> `SandboxError::PathEscape`.)
 *   **Pre-flight validation**: `validate_rel_path` rejects empty paths, absolute paths, `..` components, `.` alone, or NUL bytes with `SandboxError::PathEscape`.
 *   **`read_confined_file(root, rel_path, max_bytes)`**:
     *   Opens leaf via `openat2(dirfd, rel_path, OpenHow { flags: (O_RDONLY | O_CLOEXEC | O_NONBLOCK) as u64, mode: 0, resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS })`. `O_NONBLOCK` prevents indefinite thread hangs on FIFOs before `fstat`.
@@ -251,7 +251,7 @@ LLM prompts and tool JSON schemas **never contain raw `CapId` UUIDs** (preventin
     *   Reads via `file.take((max_bytes as u64) + 1)`; if read length exceeds `max_bytes`, returns `SandboxError::SizeLimitExceeded { limit: max_bytes }`.
 *   **`write_confined_file(root, rel_path, data, max_bytes)`**:
     *   Rejects `data.len() > max_bytes` upfront.
-    *   Walks parent directory components under `dirfd`, creating missing directories via `mkdirat(parent_fd, comp, 0o700)` and descending via `openat2(parent_fd, comp, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW, mode: 0, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` (retrying `openat2` on `EEXIST`, wrapping every fd in `OwnedFd`).
+    *   Walks parent directory components under `dirfd`, creating missing directories via `mkdirat(parent_fd, comp, 0o700)` and descending via `openat2(parent_fd, comp, O_RDONLY | O_DIRECTORY | O_CLOEXEC, mode: 0, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` (retrying `openat2` on `EEXIST`, wrapping every fd in `OwnedFd`; `O_NOFOLLOW` is omitted so `RESOLVE_NO_SYMLINKS` consistently maps symlink components to `ELOOP` -> `PathEscape`).
     *   Inspects existing target via `fstatat(parent_fd, leaf, AT_SYMLINK_NOFOLLOW)`: if it exists and is not `S_ISREG` (e.g., symlink, FIFO, or directory), returns `SandboxError::PathEscape` (for symlink) or `SandboxError::NonRegularFile`.
     *   Opens unique temp file `.aether-tmp-<uuid>` inside `parent_fd` via `openat2(..., O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NONBLOCK, mode: 0o600, RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`, writes all bytes, calls `sync_data()`, atomically renames via `renameat(parent_fd, tmp, parent_fd, leaf)`, and calls `fsync(parent_fd)` (unlinking `tmp` via `unlinkat` on any error).
 *   **Size caps**: UDS `FsRead`/`FsWrite` syscalls enforce `UDS_MAX_FILE_BYTES = 786_432` (768 KiB — comfortably under `1_048_576` `MAX_FRAME_BYTES` including JSON encoding); internal `SemFsIndex` uses `SEMFS_MAX_FILE_BYTES = 4_194_304` (4 MiB).
@@ -267,7 +267,7 @@ LLM prompts and tool JSON schemas **never contain raw `CapId` UUIDs** (preventin
     3.  `--setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv LC_ALL C.UTF-8`.
     4.  `--ro-bind <p> <p>` for each `p ∈ ro_binds`; `--bind <p> <p>` for each `p ∈ rw_binds`; `--chdir <workdir>`.
     5.  `-- <bin> <args...>`.
-*   In `pre_exec` (unsafe block limited strictly to `libc::setrlimit`): sets `RLIMIT_NPROC = 64`, `RLIMIT_FSIZE = 67_108_864` (64 MiB), `RLIMIT_NOFILE = 256`.
+*   In `pre_exec` (unsafe block limited strictly to `libc::setrlimit`): sets `RLIMIT_FSIZE = 67_108_864` (64 MiB) and `RLIMIT_NOFILE = 256`. (`RLIMIT_NPROC` is intentionally omitted on Linux 7.3 because `RLIMIT_NPROC` counts all host processes/threads owned by the real UID across namespaces and breaks `bwrap`'s `clone()` on desktop hosts; per-sandbox PID limits require cgroup v2 `pids.max` in v0.2.)
 *   Spawns via `tokio::process::Command` (`kill_on_drop(true)`, stdin null, stdout/stderr piped). Reads stdout and stderr **concurrently** (`tokio::join!`) capturing up to `MAX_OUTPUT_BYTES = 262_144` (256 KiB) per stream while continuing to drain remaining bytes to EOF (setting `stdout_truncated`/`stderr_truncated`, preventing pipe deadlock), decoded with `String::from_utf8_lossy`.
 *   Races process wait against `tokio::time::sleep(timeout)` and `cancel.cancelled()` via `tokio::select!`:
     *   On **timeout**: calls `child.kill().await; let _ = child.wait().await;` and returns `Ok(BwrapOutput { exit_code: -1, stdout, stderr, timed_out: true, stdout_truncated, stderr_truncated })`.
@@ -559,7 +559,7 @@ pub trait CassetteStore: Send + Sync {
 
 *   **What AetherOS defends against**:
     *   Untrusted prompt-injected LLM tool calls attempting path traversal, symlink TOCTOU escape, FIFO thread-hang DoS, unauthorized file/SemFS access, cross-agent `CapId` replay, Goldfish write/exec escalation, or unbounded token consumption.
-    *   Confined `bwrap` subprocesses attempting to read unbound host secrets, connect to `aetherd.sock`, overwrite SQLite DBs, exhaust `/tmp` RAM, fork-bomb (`RLIMIT_NPROC`), or deadlock parent pipes.
+    *   Confined `bwrap` subprocesses attempting to read unbound host secrets, connect to `aetherd.sock`, overwrite SQLite DBs, exhaust `/tmp` RAM, exceed file-size/fd limits (`RLIMIT_FSIZE`/`RLIMIT_NOFILE`; per-sandbox PID limits via cgroup v2 `pids.max` are deferred to v0.2 because Linux `RLIMIT_NPROC` is per-UID across host threads), or deadlock parent pipes.
 *   **Explicit trust boundary & known v0.1 limits**:
     *   **Same-UID host processes**: Because `SO_PEERCRED` authenticates by Linux EUID equality, any unsandboxed process already running as the same Linux user outside `bwrap` is treated as the trusted local operator (it could already inspect `state_dir` directly). Preventing same-UID tail truncation of `audit.db` requires an external remote anchor and is out of scope for v0.1.
     *   **Wall-clock TTL dependency**: Capability expiration compares Unix epoch `now_ms < expires_at_ms`; an operator manual clock rollback could temporarily extend an expired TTL.

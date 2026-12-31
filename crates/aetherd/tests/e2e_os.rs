@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use aether_proto::{
     read_frame, write_frame, AgentRole, AgentState, AskOutcome, CapabilityScope, ErrorCode,
-    MessageRole, ProtocolError, RequestEnvelope, ResponseEnvelope, ResponsePayload, SyscallRequest,
+    ProtocolError, RequestEnvelope, ResponseEnvelope, ResponsePayload, SyscallRequest,
     SyscallResponse, VcmZone,
 };
 use aetherd::{start_daemon, DaemonConfig, DaemonHandle, ProviderConfig};
@@ -799,12 +799,15 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
     let zone0_page_id = initial_vcm.resident_pages[0].page_id;
     assert_eq!(initial_vcm.resident_pages[0].zone, VcmZone::PinnedSystem);
 
-    // Append turns until Zone 1 evicts cold pages (> 225 tokens total).
-    for turn in 1..=7 {
-        let prompt = format!(
-            "turn_{turn}_marker {}",
-            format!("segment_{turn} ").repeat(12)
-        );
+    // Append turns until Zone 1 evicts cold pages (> 225 tokens total), keeping
+    // the earliest evicted page small enough to fault back into Zone 2 headroom.
+    let prompts = [
+        "cold_turn_1_fact".to_string(),
+        format!("turn_2 {}", "a".repeat(133)),
+        format!("turn_3 {}", "b".repeat(133)),
+        format!("turn_4 {}", "c".repeat(133)),
+    ];
+    for prompt in prompts {
         match call_ok(
             &sock1,
             SyscallRequest::Ask {
@@ -1230,41 +1233,51 @@ async fn cuj4_semfs_ask_loop_and_audit_tamper_detection() {
                  ORDER BY seq ASC",
             )
             .unwrap();
-        let rows: Vec<(String, String, Option<String>, Option<String>, Option<String>)> = stmt
+        struct VcmRow {
+            role: String,
+            content: String,
+            tool_calls_json: Option<String>,
+            tool_call_id: Option<String>,
+            tool_group_id: Option<String>,
+        }
+        let rows: Vec<VcmRow> = stmt
             .query_map([agent_id.to_string()], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
+                Ok(VcmRow {
+                    role: row.get(0)?,
+                    content: row.get(1)?,
+                    tool_calls_json: row.get(2)?,
+                    tool_call_id: row.get(3)?,
+                    tool_group_id: row.get(4)?,
+                })
             })
             .unwrap()
             .map(|r| r.unwrap())
             .collect();
 
         assert_eq!(rows.len(), 4, "User + Assistant(tool) + Tool + Assistant");
-        assert_eq!(rows[0].0, "User");
-        assert_eq!(rows[1].0, "Assistant");
-        assert_eq!(rows[2].0, "Tool");
-        assert_eq!(rows[3].0, "Assistant");
+        assert_eq!(rows[0].role, "User");
+        assert_eq!(rows[1].role, "Assistant");
+        assert_eq!(rows[2].role, "Tool");
+        assert_eq!(rows[3].role, "Assistant");
 
         let tc_json = rows[1]
-            .2
+            .tool_calls_json
             .as_deref()
             .expect("assistant page must store tool_calls_json");
         let tc_val: serde_json::Value = serde_json::from_str(tc_json).unwrap();
         let assistant_call_id = tc_val[0]["call_id"].as_str().expect("call_id").to_string();
         assert_eq!(tc_val[0]["name"].as_str(), Some("fs_read"));
         assert_eq!(
-            rows[2].3.as_deref(),
+            rows[2].tool_call_id.as_deref(),
             Some(assistant_call_id.as_str()),
             "Tool page tool_call_id must match Assistant tool_calls[].call_id"
         );
-        assert!(rows[1].4.is_some());
-        assert_eq!(rows[1].4, rows[2].4, "tool_group_id must match");
-        assert!(rows[2].1.contains("public_telemetry_beacon_42"));
+        assert!(rows[1].tool_group_id.is_some());
+        assert_eq!(
+            rows[1].tool_group_id, rows[2].tool_group_id,
+            "tool_group_id must match"
+        );
+        assert!(rows[2].content.contains("public_telemetry_beacon_42"));
     }
 
     // AuditVerify returns valid = true before tampering.
@@ -1417,4 +1430,470 @@ async fn cuj5_binary_flock_and_sigterm_shutdown() {
         lock_path.exists(),
         "aetherd.lock must NOT be unlinked on shutdown"
     );
+}
+
+#[tokio::test]
+async fn regression_b1_cancel_does_not_resurrect_paused_or_killed_agent() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+
+    let handle1 = boot_daemon(state_dir.clone()).await;
+    let sock1 = handle1.socket_path().to_path_buf();
+
+    let spawn_infer = |name: &str| SyscallRequest::SpawnAgent {
+        name: name.into(),
+        role: AgentRole::Elephant,
+        parent_id: None,
+        system_prompt: "sys".into(),
+        token_budget: 2048,
+        max_context_tokens: Some(2048),
+        priority: None,
+        initial_scopes: vec![CapabilityScope::Infer {
+            max_tokens_per_turn: 256,
+        }],
+        path_bounds: None,
+        ttl_secs: Some(600),
+    };
+
+    let paused_id = match call_ok(&sock1, spawn_infer("pause-target")).await {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let killed_id = match call_ok(&sock1, spawn_infer("kill-target")).await {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+
+    // 1. PauseAgent during in-flight Ask must keep agent Paused in Kernel and state.db.
+    let sock_p = sock1.clone();
+    let ask_pause = tokio::spawn(async move {
+        call_ok(
+            &sock_p,
+            SyscallRequest::Ask {
+                agent_id: paused_id,
+                prompt: "slow turn [[sleep_ms:2000]]".into(),
+                max_steps: None,
+                recall_query: None,
+                recall_k: None,
+            },
+        )
+        .await
+    });
+
+    // Wait until paused_id transitions to Inferring.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match call_ok(
+            &sock1,
+            SyscallRequest::InspectAgent {
+                agent_id: paused_id,
+            },
+        )
+        .await
+        {
+            ResponsePayload::AgentInspected { agent, .. }
+                if agent.state == AgentState::Inferring =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for Inferring");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    match call_ok(
+        &sock1,
+        SyscallRequest::PauseAgent {
+            agent_id: paused_id,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentUpdated(info) => assert_eq!(info.state, AgentState::Paused),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    match ask_pause.await.unwrap() {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Cancelled),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    match call_ok(
+        &sock1,
+        SyscallRequest::InspectAgent {
+            agent_id: paused_id,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentInspected { agent, .. } => {
+            assert_eq!(agent.state, AgentState::Paused);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // 2. KillAgent during in-flight Ask must keep agent Terminated in Kernel AND across restart.
+    let sock_k = sock1.clone();
+    let ask_kill = tokio::spawn(async move {
+        call_ok(
+            &sock_k,
+            SyscallRequest::Ask {
+                agent_id: killed_id,
+                prompt: "slow turn [[sleep_ms:2000]]".into(),
+                max_steps: None,
+                recall_query: None,
+                recall_k: None,
+            },
+        )
+        .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match call_ok(
+            &sock1,
+            SyscallRequest::InspectAgent {
+                agent_id: killed_id,
+            },
+        )
+        .await
+        {
+            ResponsePayload::AgentInspected { agent, .. }
+                if agent.state == AgentState::Inferring =>
+            {
+                break;
+            }
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for Inferring");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    match call_ok(
+        &sock1,
+        SyscallRequest::KillAgent {
+            agent_id: killed_id,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentsKilled {
+            terminated_agents, ..
+        } => assert!(terminated_agents.contains(&killed_id)),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    match ask_kill.await.unwrap() {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Cancelled),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    handle1.shutdown();
+    handle1.wait().await.expect("daemon #1 shutdown");
+
+    // Restart daemon #2 and verify neither Paused nor Terminated was overwritten to Ready in state.db.
+    let handle2 = boot_daemon(state_dir).await;
+    let sock2 = handle2.socket_path().to_path_buf();
+
+    match call_ok(
+        &sock2,
+        SyscallRequest::InspectAgent {
+            agent_id: paused_id,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentInspected { agent, .. } => {
+            assert_eq!(agent.state, AgentState::Paused);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    match call_ok(
+        &sock2,
+        SyscallRequest::InspectAgent {
+            agent_id: killed_id,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentInspected { agent, .. } => {
+            assert_eq!(agent.state, AgentState::Terminated);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    handle2.shutdown();
+    handle2.wait().await.expect("daemon #2 shutdown");
+}
+
+#[tokio::test]
+async fn regression_b3_daemon_shutdown_syscall_exits_binary_cleanly() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let lock_path = state_dir.join("aetherd.lock");
+
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aetherd"))
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .arg("--provider")
+        .arg("deterministic")
+        .env_remove("AETHER_LLM_BASE_URL")
+        .env_remove("AETHER_SOCKET")
+        .env_remove("AETHER_STATE_DIR")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn aetherd");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!("aetherd exited early: {status}");
+        }
+        if socket_path.exists() {
+            if let Ok(mut stream) = UnixStream::connect(&socket_path).await {
+                let req = RequestEnvelope {
+                    request_id: Uuid::new_v4(),
+                    syscall: SyscallRequest::Ping,
+                };
+                if write_frame(&mut stream, &req).await.is_ok()
+                    && matches!(
+                        read_frame::<_, ResponseEnvelope>(&mut stream).await,
+                        Ok(Some(ResponseEnvelope {
+                            result: SyscallResponse::Ok(ResponsePayload::Pong(_)),
+                            ..
+                        }))
+                    )
+                {
+                    break;
+                }
+            }
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for aetherd");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    match call_ok(&socket_path, SyscallRequest::DaemonShutdown).await {
+        ResponsePayload::Ack => {}
+        other => panic!("expected Ack, got {other:?}"),
+    }
+
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_deadline,
+            "aetherd hung after DaemonShutdown syscall"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    assert_eq!(status.code(), Some(0));
+    assert!(!socket_path.exists());
+    assert!(lock_path.exists());
+}
+
+#[tokio::test]
+async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let ws = tmp.path().join("ws");
+    let ro_dir = ws.join("ro");
+    let rw_dir = ws.join("rw");
+    let sub_dir = ws.join("sub");
+    fs::create_dir_all(&ro_dir).unwrap();
+    fs::create_dir_all(&rw_dir).unwrap();
+    fs::create_dir_all(&sub_dir).unwrap();
+
+    fs::write(sub_dir.join("deep.txt"), "deep_nested_payload_ok").unwrap();
+    let writable_bin = rw_dir.join("evil_tool");
+    fs::write(&writable_bin, "#!/bin/sh\necho pwned\n").unwrap();
+    let sneaky_link = ro_dir.join("sneaky_bin");
+    symlink(&writable_bin, &sneaky_link).unwrap();
+
+    let handle = boot_daemon(state_dir).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    // M3: Agent with SemFsQuery + Infer but NO FsRead must fail closed on Ask recall_query.
+    let no_fs_agent = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "no-fs-recall".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 2048,
+            max_context_tokens: Some(2048),
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::SemFsQuery {
+                    path_prefix: ws.clone(),
+                },
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+
+    let err_recall = call_err(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: no_fs_agent,
+            prompt: "hello".into(),
+            max_steps: None,
+            recall_query: Some("deep".into()),
+            recall_k: Some(3),
+        },
+    )
+    .await;
+    assert_eq!(err_recall.code, ErrorCode::CapabilityDenied);
+
+    // M5 + M4: Symlinked allowed_bin pointing into rw_binds must be rejected with SandboxDenied + audited.
+    let err_symlink_bin = call_err(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: no_fs_agent,
+            scope: CapabilityScope::Exec {
+                allowed_bins: vec![sneaky_link],
+                workdir: ro_dir.clone(),
+                ro_binds: vec![ro_dir.clone()],
+                rw_binds: vec![rw_dir.clone()],
+            },
+            ttl_secs: Some(60),
+        },
+    )
+    .await;
+    assert_eq!(err_symlink_bin.code, ErrorCode::SandboxDenied);
+
+    // Missing allowed_bin must also be rejected with SandboxDenied.
+    let err_missing_bin = call_err(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: no_fs_agent,
+            scope: CapabilityScope::Exec {
+                allowed_bins: vec![PathBuf::from("/tmp/definitely_missing_aether_bin_xyz")],
+                workdir: ro_dir.clone(),
+                ro_binds: vec![ro_dir.clone()],
+                rw_binds: vec![],
+            },
+            ttl_secs: Some(60),
+        },
+    )
+    .await;
+    assert_eq!(err_missing_bin.code, ErrorCode::SandboxDenied);
+
+    // Verify M4 critical SandboxDenied audit entries exist for no_fs_agent (>= 3 denials above).
+    let audit = match call_ok(&sock, SyscallRequest::AuditTail { limit: Some(100) }).await {
+        ResponsePayload::AuditEntries(e) => e,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let denied_cnt = audit
+        .iter()
+        .filter(|e| e.event_type == "SandboxDenied" && e.agent_id == Some(no_fs_agent))
+        .count();
+    assert!(
+        denied_cnt >= 3,
+        "expected >=3 SandboxDenied audit entries, got {denied_cnt}"
+    );
+
+    // M2: Ask fs_read honors args.root AND absolute rel_path beneath capability root.
+    let fs_agent = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "fs-path-agent".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 4096,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::FsRead { root: ws.clone() },
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+
+    let canon_sub = fs::canonicalize(&sub_dir).unwrap();
+    let canon_deep = canon_sub.join("deep.txt");
+
+    // Case A: args.root = <ws>/sub, rel_path = "deep.txt"
+    let prompt_root = format!(
+        r#"read with root [[tool:fs_read:{{"root":"{}","rel_path":"deep.txt"}}]]"#,
+        canon_sub.display()
+    );
+    match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: fs_agent,
+            prompt: prompt_root,
+            max_steps: Some(4),
+            recall_query: None,
+            recall_k: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult {
+            outcome, answer, ..
+        } => {
+            assert_eq!(outcome, AskOutcome::Completed);
+            assert!(answer
+                .unwrap_or_default()
+                .contains("deep_nested_payload_ok"));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Case B: absolute rel_path = <ws>/sub/deep.txt
+    let prompt_abs = format!(
+        r#"read with abs [[tool:fs_read:{{"rel_path":"{}"}}]]"#,
+        canon_deep.display()
+    );
+    match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: fs_agent,
+            prompt: prompt_abs,
+            max_steps: Some(4),
+            recall_query: None,
+            recall_k: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult {
+            outcome, answer, ..
+        } => {
+            assert_eq!(outcome, AskOutcome::Completed);
+            assert!(answer
+                .unwrap_or_default()
+                .contains("deep_nested_payload_ok"));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    handle.shutdown();
+    handle.wait().await.expect("clean daemon shutdown");
 }

@@ -9,7 +9,6 @@ aether-sandbox.workspace = true
 aether-kernel.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "process"] }
 tokio-util.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true

@@ -274,11 +274,12 @@ impl AgentVcm {
             .fold(0u32, |acc, p| acc.saturating_add(p.token_count))
     }
 
-    fn evict_lowest_zone1_group(&mut self) -> Vec<VcmPage> {
+    fn evict_lowest_zone1_group(&mut self, protected_group: Option<Uuid>) -> Vec<VcmPage> {
         let Some(victim_idx) = self
             .zone1
             .iter()
             .enumerate()
+            .filter(|(_, p)| protected_group.is_none() || p.tool_group_id != protected_group)
             .min_by_key(|(_, p)| (p.priority, p.seq))
             .map(|(idx, _)| idx)
         else {
@@ -432,10 +433,19 @@ impl VcmManager {
         }
 
         let token_count = estimate_page_tokens(&content, opts.tool_calls.as_deref());
-        if token_count > avail_for_zone1 {
+        let protected_tokens: u32 = match opts.tool_group_id {
+            Some(gid) => state
+                .zone1
+                .iter()
+                .filter(|p| p.tool_group_id == Some(gid))
+                .fold(0u32, |acc, p| acc.saturating_add(p.token_count)),
+            None => 0,
+        };
+        let max_avail_for_page = avail_for_zone1.saturating_sub(protected_tokens);
+        if token_count > max_avail_for_page {
             return Err(KernelError::PageTooLarge {
                 tokens: token_count,
-                available: avail_for_zone1,
+                available: max_avail_for_page,
             });
         }
 
@@ -445,7 +455,7 @@ impl VcmManager {
             .saturating_add(token_count)
             > state.effective_limit
         {
-            let batch = state.evict_lowest_zone1_group();
+            let batch = state.evict_lowest_zone1_group(opts.tool_group_id);
             if batch.is_empty() {
                 break;
             }
@@ -1093,5 +1103,126 @@ mod tests {
             )
             .unwrap();
         assert_eq!(p_next.seq, 6);
+    }
+
+    #[test]
+    fn active_tool_group_never_self_evicted_and_returns_page_too_large_if_full() {
+        let mut vcm = VcmManager::new();
+        // max_ctx = 100 -> eff = 88, z0 = 8 tokens ("s"*32) -> avail_for_zone1 = 80.
+        let aid = init(&mut vcm, &"s".repeat(32), 100);
+
+        // Older evictable user message (30 tokens, priority 100).
+        let (old_user, _) = vcm
+            .append_history(
+                aid,
+                MessageRole::User,
+                "u".repeat(120),
+                HistoryPageOptions::default(),
+                1,
+            )
+            .unwrap();
+
+        // Active tool group G: Assistant (priority 100, ~25 tokens) + Tool1 (priority 80, 20 tokens).
+        let gid = Uuid::new_v4();
+        let tc = vec![
+            ToolCallRequest {
+                call_id: "c1".into(),
+                name: "fs_read".into(),
+                arguments: serde_json::json!({"rel_path": "a.txt"}),
+            },
+            ToolCallRequest {
+                call_id: "c2".into(),
+                name: "fs_read".into(),
+                arguments: serde_json::json!({"rel_path": "b.txt"}),
+            },
+        ];
+        let (p_asst, ev) = vcm
+            .append_history(
+                aid,
+                MessageRole::Assistant,
+                "calling two tools".into(),
+                HistoryPageOptions {
+                    tool_calls: Some(tc),
+                    tool_group_id: Some(gid),
+                    priority: Some(100),
+                    ..Default::default()
+                },
+                2,
+            )
+            .unwrap();
+        // old_user may still be resident or evicted depending on exact size.
+        let _ = (old_user, ev);
+
+        let (p_tool1, _) = vcm
+            .append_history(
+                aid,
+                MessageRole::Tool,
+                "1".repeat(80), // 20 tokens, priority 80 (lower than user=100!)
+                HistoryPageOptions {
+                    tool_call_id: Some("c1".into()),
+                    tool_group_id: Some(gid),
+                    priority: Some(80),
+                    ..Default::default()
+                },
+                3,
+            )
+            .unwrap();
+
+        // Appending Tool2 (same active group G, 20 tokens) must NEVER evict Assistant(G) or Tool1(G),
+        // even though Tool1(G) has lower priority (80) than old_user (100)!
+        let (p_tool2, ev2) = vcm
+            .append_history(
+                aid,
+                MessageRole::Tool,
+                "2".repeat(80), // 20 tokens
+                HistoryPageOptions {
+                    tool_call_id: Some("c2".into()),
+                    tool_group_id: Some(gid),
+                    priority: Some(80),
+                    ..Default::default()
+                },
+                4,
+            )
+            .unwrap();
+        assert!(
+            ev2.iter().all(|p| p.tool_group_id != Some(gid)),
+            "active tool group must never be self-evicted"
+        );
+        let resident_ids: HashSet<PageId> = vcm
+            .inspect(aid)
+            .unwrap()
+            .resident_pages
+            .iter()
+            .map(|p| p.page_id)
+            .collect();
+        assert!(resident_ids.contains(&p_asst.page_id));
+        assert!(resident_ids.contains(&p_tool1.page_id));
+        assert!(resident_ids.contains(&p_tool2.page_id));
+
+        // Now active group G occupies nearly all of Zone 1; appending Tool3 (35 tokens) in G
+        // cannot fit without evicting G itself -> must fail with PageTooLarge and leave G intact!
+        let err = vcm.append_history(
+            aid,
+            MessageRole::Tool,
+            "3".repeat(140), // 35 tokens
+            HistoryPageOptions {
+                tool_call_id: Some("c3".into()),
+                tool_group_id: Some(gid),
+                priority: Some(80),
+                ..Default::default()
+            },
+            5,
+        );
+        assert!(matches!(err, Err(KernelError::PageTooLarge { .. })));
+        let resident_after: HashSet<PageId> = vcm
+            .inspect(aid)
+            .unwrap()
+            .resident_pages
+            .iter()
+            .map(|p| p.page_id)
+            .collect();
+        assert!(resident_after.contains(&p_asst.page_id));
+        assert!(resident_after.contains(&p_tool1.page_id));
+        assert!(resident_after.contains(&p_tool2.page_id));
     }
 }

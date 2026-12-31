@@ -171,6 +171,11 @@ impl Kernel {
         for path in scope_dir_paths(scope) {
             self.validate_protected_path(path)?;
         }
+        if let CapabilityScope::Exec { allowed_bins, .. } = scope {
+            for bin in allowed_bins {
+                self.validate_protected_path(bin)?;
+            }
+        }
         Ok(())
     }
 
