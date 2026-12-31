@@ -1,8 +1,10 @@
 use crate::types::{
     default_legacy_protocol_version, is_supported_protocol_version, AgentId, AgentInfo, AgentRole,
-    AskOutcome, AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupManifest, CapId,
-    CapabilityRecord, CapabilityScope, DaemonStatus, ErrorCode, HealthReport, HttpMethod,
-    KernelEvent, MetricsSnapshot, PageId, SemFsHit, VcmInspectInfo, VcmPageInfo, PROTOCOL_VERSION,
+    AskOutcome, AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupManifest,
+    BackupVerifyResult, CapId, CapabilityRecord, CapabilityScope, DaemonStatus, ErrorCode,
+    HealthReport, HttpMethod, KernelEvent, MetricsSnapshot, PageId, SemFsHit, SwarmId, SwarmInfo,
+    SwarmMemberInfo, SwarmPostView, SwarmTaskSpec, SwarmWorkerResult, VcmInspectInfo, VcmPageInfo,
+    PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -104,6 +106,7 @@ pub struct ProtocolError {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 pub enum SyscallResponse {
     Ok(ResponsePayload),
     Err(ProtocolError),
@@ -216,6 +219,8 @@ pub enum SyscallRequest {
         url: String,
         #[serde(default)]
         headers: Vec<(String, String)>,
+        #[serde(default)]
+        body_utf8: Option<String>,
         timeout_ms: Option<u64>,
     },
     DelegateGoldfish {
@@ -240,6 +245,58 @@ pub enum SyscallRequest {
     AuditExport {
         after_seq: Option<i64>,
         limit: Option<usize>,
+    },
+    SwarmCreate {
+        name: String,
+        coordinator_id: AgentId,
+        max_members: Option<u32>,
+        max_posts: Option<u32>,
+        ttl_secs: Option<u64>,
+    },
+    SwarmJoin {
+        swarm_id: SwarmId,
+        agent_id: AgentId,
+        role_label: Option<String>,
+    },
+    SwarmLeave {
+        swarm_id: SwarmId,
+        agent_id: AgentId,
+    },
+    SwarmPost {
+        swarm_id: SwarmId,
+        agent_id: AgentId,
+        cap_id: Option<CapId>,
+        body: String,
+        mentions: Option<Vec<String>>,
+    },
+    SwarmRead {
+        swarm_id: SwarmId,
+        agent_id: Option<AgentId>,
+        cap_id: Option<CapId>,
+        after_seq: u64,
+        limit: Option<usize>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
+    },
+    SwarmList,
+    SwarmInspect {
+        swarm_id: SwarmId,
+    },
+    SwarmClose {
+        swarm_id: SwarmId,
+        agent_id: Option<AgentId>,
+    },
+    DelegateSwarm {
+        parent_agent_id: AgentId,
+        cap_id: Option<CapId>,
+        swarm_id: Option<SwarmId>,
+        #[serde(default)]
+        workers_can_read: bool,
+        tasks: Vec<SwarmTaskSpec>,
+        ttl_secs: Option<u64>,
+    },
+    DaemonVerifyBackup {
+        target_dir: PathBuf,
     },
 }
 
@@ -334,6 +391,27 @@ pub enum ResponsePayload {
         last_seq: Option<i64>,
         truncated: bool,
     },
+    SwarmCreated {
+        swarm: SwarmInfo,
+        coordinator_cap: CapabilityRecord,
+    },
+    SwarmJoined(SwarmMemberInfo),
+    SwarmUpdated(SwarmInfo),
+    SwarmPosted(SwarmPostView),
+    SwarmPosts {
+        posts: Vec<SwarmPostView>,
+        closed: bool,
+    },
+    SwarmList(Vec<SwarmInfo>),
+    SwarmInspected {
+        swarm: SwarmInfo,
+        members: Vec<SwarmMemberInfo>,
+        recent_posts: Vec<SwarmPostView>,
+    },
+    DelegatedSwarmResult {
+        results: Vec<SwarmWorkerResult>,
+    },
+    BackupVerified(BackupVerifyResult),
 }
 
 #[cfg(test)]
@@ -439,9 +517,10 @@ mod tests {
             SyscallRequest::HttpFetch {
                 agent_id: aid,
                 cap_id: cid,
-                method: HttpMethod::Get,
+                method: HttpMethod::Post,
                 url: "https://example.com/data".into(),
                 headers: vec![("Accept".into(), "application/json".into())],
+                body_utf8: Some("{\"ok\":true}".into()),
                 timeout_ms: Some(5000),
             },
             SyscallRequest::DelegateGoldfish {
@@ -466,6 +545,65 @@ mod tests {
             SyscallRequest::AuditExport {
                 after_seq: Some(0),
                 limit: Some(100),
+            },
+            SyscallRequest::SwarmCreate {
+                name: "reviewers".into(),
+                coordinator_id: aid,
+                max_members: Some(8),
+                max_posts: Some(100),
+                ttl_secs: Some(600),
+            },
+            SyscallRequest::SwarmJoin {
+                swarm_id: SwarmId::new(),
+                agent_id: aid,
+                role_label: Some("worker".into()),
+            },
+            SyscallRequest::SwarmLeave {
+                swarm_id: SwarmId::new(),
+                agent_id: aid,
+            },
+            SyscallRequest::SwarmPost {
+                swarm_id: SwarmId::new(),
+                agent_id: aid,
+                cap_id: Some(cid),
+                body: "hello @worker".into(),
+                mentions: Some(vec!["worker".into()]),
+            },
+            SyscallRequest::SwarmRead {
+                swarm_id: SwarmId::new(),
+                agent_id: Some(aid),
+                cap_id: Some(cid),
+                after_seq: 0,
+                limit: Some(20),
+                wait_ms: Some(500),
+            },
+            SyscallRequest::SwarmList,
+            SyscallRequest::SwarmInspect {
+                swarm_id: SwarmId::new(),
+            },
+            SyscallRequest::SwarmClose {
+                swarm_id: SwarmId::new(),
+                agent_id: Some(aid),
+            },
+            SyscallRequest::DelegateSwarm {
+                parent_agent_id: aid,
+                cap_id: Some(cid),
+                swarm_id: Some(SwarmId::new()),
+                workers_can_read: false,
+                tasks: vec![SwarmTaskSpec {
+                    name: Some("w1".into()),
+                    system_prompt: "sys".into(),
+                    prompt: "go".into(),
+                    token_budget: 100,
+                    max_steps: Some(4),
+                    path_bounds: None,
+                    recall_query: None,
+                    recall_k: None,
+                }],
+                ttl_secs: Some(60),
+            },
+            SyscallRequest::DaemonVerifyBackup {
+                target_dir: PathBuf::from("/tmp/backup"),
             },
         ];
 
@@ -583,6 +721,10 @@ mod tests {
                 state_db_bytes: 0,
                 audit_db_bytes: 0,
                 semfs_db_bytes: 0,
+                swarms_active: 0,
+                swarm_posts_total: 0,
+                parallel_delegations_total: 0,
+                turn_queue_depth: 0,
             }),
             ResponsePayload::BackupCompleted(BackupManifest {
                 aether_version: "1.0.0".into(),
@@ -605,6 +747,103 @@ mod tests {
                 last_seq: Some(1),
                 truncated: false,
             },
+            ResponsePayload::SwarmCreated {
+                swarm: SwarmInfo {
+                    swarm_id: SwarmId::new(),
+                    name: "s".into(),
+                    coordinator_id: AgentId::new(),
+                    state: crate::types::SwarmState::Active,
+                    max_members: 16,
+                    max_posts: 1000,
+                    post_count: 0,
+                    member_count: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                coordinator_cap: CapabilityRecord {
+                    cap_id: CapId::new(),
+                    owner_agent_id: AgentId::new(),
+                    parent_cap_id: None,
+                    scope: CapabilityScope::BoardAccess {
+                        swarm_id: SwarmId::new(),
+                        can_read: true,
+                        can_post: true,
+                    },
+                    expires_at_ms: 100,
+                    revoked: false,
+                    created_at_ms: 1,
+                },
+            },
+            ResponsePayload::SwarmJoined(SwarmMemberInfo {
+                swarm_id: SwarmId::new(),
+                agent_id: AgentId::new(),
+                role_label: "worker".into(),
+                active: true,
+                joined_at_ms: 1,
+            }),
+            ResponsePayload::SwarmUpdated(SwarmInfo {
+                swarm_id: SwarmId::new(),
+                name: "s".into(),
+                coordinator_id: AgentId::new(),
+                state: crate::types::SwarmState::Closed,
+                max_members: 16,
+                max_posts: 1000,
+                post_count: 0,
+                member_count: 0,
+                created_at_ms: 1,
+                updated_at_ms: 2,
+            }),
+            ResponsePayload::SwarmPosted(SwarmPostView {
+                seq: 1,
+                swarm_id: SwarmId::new(),
+                agent_id: AgentId::new(),
+                body: "hi".into(),
+                mentions: vec![],
+                created_at_ms: 2,
+            }),
+            ResponsePayload::SwarmPosts {
+                posts: vec![],
+                closed: false,
+            },
+            ResponsePayload::SwarmList(vec![]),
+            ResponsePayload::SwarmInspected {
+                swarm: SwarmInfo {
+                    swarm_id: SwarmId::new(),
+                    name: "s".into(),
+                    coordinator_id: AgentId::new(),
+                    state: crate::types::SwarmState::Active,
+                    max_members: 16,
+                    max_posts: 1000,
+                    post_count: 0,
+                    member_count: 1,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                },
+                members: vec![],
+                recent_posts: vec![],
+            },
+            ResponsePayload::DelegatedSwarmResult {
+                results: vec![SwarmWorkerResult {
+                    task_index: 0,
+                    child_agent_id: Some(AgentId::new()),
+                    name: "w1".into(),
+                    outcome: Some(AskOutcome::Completed),
+                    answer: Some("done".into()),
+                    error: None,
+                    steps_taken: 1,
+                    tokens_used: 10,
+                    budget_refunded: 90,
+                }],
+            },
+            ResponsePayload::BackupVerified(BackupVerifyResult {
+                valid: true,
+                aether_version: "2.0.0".into(),
+                schema_version: 2,
+                files_verified: 3,
+                audit_events_verified: 5,
+                audit_checkpoints_verified: 1,
+                detail: "ok".into(),
+            }),
         ];
 
         for payload in payloads {

@@ -15,18 +15,26 @@ pub struct DerivedCapability {
     pub expires_at_ms: i64,
 }
 
-/// Goldfish agents may only hold read-only inspection, network GET/HEAD, and inference capabilities.
+/// Goldfish agents may only hold read-only inspection, non-mutating network GET/HEAD,
+/// BoardAccess, and inference capabilities.
 pub fn is_goldfish_allowed_scope(scope: &CapabilityScope) -> bool {
-    matches!(
-        scope,
+    match scope {
         CapabilityScope::FsRead { .. }
-            | CapabilityScope::SemFsQuery { .. }
-            | CapabilityScope::Infer { .. }
-            | CapabilityScope::Net { .. }
-    )
+        | CapabilityScope::SemFsQuery { .. }
+        | CapabilityScope::Infer { .. }
+        | CapabilityScope::BoardAccess { .. } => true,
+        CapabilityScope::Net {
+            allowed_methods, ..
+        } => allowed_methods.iter().all(|m| !m.is_mutating()),
+        CapabilityScope::FsWrite { .. }
+        | CapabilityScope::Exec { .. }
+        | CapabilityScope::SemFsWrite { .. }
+        | CapabilityScope::Delegate { .. } => false,
+    }
 }
 
 pub const MAX_NET_RESPONSE_BYTES: usize = 524_288;
+pub const MAX_DELEGATE_CHILDREN: u32 = 32;
 
 /// Validates a host entry for `CapabilityScope::Net`.
 /// Accepts only canonical `IpAddr` strings or strict RFC 1123 ASCII hostnames
@@ -164,7 +172,8 @@ pub fn scope_dir_paths(scope: &CapabilityScope) -> Vec<&Path> {
         CapabilityScope::SemFsWrite { root } => vec![root.as_path()],
         CapabilityScope::Infer { .. }
         | CapabilityScope::Net { .. }
-        | CapabilityScope::Delegate { .. } => vec![],
+        | CapabilityScope::Delegate { .. }
+        | CapabilityScope::BoardAccess { .. } => vec![],
     }
 }
 
@@ -181,6 +190,7 @@ pub fn validate_scope_structure(scope: &CapabilityScope) -> Result<(), KernelErr
             allowed_hosts,
             allowed_ports,
             max_response_bytes,
+            allowed_methods,
             ..
         } => {
             if allowed_hosts.is_empty() {
@@ -203,6 +213,11 @@ pub fn validate_scope_structure(scope: &CapabilityScope) -> Result<(), KernelErr
                     ));
                 }
             }
+            if allowed_methods.is_empty() {
+                return Err(KernelError::InvalidInput(
+                    "Net.allowed_methods must not be empty".to_string(),
+                ));
+            }
             if *max_response_bytes == 0 || *max_response_bytes > MAX_NET_RESPONSE_BYTES {
                 return Err(KernelError::InvalidInput(format!(
                     "Net.max_response_bytes must be within 1..={MAX_NET_RESPONSE_BYTES}, got {max_response_bytes}"
@@ -215,24 +230,29 @@ pub fn validate_scope_structure(scope: &CapabilityScope) -> Result<(), KernelErr
             max_child_budget,
             allow_roles,
         } => {
-            if *max_children == 0 {
-                return Err(KernelError::InvalidInput(
-                    "Delegate.max_children must be greater than 0".to_string(),
-                ));
+            if *max_children == 0 || *max_children > MAX_DELEGATE_CHILDREN {
+                return Err(KernelError::InvalidInput(format!(
+                    "Delegate.max_children must be within 1..={MAX_DELEGATE_CHILDREN}, got {max_children}"
+                )));
             }
             if *max_child_budget == 0 {
                 return Err(KernelError::InvalidInput(
                     "Delegate.max_child_budget must be greater than 0".to_string(),
                 ));
             }
-            if allow_roles.is_empty()
-                || allow_roles
-                    .iter()
-                    .any(|r| *r != aether_proto::AgentRole::Goldfish)
-            {
+            if allow_roles.is_empty() {
                 return Err(KernelError::InvalidInput(
-                    "Delegate.allow_roles must be non-empty and contain only Goldfish in v1.0"
-                        .to_string(),
+                    "Delegate.allow_roles must not be empty".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        CapabilityScope::BoardAccess {
+            can_read, can_post, ..
+        } => {
+            if !*can_read && !*can_post {
+                return Err(KernelError::InvalidInput(
+                    "BoardAccess must grant at least one of can_read or can_post".to_string(),
                 ));
             }
             Ok(())
@@ -327,12 +347,14 @@ pub fn scope_is_subset(child: &CapabilityScope, parent: &CapabilityScope) -> boo
                 allowed_ports: cp,
                 allow_http: chttp,
                 max_response_bytes: cmax,
+                allowed_methods: cm,
             },
             CapabilityScope::Net {
                 allowed_hosts: ph,
                 allowed_ports: pp,
                 allow_http: phttp,
                 max_response_bytes: pmax,
+                allowed_methods: pm,
             },
         ) => {
             ch.iter()
@@ -340,7 +362,20 @@ pub fn scope_is_subset(child: &CapabilityScope, parent: &CapabilityScope) -> boo
                 && cp.iter().all(|port| pp.contains(port))
                 && (!*chttp || *phttp)
                 && cmax <= pmax
+                && cm.iter().all(|m| pm.contains(m))
         }
+        (
+            CapabilityScope::BoardAccess {
+                swarm_id: cs,
+                can_read: cr,
+                can_post: cp,
+            },
+            CapabilityScope::BoardAccess {
+                swarm_id: ps,
+                can_read: pr,
+                can_post: pp,
+            },
+        ) => cs == ps && (!*cr || *pr) && (!*cp || *pp),
         (
             CapabilityScope::Delegate {
                 max_children: cc,
@@ -391,7 +426,8 @@ pub fn scope_matches_path_bounds(scope: &CapabilityScope, path_bounds: &[PathBuf
         }
         CapabilityScope::Infer { .. }
         | CapabilityScope::Net { .. }
-        | CapabilityScope::Delegate { .. } => true,
+        | CapabilityScope::Delegate { .. }
+        | CapabilityScope::BoardAccess { .. } => true,
     }
 }
 
@@ -461,6 +497,38 @@ pub fn attenuate_goldfish_readonly(
                     }
                 }
             }
+            (
+                CapabilityScope::Net {
+                    allowed_hosts,
+                    allowed_ports,
+                    allow_http,
+                    max_response_bytes,
+                    allowed_methods,
+                },
+                _,
+            ) => {
+                let ro_methods: Vec<aether_proto::HttpMethod> = allowed_methods
+                    .iter()
+                    .copied()
+                    .filter(|m| !m.is_mutating())
+                    .collect();
+                if !ro_methods.is_empty() {
+                    push_dedup(
+                        cap.cap_id,
+                        CapabilityScope::Net {
+                            allowed_hosts: allowed_hosts.clone(),
+                            allowed_ports: allowed_ports.clone(),
+                            allow_http: *allow_http,
+                            max_response_bytes: *max_response_bytes,
+                            allowed_methods: ro_methods,
+                        },
+                        expires_at_ms,
+                    );
+                }
+            }
+            // Do not silently grant BoardAccess to arbitrary Goldfish children;
+            // DelegateSwarm attaches attenuated BoardAccess explicitly when swarm_id is specified.
+            (CapabilityScope::BoardAccess { .. }, _) => {}
             _ => push_dedup(cap.cap_id, cap.scope.clone(), expires_at_ms),
         }
     }
@@ -780,6 +848,24 @@ impl CapabilityTable {
                         )
                     })?;
 
+                let method_str = args
+                    .get("_method")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("GET");
+                let method = match method_str.to_ascii_uppercase().as_str() {
+                    "GET" => aether_proto::HttpMethod::Get,
+                    "HEAD" => aether_proto::HttpMethod::Head,
+                    "POST" => aether_proto::HttpMethod::Post,
+                    "PUT" => aether_proto::HttpMethod::Put,
+                    "PATCH" => aether_proto::HttpMethod::Patch,
+                    "DELETE" => aether_proto::HttpMethod::Delete,
+                    other => {
+                        return Err(KernelError::CapabilityDenied(format!(
+                            "http_fetch unsupported method '{other}'"
+                        )));
+                    }
+                };
+
                 active
                     .iter()
                     .find_map(|cap| match &cap.scope {
@@ -787,13 +873,15 @@ impl CapabilityTable {
                             allowed_hosts,
                             allowed_ports,
                             allow_http,
+                            allowed_methods,
                             ..
                         } => {
                             let scheme_ok = scheme == "https" || (scheme == "http" && *allow_http);
                             let port_ok = allowed_ports.contains(&port);
                             let host_ok =
                                 allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
-                            if scheme_ok && port_ok && host_ok {
+                            let method_ok = allowed_methods.contains(&method);
+                            if scheme_ok && port_ok && host_ok && method_ok {
                                 Some(cap.cap_id)
                             } else {
                                 None
@@ -803,7 +891,7 @@ impl CapabilityTable {
                     })
                     .ok_or_else(|| {
                         KernelError::CapabilityDenied(format!(
-                            "no active Net capability allows {scheme}://{host}:{port}"
+                            "no active Net capability allows {method_str} {scheme}://{host}:{port}"
                         ))
                     })
             }
@@ -844,6 +932,95 @@ impl CapabilityTable {
                         ))
                     })
             }
+            "board_post" | "board_read" => {
+                let swarm_str = args
+                    .get("swarm_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(format!(
+                            "{tool_name} tool call missing 'swarm_id' string"
+                        ))
+                    })?;
+                let swarm_uuid = uuid::Uuid::parse_str(swarm_str).map_err(|_| {
+                    KernelError::InvalidInput(format!("invalid swarm_id '{swarm_str}'"))
+                })?;
+                let target_swarm = aether_proto::SwarmId(swarm_uuid);
+                let need_post = tool_name == "board_post";
+                let need_read = tool_name == "board_read";
+                active
+                    .iter()
+                    .find_map(|cap| match &cap.scope {
+                        CapabilityScope::BoardAccess {
+                            swarm_id,
+                            can_read,
+                            can_post,
+                        } if *swarm_id == target_swarm
+                            && (!need_post || *can_post)
+                            && (!need_read || *can_read) =>
+                        {
+                            Some(cap.cap_id)
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(format!(
+                            "no active BoardAccess capability allows {tool_name} on swarm {target_swarm}"
+                        ))
+                    })
+            }
+            "delegate_swarm" => {
+                let task_count = args
+                    .get("task_count")
+                    .and_then(|v| v.as_u64())
+                    .filter(|n| (1..=8).contains(n))
+                    .ok_or_else(|| {
+                        KernelError::InvalidInput("delegate_swarm requires 1..=8 tasks".to_string())
+                    })? as u32;
+                let max_task_budget = args
+                    .get("max_task_budget")
+                    .and_then(|v| v.as_u64())
+                    .filter(|b| *b >= 1)
+                    .ok_or_else(|| {
+                        KernelError::InvalidInput(
+                            "delegate_swarm requires task token_budget >= 1".to_string(),
+                        )
+                    })?;
+                let matching: Vec<&CapabilityRecord> = active
+                    .iter()
+                    .copied()
+                    .filter(|cap| {
+                        matches!(
+                            &cap.scope,
+                            CapabilityScope::Delegate { allow_roles, .. }
+                                if allow_roles.contains(&aether_proto::AgentRole::Goldfish)
+                        )
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    return Err(KernelError::CapabilityDenied(
+                        "no active Delegate capability allows Goldfish".to_string(),
+                    ));
+                }
+                matching
+                    .iter()
+                    .filter_map(|cap| match &cap.scope {
+                        CapabilityScope::Delegate {
+                            max_children,
+                            max_child_budget,
+                            ..
+                        } if *max_children >= task_count && max_task_budget <= *max_child_budget => {
+                            Some((cap.cap_id, *max_child_budget))
+                        }
+                        _ => None,
+                    })
+                    .min_by_key(|(_, max_b)| *max_b)
+                    .map(|(id, _)| id)
+                    .ok_or_else(|| {
+                        KernelError::AttenuationViolation(format!(
+                            "Delegate capability limits exceeded (task_count={task_count}, max_task_budget={max_task_budget})"
+                        ))
+                    })
+            }
             "delegate_goldfish" => {
                 let budget = args
                     .get("token_budget")
@@ -854,25 +1031,35 @@ impl CapabilityTable {
                             "delegate_goldfish tool call requires 'token_budget' >= 1".to_string(),
                         )
                     })?;
-                active
+                let matching: Vec<&CapabilityRecord> = active
+                    .iter()
+                    .copied()
+                    .filter(|cap| {
+                        matches!(
+                            &cap.scope,
+                            CapabilityScope::Delegate { allow_roles, .. }
+                                if allow_roles.contains(&aether_proto::AgentRole::Goldfish)
+                        )
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    return Err(KernelError::CapabilityDenied(
+                        "no active Delegate capability allows Goldfish".to_string(),
+                    ));
+                }
+                matching
                     .iter()
                     .filter_map(|cap| match &cap.scope {
                         CapabilityScope::Delegate {
-                            max_child_budget,
-                            allow_roles,
-                            ..
-                        } if allow_roles.contains(&aether_proto::AgentRole::Goldfish)
-                            && budget <= *max_child_budget =>
-                        {
-                            Some((cap.cap_id, *max_child_budget))
-                        }
+                            max_child_budget, ..
+                        } if budget <= *max_child_budget => Some((cap.cap_id, *max_child_budget)),
                         _ => None,
                     })
                     .min_by_key(|(_, max_b)| *max_b)
                     .map(|(id, _)| id)
                     .ok_or_else(|| {
-                        KernelError::CapabilityDenied(format!(
-                            "no active Delegate capability allows Goldfish with token_budget={budget}"
+                        KernelError::AttenuationViolation(format!(
+                            "token_budget={budget} exceeds active Delegate max_child_budget"
                         ))
                     })
             }
@@ -1286,26 +1473,78 @@ mod tests {
             allowed_ports: vec![80, 443],
             allow_http: true,
             max_response_bytes: 100_000,
+            allowed_methods: vec![
+                aether_proto::HttpMethod::Get,
+                aether_proto::HttpMethod::Head,
+            ],
         };
         assert!(validate_scope_structure(&net_parent).is_ok());
         assert!(is_goldfish_allowed_scope(&net_parent));
+
+        let net_mut = CapabilityScope::Net {
+            allowed_hosts: vec!["api.example.com".into()],
+            allowed_ports: vec![443],
+            allow_http: false,
+            max_response_bytes: 100_000,
+            allowed_methods: vec![
+                aether_proto::HttpMethod::Get,
+                aether_proto::HttpMethod::Post,
+            ],
+        };
+        assert!(validate_scope_structure(&net_mut).is_ok());
+        assert!(!is_goldfish_allowed_scope(&net_mut));
 
         let net_child_ok = CapabilityScope::Net {
             allowed_hosts: vec!["API.example.com".into()],
             allowed_ports: vec![443],
             allow_http: false,
             max_response_bytes: 65_536,
+            allowed_methods: vec![aether_proto::HttpMethod::Get],
         };
         assert!(scope_is_subset(&net_child_ok, &net_parent));
         assert!(!scope_is_subset(&net_parent, &net_child_ok));
+        assert!(!scope_is_subset(&net_mut, &net_parent));
 
         assert!(validate_scope_structure(&CapabilityScope::Net {
             allowed_hosts: vec!["example.com".into()],
             allowed_ports: vec![443],
             allow_http: false,
             max_response_bytes: MAX_NET_RESPONSE_BYTES + 1,
+            allowed_methods: vec![aether_proto::HttpMethod::Get],
         })
         .is_err());
+
+        assert!(validate_scope_structure(&CapabilityScope::Net {
+            allowed_hosts: vec!["example.com".into()],
+            allowed_ports: vec![443],
+            allow_http: false,
+            max_response_bytes: 1024,
+            allowed_methods: vec![],
+        })
+        .is_err());
+
+        // BoardAccess attenuation & omission during generic Goldfish attenuation
+        let sid = aether_proto::SwarmId::new();
+        let board_rw = CapabilityScope::BoardAccess {
+            swarm_id: sid,
+            can_read: true,
+            can_post: true,
+        };
+        let board_ro = CapabilityScope::BoardAccess {
+            swarm_id: sid,
+            can_read: true,
+            can_post: false,
+        };
+        assert!(validate_scope_structure(&board_rw).is_ok());
+        assert!(validate_scope_structure(&CapabilityScope::BoardAccess {
+            swarm_id: sid,
+            can_read: false,
+            can_post: false,
+        })
+        .is_err());
+        assert!(is_goldfish_allowed_scope(&board_rw));
+        assert!(scope_is_subset(&board_ro, &board_rw));
+        assert!(!scope_is_subset(&board_rw, &board_ro));
 
         // SemFsWrite is Elephant-only and validates absolute path
         let semfs_w = CapabilityScope::SemFsWrite {
@@ -1334,7 +1573,7 @@ mod tests {
             &[PathBuf::from("/var")]
         ));
 
-        // Delegate is Elephant-only and Goldfish-only allow_roles in v1.0
+        // Delegate is Elephant-only and supports Elephant + Goldfish in v2.0 (max_children <= 32)
         let del_parent = CapabilityScope::Delegate {
             max_children: 3,
             max_child_budget: 200,
@@ -1342,10 +1581,20 @@ mod tests {
         };
         assert!(validate_scope_structure(&del_parent).is_ok());
         assert!(!is_goldfish_allowed_scope(&del_parent));
-        assert!(validate_scope_structure(&CapabilityScope::Delegate {
-            max_children: 1,
+        let del_e2e = CapabilityScope::Delegate {
+            max_children: 2,
             max_child_budget: 100,
-            allow_roles: vec![aether_proto::AgentRole::Elephant],
+            allow_roles: vec![
+                aether_proto::AgentRole::Elephant,
+                aether_proto::AgentRole::Goldfish,
+            ],
+        };
+        assert!(validate_scope_structure(&del_e2e).is_ok());
+        assert!(!scope_is_subset(&del_e2e, &del_parent));
+        assert!(validate_scope_structure(&CapabilityScope::Delegate {
+            max_children: MAX_DELEGATE_CHILDREN + 1,
+            max_child_budget: 100,
+            allow_roles: vec![aether_proto::AgentRole::Goldfish],
         })
         .is_err());
         assert!(scope_is_subset(
@@ -1368,9 +1617,16 @@ mod tests {
         // Goldfish readonly attenuation preserves Net caps
         let ele = AgentId::new();
         let net_cap = mk_cap(ele, None, net_parent.clone(), 10_000, 1);
+        let net_mut_cap = mk_cap(ele, None, net_mut, 10_000, 4);
+        let board_cap = mk_cap(ele, None, board_rw, 10_000, 5);
         let sw_cap = mk_cap(ele, None, semfs_w, 10_000, 2);
         let del_cap = mk_cap(ele, None, del_parent, 10_000, 3);
-        let derived = attenuate_goldfish_readonly(&[net_cap, sw_cap, del_cap], None, 5_000, 1_000);
+        let derived = attenuate_goldfish_readonly(
+            &[net_cap, net_mut_cap, board_cap, sw_cap, del_cap],
+            None,
+            5_000,
+            1_000,
+        );
         assert_eq!(derived.len(), 1);
         assert_eq!(derived[0].scope, net_parent);
         assert_eq!(derived[0].expires_at_ms, 6_000);
@@ -1403,6 +1659,7 @@ mod tests {
                 allowed_ports: vec![443],
                 allow_http: false,
                 max_response_bytes: 4096,
+                allowed_methods: aether_proto::default_net_allowed_methods(),
             },
             5_000,
             2,

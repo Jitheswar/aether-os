@@ -1,11 +1,17 @@
 use crate::KernelError;
 use aether_proto::{AgentId, AgentInfo, AgentRole, AgentState};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::Arc;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 pub const MAX_AGENTS: usize = 128;
+pub const MAX_DELEGATION_DEPTH: usize = 4;
+pub const DEFAULT_TURN_PRIORITY: u8 = 128;
+pub const AGING_THRESHOLD: u64 = 4;
+pub const MAX_TURN_WAITERS: usize = 128;
 
 /// Exact 7-state transition validator from the AetherOS specification.
 pub fn is_legal_transition(from: AgentState, to: AgentState) -> bool {
@@ -40,25 +46,181 @@ pub fn is_legal_transition(from: AgentState, to: AgentState) -> bool {
     )
 }
 
-/// FIFO concurrency gate bounding simultaneous `Ask` turns.
+struct Waiter {
+    seq: u64,
+    base_priority: u8,
+    skipped: u64,
+    granted: Arc<AtomicBool>,
+    tx: oneshot::Sender<Result<(), KernelError>>,
+}
+
+struct TurnGateState {
+    in_flight: usize,
+    max_concurrent: usize,
+    closed: bool,
+    next_seq: u64,
+    waiters: Vec<Waiter>,
+}
+
+fn lock_turn_gate(inner: &Mutex<TurnGateState>) -> std::sync::MutexGuard<'_, TurnGateState> {
+    inner.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn release_locked(state: &mut TurnGateState) {
+    loop {
+        if state.waiters.is_empty() {
+            state.in_flight = state.in_flight.saturating_sub(1);
+            return;
+        }
+        let best_idx = state
+            .waiters
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| {
+                let promoted = w.skipped >= AGING_THRESHOLD;
+                let prio = if promoted { u8::MAX } else { w.base_priority };
+                (promoted, prio, Reverse(w.seq))
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+        let waiter = state.waiters.remove(best_idx);
+        waiter.granted.store(true, Ordering::Release);
+        if waiter.tx.send(Ok(())).is_ok() {
+            for w in &mut state.waiters {
+                if w.seq < waiter.seq {
+                    w.skipped = w.skipped.saturating_add(1);
+                }
+            }
+            return;
+        }
+        // Waiter receiver was already dropped before send; skip without incrementing `skipped`.
+        waiter.granted.store(false, Ordering::Release);
+    }
+}
+
+/// RAII permit returned by [`TurnGate::acquire_with_priority`].
+pub struct TurnPermit {
+    inner: Arc<Mutex<TurnGateState>>,
+}
+
+impl Drop for TurnPermit {
+    fn drop(&mut self) {
+        let mut state = lock_turn_gate(&self.inner);
+        release_locked(&mut state);
+    }
+}
+
+struct WaiterGuard {
+    inner: Arc<Mutex<TurnGateState>>,
+    seq: u64,
+    granted: Arc<AtomicBool>,
+    disarmed: bool,
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut state = lock_turn_gate(&self.inner);
+        if let Some(pos) = state.waiters.iter().position(|w| w.seq == self.seq) {
+            state.waiters.remove(pos);
+            return;
+        }
+        // Not in queue: if `granted` is true, it was dispatched right before this future dropped.
+        if self.granted.load(Ordering::Acquire) {
+            release_locked(&mut state);
+        }
+    }
+}
+
+/// Cancel-safe, priority-weighted, starvation-free concurrency gate bounding simultaneous `Ask` turns.
 #[derive(Clone)]
 pub struct TurnGate {
-    semaphore: Arc<Semaphore>,
+    inner: Arc<Mutex<TurnGateState>>,
 }
 
 impl TurnGate {
     pub fn new(max_concurrent_turns: usize) -> Self {
         Self {
-            semaphore: Arc::new(Semaphore::new(max_concurrent_turns.max(1))),
+            inner: Arc::new(Mutex::new(TurnGateState {
+                in_flight: 0,
+                max_concurrent: max_concurrent_turns.max(1),
+                closed: false,
+                next_seq: 1,
+                waiters: Vec::new(),
+            })),
         }
     }
 
-    pub async fn acquire(&self) -> Result<OwnedSemaphorePermit, KernelError> {
-        self.semaphore
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| KernelError::InvalidInput("turn gate closed".to_string()))
+    pub fn queue_depth(&self) -> usize {
+        lock_turn_gate(&self.inner).waiters.len()
+    }
+
+    pub fn close(&self) {
+        let mut state = lock_turn_gate(&self.inner);
+        state.closed = true;
+        for waiter in state.waiters.drain(..) {
+            waiter.granted.store(false, Ordering::Release);
+            let _ = waiter.tx.send(Err(KernelError::InvalidInput(
+                "turn gate closed".to_string(),
+            )));
+        }
+    }
+
+    pub async fn acquire(&self) -> Result<TurnPermit, KernelError> {
+        self.acquire_with_priority(DEFAULT_TURN_PRIORITY).await
+    }
+
+    pub async fn acquire_with_priority(&self, priority: u8) -> Result<TurnPermit, KernelError> {
+        let (rx, mut guard) = {
+            let mut state = lock_turn_gate(&self.inner);
+            if state.closed {
+                return Err(KernelError::InvalidInput("turn gate closed".to_string()));
+            }
+            if state.in_flight < state.max_concurrent && state.waiters.is_empty() {
+                state.in_flight += 1;
+                return Ok(TurnPermit {
+                    inner: self.inner.clone(),
+                });
+            }
+            if state.waiters.len() >= MAX_TURN_WAITERS {
+                return Err(KernelError::InvalidInput(
+                    "turn gate waiter queue full".to_string(),
+                ));
+            }
+            let seq = state.next_seq;
+            state.next_seq = state.next_seq.saturating_add(1);
+            let granted = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = oneshot::channel();
+            state.waiters.push(Waiter {
+                seq,
+                base_priority: priority,
+                skipped: 0,
+                granted: granted.clone(),
+                tx,
+            });
+            (
+                rx,
+                WaiterGuard {
+                    inner: self.inner.clone(),
+                    seq,
+                    granted,
+                    disarmed: false,
+                },
+            )
+        };
+
+        match rx.await {
+            Ok(Ok(())) => {
+                guard.disarmed = true;
+                Ok(TurnPermit {
+                    inner: self.inner.clone(),
+                })
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(KernelError::InvalidInput("turn gate closed".to_string())),
+        }
     }
 }
 
@@ -129,7 +291,25 @@ impl Scheduler {
         out
     }
 
-    /// Validates that a new agent can be registered (including `MAX_AGENTS` and parent budget escrow).
+    /// Computes delegation depth (`0` for root agents) with cycle detection.
+    pub fn delegation_depth(&self, agent_id: AgentId) -> Result<usize, KernelError> {
+        let mut depth = 0usize;
+        let mut cur = agent_id;
+        let mut visited = HashSet::new();
+        visited.insert(cur);
+        while let Some(pid) = self.agents.get(&cur).and_then(|e| e.info.parent_id) {
+            if !visited.insert(pid) {
+                return Err(KernelError::AttenuationViolation(format!(
+                    "delegation cycle detected involving agent {pid}"
+                )));
+            }
+            depth += 1;
+            cur = pid;
+        }
+        Ok(depth)
+    }
+
+    /// Validates that a new agent can be registered (including `MAX_AGENTS`, delegation depth, and parent budget escrow).
     pub fn check_spawn_eligibility(
         &self,
         role: AgentRole,
@@ -164,6 +344,12 @@ impl Scheduler {
             return Err(KernelError::AttenuationViolation(
                 "Goldfish parent cannot spawn an Elephant child".to_string(),
             ));
+        }
+        let parent_depth = self.delegation_depth(pid)?;
+        if parent_depth >= MAX_DELEGATION_DEPTH {
+            return Err(KernelError::AttenuationViolation(format!(
+                "delegation depth {parent_depth} reached MAX_DELEGATION_DEPTH={MAX_DELEGATION_DEPTH}"
+            )));
         }
         let remaining = parent
             .token_budget_total
@@ -615,5 +801,74 @@ mod tests {
         h2.await.unwrap();
 
         assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+    }
+
+    #[tokio::test]
+    async fn turn_gate_priority_aging_and_cancel_safety() {
+        let gate = TurnGate::new(1);
+        let p0 = gate.acquire_with_priority(255).await.unwrap();
+
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // Low-priority waiter arrives first and stays queued.
+        let gl = gate.clone();
+        let ol = order.clone();
+        let h_low = tokio::spawn(async move {
+            let _p = gl.acquire_with_priority(10).await.unwrap();
+            ol.lock().unwrap().push("low");
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        // Dropped waiter leaves zero ghost entries and leaks zero permits.
+        {
+            let fut = gate.acquire_with_priority(150);
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(5), fut).await;
+        }
+        assert_eq!(gate.queue_depth(), 1);
+
+        // Five high-priority arrivals: first 4 beat low, 5th loses to low's starvation promotion.
+        let mut highs = Vec::new();
+        for _ in 0..5 {
+            let gh = gate.clone();
+            let oh = order.clone();
+            highs.push(tokio::spawn(async move {
+                let _p = gh.acquire_with_priority(200).await.unwrap();
+                oh.lock().unwrap().push("high");
+            }));
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        drop(p0);
+        h_low.await.unwrap();
+        for h in highs {
+            h.await.unwrap();
+        }
+        let seq = order.lock().unwrap().clone();
+        assert_eq!(seq.len(), 6);
+        assert_eq!(seq[0..4], ["high", "high", "high", "high"]);
+        assert_eq!(seq[4], "low");
+        assert_eq!(seq[5], "high");
+        assert_eq!(gate.queue_depth(), 0);
+    }
+
+    #[test]
+    fn delegation_depth_cap_enforced() {
+        let mut sched = Scheduler::new();
+        let mut parent_id = None;
+        for depth in 0..=MAX_DELEGATION_DEPTH {
+            let res = sched.check_spawn_eligibility(AgentRole::Elephant, parent_id, 10);
+            assert!(res.is_ok(), "depth {depth} should be allowed");
+            let updated_parent = res.unwrap().map(|p| p.token_budget_total);
+            let agent = mk_agent(AgentRole::Elephant, parent_id, 100);
+            let aid = agent.agent_id;
+            sched.insert_agent(agent, updated_parent);
+            assert_eq!(sched.delegation_depth(aid).unwrap(), depth);
+            parent_id = Some(aid);
+        }
+        assert!(matches!(
+            sched.check_spawn_eligibility(AgentRole::Elephant, parent_id, 10),
+            Err(KernelError::AttenuationViolation(_))
+        ));
     }
 }

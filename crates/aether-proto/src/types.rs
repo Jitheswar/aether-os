@@ -2,7 +2,11 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
+
+pub fn default_net_allowed_methods() -> Vec<HttpMethod> {
+    vec![HttpMethod::Get, HttpMethod::Head]
+}
 
 pub fn default_legacy_protocol_version() -> u16 {
     1
@@ -135,10 +139,130 @@ pub enum ErrorCode {
     Internal,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct SwarmId(pub Uuid);
+
+impl SwarmId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for SwarmId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for SwarmId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwarmState {
+    Active,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmInfo {
+    pub swarm_id: SwarmId,
+    pub name: String,
+    pub coordinator_id: AgentId,
+    pub state: SwarmState,
+    pub max_members: u32,
+    pub max_posts: u32,
+    pub post_count: u64,
+    pub member_count: u32,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmMemberInfo {
+    pub swarm_id: SwarmId,
+    pub agent_id: AgentId,
+    pub role_label: String,
+    pub active: bool,
+    pub joined_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmPostView {
+    pub seq: u64,
+    pub swarm_id: SwarmId,
+    pub agent_id: AgentId,
+    pub body: String,
+    pub mentions: Vec<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmTaskSpec {
+    pub name: Option<String>,
+    pub system_prompt: String,
+    pub prompt: String,
+    pub token_budget: u64,
+    pub max_steps: Option<u32>,
+    pub path_bounds: Option<Vec<PathBuf>>,
+    pub recall_query: Option<String>,
+    pub recall_k: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmWorkerResult {
+    pub task_index: usize,
+    pub child_agent_id: Option<AgentId>,
+    pub name: String,
+    pub outcome: Option<AskOutcome>,
+    pub answer: Option<String>,
+    pub error: Option<String>,
+    pub steps_taken: u32,
+    pub tokens_used: u64,
+    pub budget_refunded: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupVerifyResult {
+    pub valid: bool,
+    pub aether_version: String,
+    pub schema_version: i32,
+    pub files_verified: usize,
+    pub audit_events_verified: u64,
+    pub audit_checkpoints_verified: u64,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HttpMethod {
     Get,
     Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+impl HttpMethod {
+    pub fn is_mutating(self) -> bool {
+        matches!(
+            self,
+            HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch | HttpMethod::Delete
+        )
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HttpMethod::Get => "GET",
+            HttpMethod::Head => "HEAD",
+            HttpMethod::Post => "POST",
+            HttpMethod::Put => "PUT",
+            HttpMethod::Patch => "PATCH",
+            HttpMethod::Delete => "DELETE",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +290,8 @@ pub enum CapabilityScope {
         allowed_ports: Vec<u16>,
         allow_http: bool,
         max_response_bytes: usize,
+        #[serde(default = "default_net_allowed_methods")]
+        allowed_methods: Vec<HttpMethod>,
     },
     SemFsWrite {
         root: PathBuf,
@@ -174,6 +300,11 @@ pub enum CapabilityScope {
         max_children: u32,
         max_child_budget: u64,
         allow_roles: Vec<AgentRole>,
+    },
+    BoardAccess {
+        swarm_id: SwarmId,
+        can_read: bool,
+        can_post: bool,
     },
 }
 
@@ -257,6 +388,14 @@ pub struct MetricsSnapshot {
     pub state_db_bytes: u64,
     pub audit_db_bytes: u64,
     pub semfs_db_bytes: u64,
+    #[serde(default)]
+    pub swarms_active: u64,
+    #[serde(default)]
+    pub swarm_posts_total: u64,
+    #[serde(default)]
+    pub parallel_delegations_total: u64,
+    #[serde(default)]
+    pub turn_queue_depth: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +535,7 @@ mod tests {
                 allowed_ports: vec![443],
                 allow_http: false,
                 max_response_bytes: 65_536,
+                allowed_methods: default_net_allowed_methods(),
             },
             CapabilityScope::SemFsWrite {
                 root: PathBuf::from("/tmp/ws"),
@@ -404,6 +544,11 @@ mod tests {
                 max_children: 2,
                 max_child_budget: 500,
                 allow_roles: vec![AgentRole::Goldfish],
+            },
+            CapabilityScope::BoardAccess {
+                swarm_id: SwarmId::new(),
+                can_read: true,
+                can_post: true,
             },
         ];
 
@@ -466,11 +611,40 @@ mod tests {
 
     #[test]
     fn roundtrip_v1_structs_and_legacy_defaults() {
-        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(PROTOCOL_VERSION, 3);
         assert!(is_supported_protocol_version(1));
         assert!(is_supported_protocol_version(2));
+        assert!(is_supported_protocol_version(3));
         assert!(!is_supported_protocol_version(0));
-        assert!(!is_supported_protocol_version(3));
+        assert!(!is_supported_protocol_version(4));
+
+        // Legacy v1.0 Net scope without `allowed_methods` defaults to [Get, Head].
+        let legacy_net = r#"{
+            "Net": {
+                "allowed_hosts": ["example.com"],
+                "allowed_ports": [443],
+                "allow_http": false,
+                "max_response_bytes": 1024
+            }
+        }"#;
+        let net_scope: CapabilityScope = serde_json::from_str(legacy_net).unwrap();
+        assert_eq!(
+            net_scope,
+            CapabilityScope::Net {
+                allowed_hosts: vec!["example.com".into()],
+                allowed_ports: vec![443],
+                allow_http: false,
+                max_response_bytes: 1024,
+                allowed_methods: vec![HttpMethod::Get, HttpMethod::Head],
+            }
+        );
+
+        assert!(!HttpMethod::Get.is_mutating());
+        assert!(!HttpMethod::Head.is_mutating());
+        assert!(HttpMethod::Post.is_mutating());
+        assert!(HttpMethod::Put.is_mutating());
+        assert!(HttpMethod::Patch.is_mutating());
+        assert!(HttpMethod::Delete.is_mutating());
 
         // Legacy v0.1 DaemonStatus without `sandbox` defaults cleanly.
         let legacy_status = r#"{
@@ -523,6 +697,35 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&health).unwrap()).unwrap()
         );
 
+        let legacy_metrics = serde_json::json!({
+            "uptime_ms": 1,
+            "agent_count": 0,
+            "active_agent_count": 0,
+            "syscalls_total": 0,
+            "syscall_errors_total": 0,
+            "active_connections": 0,
+            "active_turns": 0,
+            "turns_completed": 0,
+            "turns_preempted": 0,
+            "turns_cancelled": 0,
+            "tools_executed": 0,
+            "sandbox_denials": 0,
+            "net_requests_total": 0,
+            "net_denials_total": 0,
+            "delegations_total": 0,
+            "inference_retries_total": 0,
+            "inference_latency": { "count": 0, "sum_ms": 0, "max_ms": 0 },
+            "exec_latency": { "count": 0, "sum_ms": 0, "max_ms": 0 },
+            "state_db_bytes": 0,
+            "audit_db_bytes": 0,
+            "semfs_db_bytes": 0
+        });
+        let lm: MetricsSnapshot = serde_json::from_value(legacy_metrics).unwrap();
+        assert_eq!(lm.swarms_active, 0);
+        assert_eq!(lm.swarm_posts_total, 0);
+        assert_eq!(lm.parallel_delegations_total, 0);
+        assert_eq!(lm.turn_queue_depth, 0);
+
         let metrics = MetricsSnapshot {
             uptime_ms: 500,
             agent_count: 2,
@@ -549,6 +752,10 @@ mod tests {
             state_db_bytes: 4096,
             audit_db_bytes: 8192,
             semfs_db_bytes: 4096,
+            swarms_active: 1,
+            swarm_posts_total: 4,
+            parallel_delegations_total: 2,
+            turn_queue_depth: 0,
         };
         assert_eq!(
             metrics,

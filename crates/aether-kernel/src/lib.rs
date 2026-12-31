@@ -2,11 +2,13 @@ pub mod cap;
 pub mod infer;
 pub mod ipc;
 pub mod sched;
+pub mod swarm;
 pub mod vcm;
 
 use aether_proto::{
     AgentId, AgentInfo, AgentRole, AgentState, CapId, CapabilityRecord, CapabilityScope, ErrorCode,
-    KernelEvent, MessageRole, PageId, VcmInspectInfo, VcmPageInfo,
+    KernelEvent, MessageRole, PageId, SwarmId, SwarmInfo, SwarmMemberInfo, SwarmPostView,
+    VcmInspectInfo, VcmPageInfo,
 };
 use cap::{
     attenuate_goldfish_readonly, is_goldfish_allowed_scope, scope_dir_paths, scope_is_subset,
@@ -19,6 +21,7 @@ use sched::Scheduler;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use swarm::SwarmManager;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -65,6 +68,16 @@ pub enum KernelError {
     CassetteMiss { hash: String },
     #[error("storage error: {0}")]
     Storage(String),
+    #[error("swarm not found: {0}")]
+    SwarmNotFound(SwarmId),
+    #[error("swarm closed: {0}")]
+    SwarmClosed(SwarmId),
+    #[error("max active swarms limit reached ({0})")]
+    MaxSwarmsReached(usize),
+    #[error("swarm {swarm_id} reached max_members={max_members}")]
+    MaxSwarmMembersReached { swarm_id: SwarmId, max_members: u32 },
+    #[error("swarm {swarm_id} reached max_posts={max_posts}")]
+    MaxSwarmPostsReached { swarm_id: SwarmId, max_posts: u32 },
 }
 
 impl KernelError {
@@ -73,10 +86,15 @@ impl KernelError {
         match self {
             KernelError::InvalidInput(_)
             | KernelError::SystemPromptTooLarge { .. }
-            | KernelError::PageTooLarge { .. } => ErrorCode::InvalidRequest,
+            | KernelError::PageTooLarge { .. }
+            | KernelError::SwarmClosed(_)
+            | KernelError::MaxSwarmsReached(_)
+            | KernelError::MaxSwarmMembersReached { .. }
+            | KernelError::MaxSwarmPostsReached { .. } => ErrorCode::InvalidRequest,
             KernelError::AgentNotFound(_)
             | KernelError::CapNotFound(_)
-            | KernelError::PageNotFound(_) => ErrorCode::NotFound,
+            | KernelError::PageNotFound(_)
+            | KernelError::SwarmNotFound(_) => ErrorCode::NotFound,
             KernelError::CapabilityDenied(_) | KernelError::CapabilityExpired(_) => {
                 ErrorCode::CapabilityDenied
             }
@@ -134,6 +152,7 @@ pub struct Kernel {
     vcm: VcmManager,
     sched: Scheduler,
     ipc: KernelEventBus,
+    swarm: SwarmManager,
     protected_paths: Vec<PathBuf>,
 }
 
@@ -144,6 +163,7 @@ impl Kernel {
             vcm: VcmManager::new(),
             sched: Scheduler::new(),
             ipc: KernelEventBus::default(),
+            swarm: SwarmManager::new(),
             protected_paths,
         }
     }
@@ -293,7 +313,7 @@ impl Kernel {
                     for scope in params.initial_scopes {
                         if !is_goldfish_allowed_scope(&scope) {
                             return Err(KernelError::AttenuationViolation(
-                                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, or Net capabilities"
+                                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, read-only Net, or BoardAccess capabilities"
                                     .to_string(),
                             ));
                         }
@@ -400,7 +420,7 @@ impl Kernel {
             .sched
             .get(agent_id)
             .ok_or(KernelError::AgentNotFound(agent_id))?;
-        if agent.state == AgentState::Terminated {
+        if matches!(agent.state, AgentState::Terminated | AgentState::Preempted) {
             return Err(KernelError::AgentNotReady {
                 agent_id,
                 state: agent.state,
@@ -410,7 +430,7 @@ impl Kernel {
         self.validate_scope(&scope)?;
         if agent.role == AgentRole::Goldfish && !is_goldfish_allowed_scope(&scope) {
             return Err(KernelError::AttenuationViolation(
-                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, or Net capabilities"
+                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, read-only Net, or BoardAccess capabilities"
                     .to_string(),
             ));
         }
@@ -449,7 +469,7 @@ impl Kernel {
         self.validate_scope(&scope)?;
         if target.role == AgentRole::Goldfish && !is_goldfish_allowed_scope(&scope) {
             return Err(KernelError::AttenuationViolation(
-                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, or Net capabilities"
+                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, read-only Net, or BoardAccess capabilities"
                     .to_string(),
             ));
         }
@@ -613,6 +633,8 @@ impl Kernel {
     ) -> Result<KillAgentResult, KernelError> {
         let cascade = self.sched.kill_cascade(agent_id, now_ms)?;
         let revoked_caps = self.cap.revoke_all_for_agents(&cascade.terminated_agents);
+        self.swarm
+            .remove_agents_from_all_swarms(&cascade.terminated_agents, now_ms);
         if !cascade.terminated_agents.is_empty() {
             tracing::debug!(
                 agent_id = %agent_id,
@@ -857,6 +879,190 @@ impl Kernel {
         now_ms: i64,
     ) -> KernelEvent {
         self.ipc.publish(kind, agent_id, detail, now_ms)
+    }
+
+    // ---- Swarm Board Facade ----
+
+    pub fn active_swarm_count(&self) -> usize {
+        self.swarm.active_swarm_count()
+    }
+
+    pub fn get_swarm(&self, swarm_id: SwarmId) -> Option<&SwarmInfo> {
+        self.swarm.get(swarm_id)
+    }
+
+    pub fn list_active_swarms(&self) -> Vec<SwarmInfo> {
+        self.swarm.list_active()
+    }
+
+    pub fn swarm_members(&self, swarm_id: SwarmId) -> Vec<SwarmMemberInfo> {
+        self.swarm.members_of(swarm_id)
+    }
+
+    pub fn is_active_swarm_member(&self, swarm_id: SwarmId, agent_id: AgentId) -> bool {
+        self.swarm.is_active_member(swarm_id, agent_id)
+    }
+
+    pub fn swarm_notify(&self, swarm_id: SwarmId) -> Option<Arc<Notify>> {
+        self.swarm.notify_handle(swarm_id)
+    }
+
+    pub fn prepare_swarm_create(
+        &self,
+        name: &str,
+        coordinator_id: AgentId,
+        max_members: Option<u32>,
+        max_posts: Option<u32>,
+        ttl_secs: u64,
+        now_ms: i64,
+    ) -> Result<(SwarmInfo, SwarmMemberInfo, CapabilityRecord), KernelError> {
+        let coord = self
+            .sched
+            .get(coordinator_id)
+            .ok_or(KernelError::AgentNotFound(coordinator_id))?;
+        if matches!(coord.state, AgentState::Terminated | AgentState::Preempted) {
+            return Err(KernelError::AgentNotReady {
+                agent_id: coordinator_id,
+                state: coord.state,
+            });
+        }
+        if coord.role != AgentRole::Elephant {
+            return Err(KernelError::AttenuationViolation(
+                "only Elephant agents may create swarms".to_string(),
+            ));
+        }
+        let ttl_secs = validate_ttl_secs(ttl_secs)?;
+        let (info, member) =
+            self.swarm
+                .prepare_create(name, coordinator_id, max_members, max_posts, now_ms)?;
+        let coord_cap = CapabilityRecord {
+            cap_id: CapId::new(),
+            owner_agent_id: coordinator_id,
+            parent_cap_id: None,
+            scope: CapabilityScope::BoardAccess {
+                swarm_id: info.swarm_id,
+                can_read: true,
+                can_post: true,
+            },
+            expires_at_ms: now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000)),
+            revoked: false,
+            created_at_ms: now_ms,
+        };
+        Ok((info, member, coord_cap))
+    }
+
+    pub fn commit_swarm_create(
+        &mut self,
+        info: SwarmInfo,
+        coordinator_member: SwarmMemberInfo,
+        coordinator_cap: CapabilityRecord,
+        now_ms: i64,
+    ) {
+        let sid = info.swarm_id;
+        let cid = info.coordinator_id;
+        let name = info.name.clone();
+        self.swarm.commit_create(info, coordinator_member);
+        if let Some(root_tok) = self.sched.cap_root_token(cid) {
+            self.cap.insert(coordinator_cap, &root_tok);
+        }
+        self.ipc.publish(
+            "SwarmCreated",
+            Some(cid),
+            serde_json::json!({ "swarm_id": sid, "name": name }),
+            now_ms,
+        );
+    }
+
+    pub fn prepare_swarm_join(
+        &self,
+        swarm_id: SwarmId,
+        agent_id: AgentId,
+        role_label: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SwarmMemberInfo, KernelError> {
+        let agent = self
+            .sched
+            .get(agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        if matches!(agent.state, AgentState::Terminated | AgentState::Preempted) {
+            return Err(KernelError::AgentNotReady {
+                agent_id,
+                state: agent.state,
+            });
+        }
+        self.swarm
+            .prepare_join(swarm_id, agent_id, role_label, now_ms)
+    }
+
+    pub fn commit_swarm_join(&mut self, member: SwarmMemberInfo, now_ms: i64) -> Option<SwarmInfo> {
+        let sid = member.swarm_id;
+        let aid = member.agent_id;
+        let updated = self.swarm.commit_join(member, now_ms);
+        self.ipc.publish(
+            "SwarmJoined",
+            Some(aid),
+            serde_json::json!({ "swarm_id": sid }),
+            now_ms,
+        );
+        updated
+    }
+
+    pub fn commit_swarm_leave(
+        &mut self,
+        swarm_id: SwarmId,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Option<SwarmInfo> {
+        let was_active = self.swarm.is_active_member(swarm_id, agent_id);
+        let updated = self.swarm.commit_leave(swarm_id, agent_id, now_ms);
+        if was_active {
+            self.ipc.publish(
+                "SwarmLeft",
+                Some(agent_id),
+                serde_json::json!({ "swarm_id": swarm_id }),
+                now_ms,
+            );
+        }
+        updated
+    }
+
+    pub fn prepare_swarm_post(
+        &self,
+        swarm_id: SwarmId,
+        agent_id: AgentId,
+        body: &str,
+        explicit_mentions: Option<&[String]>,
+        now_ms: i64,
+    ) -> Result<SwarmPostView, KernelError> {
+        self.swarm
+            .prepare_post(swarm_id, agent_id, body, explicit_mentions, now_ms)
+    }
+
+    pub fn commit_swarm_post(&mut self, post: &SwarmPostView, now_ms: i64) {
+        self.swarm.commit_post(post.swarm_id, post.seq, now_ms);
+        self.ipc.publish(
+            "SwarmPosted",
+            Some(post.agent_id),
+            serde_json::json!({ "swarm_id": post.swarm_id, "seq": post.seq }),
+            now_ms,
+        );
+    }
+
+    pub fn commit_swarm_close(&mut self, swarm_id: SwarmId, now_ms: i64) -> Option<SwarmInfo> {
+        let closed = self.swarm.commit_close(swarm_id, now_ms);
+        if closed.is_some() {
+            self.ipc.publish(
+                "SwarmClosed",
+                None,
+                serde_json::json!({ "swarm_id": swarm_id }),
+                now_ms,
+            );
+        }
+        closed
+    }
+
+    pub fn restore_swarms(&mut self, swarms: Vec<(SwarmInfo, Vec<SwarmMemberInfo>)>) {
+        self.swarm.restore_active(swarms);
     }
 
     /// Restores full in-memory kernel state from persisted `state.db` rows on daemon boot.
