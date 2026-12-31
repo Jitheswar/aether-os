@@ -1,64 +1,84 @@
-# AetherOS v0.1
+# AetherOS v1.0
 
 ## System Overview
 
-AetherOS v0.1 is a user-space AI-first operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities, `openat2` + `bubblewrap` (`bwrap`) confinement, 3-zone Virtual Context Memory (VCM) paging, cooperative token-budgeted scheduling, capability-gated semantic search (`semfs.db`), lifecycle events, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts talk to `aetherd` through the `aether` CLI.
+AetherOS v1.0 is a user-space AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities, `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, brokered SSRF-proof HTTP(S) egress, native Elephant-to-Goldfish delegation, 3-zone Virtual Context Memory (VCM) paging with adaptive live token calibration, cooperative token-budgeted scheduling, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
+
+The workspace stays at version `1.0.0`, adds a hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1 wire and SQLite compatibility, and introduces zero new external Cargo dependencies.
 
 ### Architecture
 
 ```text
-                       +---------------------+
-                       |     aether-cli      |
-                       | (thin CLI: table /  |
-                       |  --json over UDS)   |
-                       +----------+----------+
-                                  |
-                         UDS 0600 + SO_PEERCRED
-                       4B BE len + UTF-8 JSON (<=1 MiB)
-                                  |
-                                  v
-+-----------------------------------------------------------------------+
-|                               aetherd                                 |
-|  lock.rs (flock) | daemon.rs (UDS + spawn_blocking + mutation_lock)   |
-|  openai.rs (reqwest) | FileCassetteStore                              |
-|                                                                       |
-|  +------------------+   +------------------+   +-------------------+  |
-|  |   aether-kernel  |   |  aether-sandbox  |   |   3 SQLite WAL    |  |
-|  | Kernel facade:   |   |  openat2 (root + |   |   Databases:      |  |
-|  |  cap / vcm /     |   |  leaf no-symlink |   | - audit.db (MPSC, |  |
-|  |  sched / ipc /   |   |  + O_NONBLOCK) + |   |   sync=FULL)      |  |
-|  |  infer (pure)    |   |  bwrap (unshare) |   | - state.db (FULL) |  |
-|  +--------+---------+   +------------------+   | - semfs.db (FTS5  |  |
-|           |                                    |   + 256d vectors) |  |
-+-----------|------------------------------------+-------------------+--+
+                       +-----------------------+
+                       |      aether-cli       |
+                       | (table/--json/Prom    |
+                       |  + doctor via sandbox)|
+                       +-----+-----------+-----+
+                             |           |
+           UDS 0600 + SO_PEERCRED        | host probe
+         proto v2 (v1 compat), <=1 MiB   |
+                             |           v
++----------------------------|-----------------------+
+|                            v    aetherd            |
+|  config.rs (0600 JSON + JSON logs) | lock.rs       |
+|  metrics.rs | migrations.rs | net.rs (SSRF-safe)   |
+|  openai.rs (retry + breaker) | MonotonicClock      |
+|                                                    |
+|  +-----------------+ +----------------+ +--------+ |
+|  |  aether-kernel  | | aether-sandbox | | SQLite | |
+|  | Kernel facade:  | | openat2 +      | |  WAL   | |
+|  |  cap / vcm /    | | bwrap +        | | audit  | |
+|  |  sched / ipc /  | | 53-insn cBPF   | | state  | |
+|  |  infer (pure)   | | + cgroup v2    | | semfs  | |
+|  +--------+--------+ +----------------+ +--------+ |
++-----------|----------------------------------------+
             |
             v
    +-----------------+
-   |  aether-proto   |   (Leaf crate: IDs, CapabilityScope, Syscall RPC,
-   |  (no workspace  |    ErrorCode, 4-byte length-prefixed JSON codec)
-   |   dependencies) |
+   |  aether-proto   |   (Leaf crate: IDs, 8 CapabilityScopes,
+   |  (no workspace  |    proto v2 RawRequestHeader, 31 syscalls,
+   |   dependencies) |    4-byte length-prefixed JSON codec)
    +-----------------+
 ```
 
-Workspace dependency DAG (acyclic):
+Workspace dependency DAG (strictly acyclic):
 
 - `aether-proto` -> *(none)*
 - `aether-sandbox` -> *(none)*
 - `aether-kernel` -> `aether-proto`
 - `aetherd` -> `aether-proto`, `aether-sandbox`, `aether-kernel`
-- `aether-cli` -> `aether-proto` *(dev-dep only: `aetherd` for `tests/e2e_cli.rs`)*
+- `aether-cli` -> `aether-proto`, `aether-sandbox` *(dev-dep only: `aetherd` for `tests/e2e_cli.rs`)*
 
-## Elephant vs. Goldfish Isolation
+## Key v1.0 Capabilities
 
-AetherOS enforces the Elephant-Goldfish Model (EGM) inside `aether-kernel` rather than relying on prompt convention:
-
-- **`AgentRole::Elephant`**: Stateful agent retaining persistent Zone 1 (`AppendOnlyHistory`) pages across turns and daemon restarts. May hold `FsRead`, `FsWrite`, `Exec`, `SemFsQuery`, and `Infer` capabilities and spawn child agents.
-- **`AgentRole::Goldfish`**: Fresh-context read-only child (requires `parent_id`). On spawn and on post-spawn `CapGrant`/`CapAttenuate`, the kernel enforces:
-  1. Zone 1 (`AppendOnlyHistory`) starts empty (`0` pages) with no inherited conversation history or parent `vcm:` access.
-  2. Only `FsRead`, `SemFsQuery`, and `Infer` scopes are allowed (`FsWrite` and `Exec` return `AttenuationViolation`).
-  3. Empty `initial_scopes` auto-derives active read-only capabilities via `attenuate_goldfish_readonly` (optional `--path-bound` narrowing, `child.expires_at_ms <= parent.expires_at_ms`).
-  4. Child `token_budget` is escrowed from the parent's remaining budget, and revoking a parent capability cascades immediately to derived child capabilities and cancels in-flight `bwrap` executions.
-- Raw `CapId` handles are never placed in LLM prompts; `Kernel::resolve_tool_cap` resolves tool calls (`fs_read`, `fs_write`, `exec`, `semfs_query`) internally against the caller's active capabilities.
+- **Kernel-grade confinement (`aether-sandbox`)**:
+  - `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, `O_NONBLOCK` prior to `fstat`) for confined reads and atomic writes.
+  - `bwrap` with `--unshare-all --unshare-user --disable-userns --cap-drop ALL --clearenv`, preventing nested user namespaces.
+  - Pure-Rust 53-instruction (424-byte) x86_64 cBPF seccomp filter delivered over an `O_CLOEXEC` pipe (`FD_CLOEXEC` cleared on its exact FD in `pre_exec`, passed to `--seccomp <fd>`): kills non-x86_64 and x32 ABI syscalls with `SECCOMP_RET_KILL_PROCESS` and denies 45 dangerous syscalls (`ptrace`, `io_uring_*`, `bpf`, `mount*`, `keyctl`, `userfaultfd`, `unshare`, `setns`, etc.) with `EPERM`.
+  - Per-sandbox cgroup v2 quotas via `systemd-run --user --scope --quiet --collect -p TasksMax=<n> -p MemoryMax=<bytes> -p MemorySwapMax=0 [-p CPUQuota=<pct>%] -- <bwrap> ...` (`RLIMIT_NOFILE = 256` and `RLIMIT_FSIZE = 64 MiB` applied in `pre_exec`). Verified end-to-end by a composed startup probe (`probe_sandbox_capabilities`). `Exec` fails closed with `SandboxUnavailable` if a required mode failed the probe.
+- **Protocol v2 & new capability scopes (`aether-proto`, `aether-kernel`)**:
+  - `PROTOCOL_VERSION = 2` with two-phase `RawRequestHeader` version checking (`1..=2`), rejecting `0` or `> 2` with `UnsupportedProtocolVersion` before deserializing `SyscallRequest`. Omitted `protocol_version` defaults to `1` for v0.1 clients.
+  - New scopes: `Net` (canonical IP or RFC 1123 host allowlist, `GET`/`HEAD` only, Goldfish-allowed when attenuated), `SemFsWrite` (Elephant-only, required alongside `FsRead` for the `semfs_index` LLM tool), and `Delegate` (Elephant-only, v1.0 restricts `allow_roles` to `[Goldfish]`).
+- **SSRF-proof brokered egress (`aetherd/src/net.rs`)**:
+  - Single shared `reqwest::Client` configured with `.no_proxy()`, `.redirect(Policy::none())`, no compression features, and `SsrfSafeResolver` (`5s` DNS timeout, validates every returned IP, dual-stack fallback).
+  - Blocks non-global IPv4 ranges and enforces an IPv6 global-unicast (`2000::/3`) allowlist with embedded-IPv4 inspection (`::ffff:0:0/96`, `::/96`, `64:ff9b::/96`). `SsrfDeniedError` is matched across `std::error::Error::source()` so DNS blocks return `SandboxDenied` and log critical `SandboxDenied` audit entries.
+  - Manual redirects up to 5 hops: rejects URL userinfo, ignores caller `Host` overrides, denies `https -> http` downgrades, strips `Authorization`/`Cookie` on cross-origin changes, and caps bodies at `min(cap.max_response_bytes, 512 KiB)`.
+- **Native EGM delegation (`DelegateGoldfish` / `delegate_goldfish`)**:
+  - Atomically spawns a fresh-context read-only `Goldfish` child with escrowed budget, executes `handle_ask_inner` (reusing the parent's `TurnGate` permit when nested), propagates `delegate_cap_token` (+ parent `turn_token`), unconditionally terminates the child, revokes caps, purges `vcm:<child_id>/*`, and refunds unused budget.
+- **Time safety & adaptive token calibration**:
+  - Lock-free `MonotonicClock` anchored on `boot_instant` and `state.db`'s persisted `daemon_meta['last_seen_ms']` prevents wall-clock rollbacks from reviving expired caps, advances active TTLs at 1x real elapsed time, and emits critical `ClockRollbackDetected` once per rollback episode (including boot-time rollbacks).
+  - In-memory per-agent `chars_per_token_milli` EMA (default `4000`, clamped `[1000, 8000]`) adapts only on live `openai` usage with `prompt_chars >= 200` (including serialized tool schemas).
+- **Inference resilience & event streaming**:
+  - `OpenAiCompatProvider` retries `429`/`502`/`503`/`504` and connect/timeout errors up to 3x with capped `Retry-After` or UUID-jittered exponential backoff, guarded by a `CircuitBreaker` (`failure_threshold = 5`, `cooldown = 30s`, `HalfOpen` RAII `ProbeGuard`).
+  - `SubscribeEvents` uses `tokio::sync::Notify` long-polling (`wait_ms` capped at `25_000 ms`) with `TurnStarted`, `StepCompleted`, `ToolStarted`, `ToolCompleted`, and `TurnCompleted` lifecycle events.
+- **Day-2 storage, config, audit & observability**:
+  - `PRAGMA user_version` migrations (`user_version = 1`, read-only version check before opening WAL) and boot-time `PRAGMA quick_check` (`migrations.rs`).
+  - Online `VACUUM INTO ?1` backups (`daemon backup <DIR>`) into an empty `0o700` dir with `0o600` DB copies and SHA-256 `manifest.json`.
+  - Pure-Rust RFC 2104 HMAC-SHA256 audit checkpoints (`--audit-hmac-key`, `0o600`), dynamic `ValueRef` verification across `audit_events` and `audit_checkpoints`, exact-tip verification (`--expected-tip SEQ:HASH`), and bounded JSONL export (`audit export`).
+  - `config.rs` (`--config` exact `0o600`, `deny_unknown_fields`, no `llm_api_key`, precedence `CLI > env > config > default`) and zero-dep `--log-format json`.
+  - `daemon health`, `daemon metrics --prometheus` (25 `aether_*` series), and local+live `doctor` diagnostics.
+- **v0.1 drift closures (N2–N8) & follow-up hardening**:
+  - No-symlink `ensure_dir_0700` and canonical `sun_path <= 107` (N2), dynamic `ValueRef` audit verification (N3), surviving-ancestor refund walk in `kill_cascade` (N4), `turn_token` cancellation of in-flight `bwrap` subprocesses with synthetic cancelled `Tool` replies preventing orphaned tool groups (N5), `files_skipped <= files_scanned` in SemFS indexing (N6), `exec.workdir` validation (N7), and two-phase VCM Zone 1 append (`prepare_append_history` -> `state.db` -> `commit_append_history`, N8).
 
 ## Quickstart
 
@@ -70,91 +90,108 @@ cargo build --workspace --release
 
 ### Start `aetherd`
 
-Offline mode (default `DeterministicProvider` when `AETHER_LLM_BASE_URL` is unset):
+Offline mode (`DeterministicProvider` when `AETHER_LLM_BASE_URL` / config `llm_base_url` is unset):
 
 ```bash
 mkdir -m 0700 -p /tmp/aether-state
-./target/release/aetherd --state-dir /tmp/aether-state
+./target/release/aetherd --state-dir /tmp/aether-state --log-format json
 ```
 
-OpenAI-compatible endpoint mode:
+With a `0o600` config file and optional HMAC audit key:
 
 ```bash
-AETHER_LLM_BASE_URL=https://api.example.com/v1 \
-AETHER_LLM_API_KEY=<key> \
-AETHER_LLM_MODEL=gpt-4o-mini \
-./target/release/aetherd --state-dir /tmp/aether-state --provider openai
+chmod 0600 ~/.config/aetheros/config.json ~/.config/aetheros/audit.key
+./target/release/aetherd --config ~/.config/aetheros/config.json --audit-hmac-key ~/.config/aetheros/audit.key
 ```
 
-### Spawn Elephant & Goldfish Agents
-
-In a second shell pointing at the same state directory (or `--socket /tmp/aether-state/aetherd.sock`):
+### Verify Host & Daemon Health
 
 ```bash
 export AETHER_STATE_DIR=/tmp/aether-state
-mkdir -p /tmp/aether-ws
-echo "AetherOS design notes" > /tmp/aether-ws/notes.txt
+./target/release/aether doctor
+./target/release/aether daemon health
+./target/release/aether daemon metrics --prometheus
+```
 
-# Spawn an Elephant root agent with read, SemFS query, and inference capabilities
+### Spawn Elephant, Delegate Goldfish, Checkpoint & Back Up
+
+```bash
+mkdir -p /tmp/aether-ws
+echo "AetherOS v1.0 notes" > /tmp/aether-ws/notes.txt
+
 ELE_ID=$(./target/release/aether --json agent spawn \
   --name ele \
   --role elephant \
   --token-budget 2048 \
   --fs-read /tmp/aether-ws \
   --semfs-query /tmp/aether-ws \
-  --infer-max-tokens 512 | jq -r '.AgentSpawned.agent.agent_id')
+  --semfs-write /tmp/aether-ws \
+  --infer-max-tokens 512 \
+  --delegate-max-children 2 \
+  --delegate-max-budget 512 | jq -r '.AgentSpawned.agent.agent_id')
 
-# Spawn a Goldfish child (empty Zone 1, auto-attenuated read-only caps, escrowed budget)
-GF_ID=$(./target/release/aether --json agent spawn \
-  --name gf \
-  --role goldfish \
-  --parent "$ELE_ID" \
-  --token-budget 512 | jq -r '.AgentSpawned.agent.agent_id')
-```
-
-### Index and Query SemFS
-
-```bash
 ./target/release/aether semfs index /tmp/aether-ws
-./target/release/aether semfs query "$GF_ID" "design notes" --top-k 5
+./target/release/aether agent delegate "$ELE_ID" --token-budget 256 \
+  '[[tool:fs_read:{"rel_path":"notes.txt"}]]'
+
+./target/release/aether audit checkpoint
+./target/release/aether audit verify
+./target/release/aether audit export --limit 50 > /tmp/audit.jsonl
+./target/release/aether daemon backup /tmp/aether-backup
+./target/release/aether daemon shutdown
 ```
 
-### Ask, Verify Audit Chain, and Shut Down
+## Systemd User Service Installation
+
+Install the hardened user unit [`deploy/aetherd.service`](./deploy/aetherd.service) (`UMask=0077`, `Restart=on-failure`, `RestartSec=3`, `TimeoutStopSec=15`, `KillSignal=SIGTERM`, `LimitNOFILE=4096`, `MemoryMax=512M`, `NoNewPrivileges=no` so `bwrap` user namespaces work):
 
 ```bash
-./target/release/aether ask "$ELE_ID" "[[tool:fs_read:{\"rel_path\":\"notes.txt\"}]]"
-./target/release/aether audit verify
-./target/release/aether daemon shutdown
+install -Dm755 target/release/aetherd ~/.local/bin/aetherd
+install -Dm755 target/release/aether ~/.local/bin/aether
+mkdir -p ~/.config/systemd/user ~/.config/aetheros
+cp deploy/aetherd.service ~/.config/systemd/user/aetherd.service
+# Optional OpenAI env file (must stay 0600):
+#   install -m 0600 /dev/null ~/.config/aetheros/env
+systemctl --user daemon-reload
+systemctl --user enable --now aetherd.service
 ```
 
 ## Subdirectories & System Boundaries
 
-- [`crates/aether-proto`](./crates/aether-proto/README.md) - Leaf wire-protocol crate: IDs, `CapabilityScope`, `SyscallRequest`/`ResponsePayload`, `ErrorCode`, and 4-byte length-prefixed JSON codec (`MAX_FRAME_BYTES = 1_048_576`).
-- [`crates/aether-sandbox`](./crates/aether-sandbox/README.md) - Fail-closed Linux `openat2` file I/O and ephemeral `bwrap` subprocess runner (including verified Linux 7.3 `O_NOFOLLOW` and `RLIMIT_NPROC` notes).
-- [`crates/aether-kernel`](./crates/aether-kernel/README.md) - Pure in-process `Kernel` facade: capability attenuation and cascading revocation, Elephant vs. Goldfish isolation, 3-zone KV-cache-friendly VCM, cooperative scheduler, `KernelEventBus`, and `InferenceProvider`/`CassetteStore` traits.
-- [`crates/aetherd`](./crates/aetherd/README.md) - Daemon binary and library adapter: `flock` locking, `0600` UDS server with `SO_PEERCRED`, `audit.db`/`state.db`/`semfs.db` SQLite WAL stores, `FileCassetteStore`, and `OpenAiCompatProvider`.
-- [`crates/aether-cli`](./crates/aether-cli/README.md) - Thin `aether` CLI binary with aligned human tables, `--json`, and structured exit codes (`0`/`1`/`2`/`3`/`4`).
+- [`crates/aether-proto`](./crates/aether-proto/README.md) - Leaf wire-protocol crate: IDs, 8 `CapabilityScope` variants, protocol v2 `RawRequestHeader`, 31 `SyscallRequest` / 28 `ResponsePayload` variants, 12 `ErrorCode`s, and 4-byte length-prefixed JSON codec (`MAX_FRAME_BYTES = 1_048_576`).
+- [`crates/aether-sandbox`](./crates/aether-sandbox/README.md) - Leaf Linux confinement crate: `openat2` file I/O, 53-instruction x86_64 cBPF seccomp denylist (45 syscalls + x32/non-x86_64 kill), `systemd-run --user --scope` cgroup v2 quotas, `bwrap` runner, and composed `probe_sandbox_capabilities`.
+- [`crates/aether-kernel`](./crates/aether-kernel/README.md) - Pure in-process `Kernel` facade: capability attenuation (`Net`, `SemFsWrite`, `Delegate`) and cascading revocation, Elephant vs. Goldfish isolation, two-phase 3-zone VCM with adaptive token calibration, cooperative scheduler with surviving-ancestor refunds, `Notify`-backed `KernelEventBus`, and `InferenceProvider`/`CassetteStore` traits.
+- [`crates/aetherd`](./crates/aetherd/README.md) - Daemon binary and library adapter: `0o600` config and JSON logging, `flock` locking, `0600` UDS server with `SO_PEERCRED` and protocol v2 check, `MonotonicClock`, migrated `audit.db`/`state.db`/`semfs.db` stores, `VACUUM INTO` backups, RFC 2104 HMAC-SHA256 checkpoints, SSRF-proof `net.rs`, `OpenAiCompatProvider` retry/circuit breaker, and `DelegateGoldfish`.
+- [`crates/aether-cli`](./crates/aether-cli/README.md) - Thin `aether` CLI binary reusing `aether-sandbox` for `doctor`; supports tables, `--json`, Prometheus metrics, streaming `events --follow`, and exit codes (`0`/`1`/`2`/`3`/`4`).
 
 ## Global Invariants
 
-- Control plane is UDS-only (`0600` socket inside `0700` directory) authenticated via `SO_PEERCRED` EUID equality; no TCP listener is opened for control traffic.
+- Control plane is UDS-only (`0600` socket inside `0700` directory) authenticated via `SO_PEERCRED` EUID equality; no TCP control listener exists.
 - Paths overlapping `state_dir`, `socket_path`, or a separate socket parent directory (equal, descendant, or ancestor) are denied with `SandboxDenied`.
-- `aetherd` never holds `std::sync::Mutex<Kernel>` across `.await` or `spawn_blocking`, and serializes control-plane mutations via an async `mutation_lock`.
-- `audit.db` and `state.db` run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL` and pre-filters authorized `FsRead ∩ SemFsQuery` `doc_id`s before lexical/vector ranking.
-- No silent downgrade occurs when `openat2` or `bwrap` is unavailable.
+- `std::sync::Mutex<Kernel>` is never held across `.await` or `spawn_blocking`; async `mutation_lock` serializes multi-step state/audit/kernel commits.
+- `audit.db` and `state.db` run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL` and pre-filters authorized `FsRead ∩ SemFsQuery` `doc_id`s before ranking.
+- `allow_loopback_net_for_tests` defaults to `false`, is hardcoded `false` in `aetherd`, and is never exposed via CLI flags, env vars, or `--config`.
+- Zero new external Cargo dependencies beyond `Cargo.lock`; `[workspace.package] version = "1.0.0"`.
 
 ## Global Side Effects
 
-- Creates and maintains `0700` state/socket directories, `0600` `flock` lock files (never unlinked on shutdown), `0600` UDS socket, and `0600` SQLite WAL files (`audit.db`, `state.db`, `semfs.db` plus `-wal`/`-shm`).
-- Spawns isolated `bwrap` subprocesses for `Exec` syscalls and `aetherd-audit` OS thread for `audit.db` writes.
-- Makes outbound HTTP(S) requests only when `OpenAiCompatProvider` is explicitly configured.
+- Sets `umask(0o077)` in `aetherd`, creating `0700` state/socket/backup directories and `0600` lock files (never unlinked), UDS socket, SQLite WAL files/sidecars, backup DBs, and `manifest.json`.
+- Spawns `aetherd-audit` OS thread and isolated `bwrap` / `systemd-run --user --scope` subprocesses.
+- Makes outbound HTTP(S) requests only via `OpenAiCompatProvider` (when configured) or capability-authorized brokered `HttpFetch`.
 
 ## Specifications & Reviews
 
-- Concepts brief: [`concepts_brief.md`](./concepts_brief.md)
 - Design sitemap: [`docs/designs/SITEMAP.md`](./docs/designs/SITEMAP.md)
-- Authoritative specification: [`docs/designs/aether-os.md`](./docs/designs/aether-os.md)
-- Review logs:
+- AetherOS v1.0 specification: [`docs/designs/aether-os-v1.md`](./docs/designs/aether-os-v1.md)
+- AetherOS v1.0 concepts brief: [`docs/designs/aether-os-v1-brief.md`](./docs/designs/aether-os-v1-brief.md)
+- AetherOS v1.0 review logs:
+  - [`docs/designs/reviews/v1_01_zoom_out.md`](./docs/designs/reviews/v1_01_zoom_out.md)
+  - [`docs/designs/reviews/v1_02_critic_comprehension.md`](./docs/designs/reviews/v1_02_critic_comprehension.md)
+  - [`docs/designs/reviews/v1_03_readiness.md`](./docs/designs/reviews/v1_03_readiness.md)
+  - [`docs/designs/reviews/v1_04_resolution.md`](./docs/designs/reviews/v1_04_resolution.md)
+  - [`docs/designs/reviews/v1_05_drift_report.md`](./docs/designs/reviews/v1_05_drift_report.md)
+- AetherOS v0.1 specification: [`docs/designs/aether-os.md`](./docs/designs/aether-os.md)
+- AetherOS v0.1 review logs:
   - [`docs/designs/reviews/01_zoom_out.md`](./docs/designs/reviews/01_zoom_out.md)
   - [`docs/designs/reviews/02_comprehension.md`](./docs/designs/reviews/02_comprehension.md)
   - [`docs/designs/reviews/03_design_critic.md`](./docs/designs/reviews/03_design_critic.md)
@@ -168,4 +205,5 @@ Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
 - `cargo fmt --all -- --check` — passed
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed
-- `cargo test --workspace` — 87 passed, 0 failed
+- `cargo test --workspace` — **132 passed, 0 failed**
+- `cargo build --workspace --release` — passed
