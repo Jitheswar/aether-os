@@ -3,8 +3,8 @@ mod format;
 use aether_proto::{
     read_frame, write_frame, AgentId, AgentRole, ApprovalDecision, ApprovalId, ApprovalStatus,
     CapId, CapabilityScope, CheckpointId, ErrorCode, HttpMethod, PageId, ProtocolError,
-    RequestEnvelope, ResponseEnvelope, ResponsePayload, SwarmId, SwarmTaskSpec, SyscallRequest,
-    SyscallResponse, TriggerId, TriggerKind,
+    RequestEnvelope, ResponseEnvelope, ResponsePayload, SecretString, SwarmId, SwarmTaskSpec,
+    SyscallRequest, SyscallResponse, TriggerId, TriggerKind,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::io::{Read, Write};
@@ -66,6 +66,8 @@ enum Command {
         recall_query: Option<String>,
         #[arg(long)]
         recall_k: Option<usize>,
+        #[arg(long)]
+        model: Option<String>,
     },
     /// Capability management commands
     Cap {
@@ -133,6 +135,16 @@ enum Command {
         #[command(subcommand)]
         command: AuditCommand,
     },
+    /// Brokered outbound secret management commands
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommand,
+    },
+    /// Multi-provider inference routing commands
+    Provider {
+        #[command(subcommand)]
+        command: ProviderCommand,
+    },
     /// Daemon control commands
     Daemon {
         #[command(subcommand)]
@@ -178,6 +190,21 @@ enum AgentCommand {
     },
     /// Fork an independent root Elephant from an agent or checkpoint
     Fork(AgentForkArgs),
+    /// Increase a quiescent root Elephant's token budget (optionally reviving Preempted -> Ready)
+    TopUp {
+        agent_id: Uuid,
+        #[arg(long)]
+        add_tokens: u64,
+        #[arg(long)]
+        resume_if_preempted: bool,
+    },
+    /// Prune eligible Terminated agents (FK-safe across state.db, semfs.db, and Kernel RAM)
+    Prune {
+        #[arg(long)]
+        older_than_ms: Option<i64>,
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Atomically delegate a task to an ephemeral read-only Goldfish child
     Delegate {
         parent_id: Uuid,
@@ -199,6 +226,8 @@ enum AgentCommand {
         recall_k: Option<usize>,
         #[arg(long)]
         ttl_secs: Option<u64>,
+        #[arg(long)]
+        model: Option<String>,
         prompt: String,
     },
     /// Fan out 1..=8 concurrent read-only Goldfish workers
@@ -292,6 +321,8 @@ struct ScopeFlags {
     semfs_write: Vec<PathBuf>,
     #[arg(long)]
     infer_max_tokens: Option<u32>,
+    #[arg(long = "infer-model", requires = "infer_max_tokens")]
+    infer_model: Vec<String>,
     #[arg(long = "net-host")]
     net_host: Vec<String>,
     #[arg(long = "net-port", requires = "net_host")]
@@ -310,6 +341,18 @@ struct ScopeFlags {
     delegate_roles: Option<String>,
     #[arg(long = "board")]
     board: Vec<String>,
+    #[arg(long = "secret-name", requires = "secret_host")]
+    secret_name: Option<String>,
+    #[arg(long = "secret-host", requires = "secret_name")]
+    secret_host: Vec<String>,
+    #[arg(
+        long = "secret-header",
+        default_value = "Authorization",
+        requires = "secret_name"
+    )]
+    secret_header: String,
+    #[arg(long = "secret-scheme", requires = "secret_name")]
+    secret_scheme: Option<String>,
     #[arg(long = "scope-json")]
     scope_json: Vec<String>,
 }
@@ -332,6 +375,7 @@ impl ScopeFlags {
         if let Some(max_tokens_per_turn) = self.infer_max_tokens {
             scopes.push(CapabilityScope::Infer {
                 max_tokens_per_turn,
+                allowed_models: self.infer_model,
             });
         }
         if !self.net_host.is_empty() {
@@ -356,6 +400,14 @@ impl ScopeFlags {
         }
         for raw in self.board {
             scopes.push(parse_board_spec(&raw)?);
+        }
+        if let Some(secret_name) = self.secret_name {
+            scopes.push(CapabilityScope::SecretUse {
+                secret_name,
+                allowed_hosts: self.secret_host,
+                header_name: self.secret_header,
+                scheme_prefix: self.secret_scheme,
+            });
         }
         for raw in self.scope_json {
             scopes.push(parse_scope_json(&raw)?);
@@ -384,6 +436,10 @@ struct AgentSpawnArgs {
     ttl_secs: u64,
     #[arg(long)]
     require_approval: bool,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    max_calls_per_minute: Option<u32>,
     #[command(flatten)]
     scopes: ScopeFlags,
     #[arg(long = "path-bound")]
@@ -405,6 +461,10 @@ struct AgentForkArgs {
     ttl_secs: Option<u64>,
     #[arg(long)]
     require_approval: bool,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    max_calls_per_minute: Option<u32>,
     #[command(flatten)]
     scopes: ScopeFlags,
 }
@@ -424,6 +484,8 @@ struct SingleScopeArgs {
     semfs_write: Option<PathBuf>,
     #[arg(long, group = "scope")]
     infer_max_tokens: Option<u32>,
+    #[arg(long = "infer-model", requires = "infer_max_tokens")]
+    infer_model: Vec<String>,
     #[arg(long = "net-host", group = "scope")]
     net_host: Vec<String>,
     #[arg(long = "net-port", requires = "net_host")]
@@ -446,6 +508,18 @@ struct SingleScopeArgs {
     delegate_roles: Option<String>,
     #[arg(long = "board", group = "scope")]
     board: Option<String>,
+    #[arg(long = "secret-name", group = "scope", requires = "secret_host")]
+    secret_name: Option<String>,
+    #[arg(long = "secret-host", requires = "secret_name")]
+    secret_host: Vec<String>,
+    #[arg(
+        long = "secret-header",
+        default_value = "Authorization",
+        requires = "secret_name"
+    )]
+    secret_header: String,
+    #[arg(long = "secret-scheme", requires = "secret_name")]
+    secret_scheme: Option<String>,
 }
 
 fn parse_net_methods_csv(raw: Option<&str>) -> Result<Vec<HttpMethod>, ProtocolError> {
@@ -599,6 +673,7 @@ impl SingleScopeArgs {
         } else if let Some(max_tokens_per_turn) = self.infer_max_tokens {
             Ok(CapabilityScope::Infer {
                 max_tokens_per_turn,
+                allowed_models: self.infer_model,
             })
         } else if !self.net_host.is_empty() {
             let methods = parse_net_methods_csv(self.net_methods.as_deref())?;
@@ -620,6 +695,13 @@ impl SingleScopeArgs {
             })
         } else if let Some(board) = self.board {
             parse_board_spec(&board)
+        } else if let Some(secret_name) = self.secret_name {
+            Ok(CapabilityScope::SecretUse {
+                secret_name,
+                allowed_hosts: self.secret_host,
+                header_name: self.secret_header,
+                scheme_prefix: self.secret_scheme,
+            })
         } else {
             Err(ProtocolError {
                 code: ErrorCode::InvalidRequest,
@@ -639,6 +721,8 @@ enum CapCommand {
         ttl_secs: Option<u64>,
         #[arg(long)]
         require_approval: bool,
+        #[arg(long)]
+        max_calls_per_minute: Option<u32>,
     },
     Attenuate {
         parent_cap_id: Uuid,
@@ -650,6 +734,8 @@ enum CapCommand {
         ttl_secs: Option<u64>,
         #[arg(long)]
         require_approval: bool,
+        #[arg(long)]
+        max_calls_per_minute: Option<u32>,
     },
     Revoke {
         cap_id: Uuid,
@@ -692,6 +778,8 @@ enum NetCommand {
         body: Option<String>,
         #[arg(long)]
         timeout_ms: Option<u64>,
+        #[arg(long)]
+        auth_secret: Option<String>,
         url: String,
     },
 }
@@ -800,6 +888,8 @@ enum VcmCommand {
         preserve_recent: Option<usize>,
         #[arg(long)]
         max_summary_tokens: Option<u32>,
+        #[arg(long)]
+        model: Option<String>,
     },
 }
 
@@ -882,6 +972,52 @@ enum AuditCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    /// Filtered read-only query against audit.db
+    Query {
+        #[arg(long)]
+        agent: Option<Uuid>,
+        #[arg(long)]
+        event_type: Option<String>,
+        #[arg(long)]
+        since_ms: Option<i64>,
+        #[arg(long)]
+        until_ms: Option<i64>,
+        #[arg(long)]
+        after_seq: Option<i64>,
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+}
+
+#[derive(Debug, Args)]
+#[group(required = true, multiple = false)]
+struct SecretInputArgs {
+    /// Read secret value from stdin (strips a single trailing \r\n or \n)
+    #[arg(long)]
+    stdin: bool,
+    /// Read secret value from the named environment variable
+    #[arg(long = "value-env")]
+    value_env: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum SecretCommand {
+    /// Store or rotate a write-only brokered secret
+    Set {
+        name: String,
+        #[command(flatten)]
+        input: SecretInputArgs,
+    },
+    /// List stored secret metadata (never returns secret values)
+    List,
+    /// Delete a stored secret by name
+    Delete { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProviderCommand {
+    /// List configured inference provider profiles and circuit status
+    List,
 }
 
 #[derive(Debug, Subcommand)]
@@ -939,6 +1075,7 @@ pub fn error_exit_code(code: ErrorCode) -> u8 {
         | ErrorCode::NotFound
         | ErrorCode::BudgetPreempted
         | ErrorCode::AgentNotReady
+        | ErrorCode::RateLimited
         | ErrorCode::Internal => 1,
         ErrorCode::PermissionDenied
         | ErrorCode::CapabilityDenied
@@ -946,6 +1083,34 @@ pub fn error_exit_code(code: ErrorCode) -> u8 {
         | ErrorCode::AttenuationViolation
         | ErrorCode::SandboxDenied
         | ErrorCode::SandboxUnavailable => 3,
+    }
+}
+
+fn strip_single_trailing_newline(mut s: String) -> String {
+    if s.ends_with("\r\n") {
+        s.truncate(s.len() - 2);
+    } else if s.ends_with('\n') {
+        s.pop();
+    }
+    s
+}
+
+fn read_secret_value(
+    input: SecretInputArgs,
+    read_stdin: impl FnOnce() -> Result<String, ProtocolError>,
+    lookup_env: impl FnOnce(&str) -> Result<String, ProtocolError>,
+) -> Result<SecretString, ProtocolError> {
+    if let Some(var_name) = input.value_env {
+        let val = lookup_env(&var_name)?;
+        Ok(SecretString::new(val))
+    } else if input.stdin {
+        let raw = read_stdin()?;
+        Ok(SecretString::new(strip_single_trailing_newline(raw)))
+    } else {
+        Err(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            message: "either --stdin or --value-env is required".to_string(),
+        })
     }
 }
 
@@ -1086,6 +1251,8 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     path_bounds,
                     ttl_secs: Some(args.ttl_secs),
                     require_approval: args.require_approval,
+                    model: args.model,
+                    max_calls_per_minute: args.max_calls_per_minute,
                 }
             }
             AgentCommand::DelegateSwarm {
@@ -1176,8 +1343,26 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     initial_scopes,
                     ttl_secs: args.ttl_secs,
                     require_approval: args.require_approval,
+                    model: args.model,
+                    max_calls_per_minute: args.max_calls_per_minute,
                 }
             }
+            AgentCommand::TopUp {
+                agent_id,
+                add_tokens,
+                resume_if_preempted,
+            } => SyscallRequest::AgentTopUpBudget {
+                agent_id: AgentId(agent_id),
+                add_tokens,
+                resume_if_preempted,
+            },
+            AgentCommand::Prune {
+                older_than_ms,
+                dry_run,
+            } => SyscallRequest::AgentPrune {
+                older_than_ms,
+                dry_run,
+            },
             AgentCommand::Delegate {
                 parent_id,
                 cap,
@@ -1189,6 +1374,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 recall_query,
                 recall_k,
                 ttl_secs,
+                model,
                 prompt,
             } => SyscallRequest::DelegateGoldfish {
                 parent_agent_id: AgentId(parent_id),
@@ -1206,6 +1392,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 recall_query,
                 recall_k,
                 ttl_secs,
+                model,
             },
         },
         Command::Ask {
@@ -1214,12 +1401,14 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             max_steps,
             recall_query,
             recall_k,
+            model,
         } => SyscallRequest::Ask {
             agent_id: AgentId(agent_id),
             prompt,
             max_steps,
             recall_query,
             recall_k,
+            model,
         },
         Command::Cap { command } => match command {
             CapCommand::Grant {
@@ -1227,11 +1416,13 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 scope,
                 ttl_secs,
                 require_approval,
+                max_calls_per_minute,
             } => SyscallRequest::CapGrant {
                 agent_id: AgentId(agent_id),
                 scope: scope.into_scope().map_err(CliError::Protocol)?,
                 ttl_secs,
                 require_approval,
+                max_calls_per_minute,
             },
             CapCommand::Attenuate {
                 parent_cap_id,
@@ -1239,12 +1430,14 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 scope,
                 ttl_secs,
                 require_approval,
+                max_calls_per_minute,
             } => SyscallRequest::CapAttenuate {
                 parent_cap_id: CapId(parent_cap_id),
                 target_agent_id: AgentId(to),
                 scope: scope.into_scope().map_err(CliError::Protocol)?,
                 ttl_secs,
                 require_approval,
+                max_calls_per_minute,
             },
             CapCommand::Revoke { cap_id } => SyscallRequest::CapRevoke {
                 cap_id: CapId(cap_id),
@@ -1297,6 +1490,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 headers,
                 body,
                 timeout_ms,
+                auth_secret,
                 url,
             } => {
                 let parsed_headers = headers
@@ -1312,6 +1506,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     headers: parsed_headers,
                     body_utf8: body,
                     timeout_ms,
+                    auth_secret,
                 }
             }
         },
@@ -1430,10 +1625,12 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 agent_id,
                 preserve_recent,
                 max_summary_tokens,
+                model,
             } => SyscallRequest::VcmCompact {
                 agent_id: AgentId(agent_id),
                 preserve_recent_pages: preserve_recent,
                 max_summary_tokens,
+                model,
             },
         },
         Command::Approval { command } => match command {
@@ -1518,6 +1715,53 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             AuditCommand::Export { after_seq, limit } => {
                 SyscallRequest::AuditExport { after_seq, limit }
             }
+            AuditCommand::Query {
+                agent,
+                event_type,
+                since_ms,
+                until_ms,
+                after_seq,
+                limit,
+            } => SyscallRequest::AuditQuery {
+                agent_id: agent.map(AgentId),
+                event_type,
+                since_ms,
+                until_ms,
+                after_seq,
+                limit,
+            },
+        },
+        Command::Secret { command } => match command {
+            SecretCommand::Set { name, input } => {
+                let value = read_secret_value(
+                    input,
+                    || {
+                        let mut buf = String::new();
+                        std::io::stdin()
+                            .read_to_string(&mut buf)
+                            .map_err(|_| ProtocolError {
+                                code: ErrorCode::InvalidRequest,
+                                message: "failed to read UTF-8 secret value from stdin".to_string(),
+                            })?;
+                        Ok(buf)
+                    },
+                    |var_name| {
+                        std::env::var(var_name).map_err(|_| ProtocolError {
+                            code: ErrorCode::InvalidRequest,
+                            message: format!(
+                                "environment variable '{var_name}' is not set or not valid UTF-8"
+                            ),
+                        })
+                    },
+                )
+                .map_err(CliError::Protocol)?;
+                SyscallRequest::SecretSet { name, value }
+            }
+            SecretCommand::List => SyscallRequest::SecretList,
+            SecretCommand::Delete { name } => SyscallRequest::SecretDelete { name },
+        },
+        Command::Provider { command } => match command {
+            ProviderCommand::List => SyscallRequest::ProviderList,
         },
         Command::Daemon { command } => match command {
             DaemonCommand::Health => SyscallRequest::DaemonHealth,
@@ -1876,6 +2120,7 @@ mod tests {
         assert_eq!(error_exit_code(ErrorCode::NotFound), 1);
         assert_eq!(error_exit_code(ErrorCode::BudgetPreempted), 1);
         assert_eq!(error_exit_code(ErrorCode::AgentNotReady), 1);
+        assert_eq!(error_exit_code(ErrorCode::RateLimited), 1);
         assert_eq!(error_exit_code(ErrorCode::Internal), 1);
 
         assert_eq!(error_exit_code(ErrorCode::PermissionDenied), 3);
@@ -2029,8 +2274,12 @@ mod tests {
                 path_bounds,
                 ttl_secs,
                 require_approval,
+                model,
+                max_calls_per_minute,
             } => {
                 assert!(!require_approval);
+                assert_eq!(model, None);
+                assert_eq!(max_calls_per_minute, None);
                 assert_eq!(name, "child");
                 assert_eq!(role, AgentRole::Goldfish);
                 assert_eq!(parent_id, Some(AgentId(parent)));
@@ -2131,6 +2380,7 @@ mod tests {
                 recall_query: Some("docs".into()),
                 recall_k: Some(2),
                 ttl_secs: Some(120),
+                model: None,
             }
         );
 
@@ -2155,6 +2405,7 @@ mod tests {
                 max_steps: Some(3),
                 recall_query: Some("notes".into()),
                 recall_k: Some(4),
+                model: None,
             }
         );
 
@@ -2178,6 +2429,7 @@ mod tests {
                 },
                 ttl_secs: Some(60),
                 require_approval: false,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2207,6 +2459,7 @@ mod tests {
                 },
                 ttl_secs: None,
                 require_approval: false,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2233,6 +2486,7 @@ mod tests {
                 },
                 ttl_secs: None,
                 require_approval: false,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2246,6 +2500,7 @@ mod tests {
                 },
                 ttl_secs: None,
                 require_approval: false,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2270,6 +2525,7 @@ mod tests {
                 },
                 ttl_secs: None,
                 require_approval: false,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2289,10 +2545,12 @@ mod tests {
                 parent_cap_id: CapId(cid),
                 target_agent_id: AgentId(aid),
                 scope: CapabilityScope::Infer {
-                    max_tokens_per_turn: 128
+                    max_tokens_per_turn: 128,
+                    allowed_models: vec![],
                 },
                 ttl_secs: None,
                 require_approval: false,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2377,6 +2635,7 @@ mod tests {
                 ],
                 body_utf8: None,
                 timeout_ms: Some(3000),
+                auth_secret: None,
             }
         );
 
@@ -2725,6 +2984,7 @@ mod tests {
                 },
                 ttl_secs: None,
                 require_approval: true,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2752,6 +3012,7 @@ mod tests {
                 },
                 ttl_secs: None,
                 require_approval: true,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2820,10 +3081,13 @@ mod tests {
                 token_budget: 2048,
                 priority: Some(120),
                 initial_scopes: vec![CapabilityScope::Infer {
-                    max_tokens_per_turn: 256
+                    max_tokens_per_turn: 256,
+                    allowed_models: vec![],
                 }],
                 ttl_secs: Some(600),
                 require_approval: true,
+                model: None,
+                max_calls_per_minute: None,
             }
         );
 
@@ -2847,6 +3111,7 @@ mod tests {
                 agent_id: AgentId(aid),
                 preserve_recent_pages: Some(6),
                 max_summary_tokens: Some(128),
+                model: None,
             }
         );
 
@@ -3003,5 +3268,554 @@ mod tests {
                 trigger_id: TriggerId(tid),
             }
         );
+    }
+
+    #[test]
+    fn strip_single_trailing_newline_and_read_secret_value_zero_echo() {
+        assert_eq!(
+            strip_single_trailing_newline("  sk_test_12345  \n".into()),
+            "  sk_test_12345  "
+        );
+        assert_eq!(
+            strip_single_trailing_newline("  sk_test_12345  \r\n".into()),
+            "  sk_test_12345  "
+        );
+        assert_eq!(
+            strip_single_trailing_newline("sk_test_12345\n\n".into()),
+            "sk_test_12345\n"
+        );
+        assert_eq!(
+            strip_single_trailing_newline("sk_test_12345".into()),
+            "sk_test_12345"
+        );
+
+        let sec = read_secret_value(
+            SecretInputArgs {
+                stdin: true,
+                value_env: None,
+            },
+            || Ok("  super_secret_val  \r\n".into()),
+            |_| panic!("should not lookup env"),
+        )
+        .unwrap();
+        assert_eq!(sec.as_str(), "  super_secret_val  ");
+        assert_eq!(format!("{sec:?}"), "[REDACTED]");
+
+        let sec_env = read_secret_value(
+            SecretInputArgs {
+                stdin: false,
+                value_env: Some("MY_TOKEN".into()),
+            },
+            || panic!("should not read stdin"),
+            |name| {
+                assert_eq!(name, "MY_TOKEN");
+                Ok("env_secret_12345\n".into())
+            },
+        )
+        .unwrap();
+        // --value-env preserves raw env value verbatim.
+        assert_eq!(sec_env.as_str(), "env_secret_12345\n");
+
+        let err = read_secret_value(
+            SecretInputArgs {
+                stdin: false,
+                value_env: Some("MISSING_TOKEN".into()),
+            },
+            || panic!("should not read stdin"),
+            |name| {
+                Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!("environment variable '{name}' is not set or not valid UTF-8"),
+                })
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(err.message.contains("MISSING_TOKEN"));
+    }
+
+    #[test]
+    fn parses_v4_subcommands_and_flags() {
+        let aid = Uuid::new_v4();
+        let cid = Uuid::new_v4();
+        let aid_s = aid.to_string();
+        let cid_s = cid.to_string();
+
+        // secret list / delete / set (parse only)
+        assert_eq!(
+            build_request(parse(&["aether", "secret", "list"]).command).unwrap(),
+            SyscallRequest::SecretList
+        );
+        assert_eq!(
+            build_request(parse(&["aether", "secret", "delete", "api_tok"]).command).unwrap(),
+            SyscallRequest::SecretDelete {
+                name: "api_tok".into()
+            }
+        );
+        let cli = parse(&["aether", "secret", "set", "api_tok", "--stdin"]);
+        assert!(matches!(
+            cli.command,
+            Command::Secret {
+                command: SecretCommand::Set {
+                    name,
+                    input: SecretInputArgs {
+                        stdin: true,
+                        value_env: None,
+                    }
+                }
+            } if name == "api_tok"
+        ));
+        let cli = parse(&[
+            "aether",
+            "secret",
+            "set",
+            "api_tok",
+            "--value-env",
+            "API_TOK",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Command::Secret {
+                command: SecretCommand::Set {
+                    name,
+                    input: SecretInputArgs {
+                        stdin: false,
+                        value_env: Some(v),
+                    }
+                }
+            } if name == "api_tok" && v == "API_TOK"
+        ));
+
+        // provider list
+        assert_eq!(
+            build_request(parse(&["aether", "provider", "list"]).command).unwrap(),
+            SyscallRequest::ProviderList
+        );
+
+        // agent top-up / prune
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "agent",
+                    "top-up",
+                    &aid_s,
+                    "--add-tokens",
+                    "500",
+                    "--resume-if-preempted",
+                ])
+                .command
+            )
+            .unwrap(),
+            SyscallRequest::AgentTopUpBudget {
+                agent_id: AgentId(aid),
+                add_tokens: 500,
+                resume_if_preempted: true,
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "agent",
+                    "prune",
+                    "--older-than-ms",
+                    "60000",
+                    "--dry-run",
+                ])
+                .command
+            )
+            .unwrap(),
+            SyscallRequest::AgentPrune {
+                older_than_ms: Some(60000),
+                dry_run: true,
+            }
+        );
+
+        // audit query
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "audit",
+                    "query",
+                    "--agent",
+                    &aid_s,
+                    "--event-type",
+                    "SecretUsed",
+                    "--since-ms",
+                    "100",
+                    "--until-ms",
+                    "200",
+                    "--after-seq",
+                    "5",
+                    "--limit",
+                    "25",
+                ])
+                .command
+            )
+            .unwrap(),
+            SyscallRequest::AuditQuery {
+                agent_id: Some(AgentId(aid)),
+                event_type: Some("SecretUsed".into()),
+                since_ms: Some(100),
+                until_ms: Some(200),
+                after_seq: Some(5),
+                limit: Some(25),
+            }
+        );
+
+        // --model, --infer-model, --secret-*, --max-calls-per-minute on agent spawn
+        match build_request(
+            parse(&[
+                "aether",
+                "agent",
+                "spawn",
+                "--name",
+                "v4-ele",
+                "--role",
+                "elephant",
+                "--model",
+                "smart-1",
+                "--max-calls-per-minute",
+                "30",
+                "--infer-max-tokens",
+                "512",
+                "--infer-model",
+                "smart-1",
+                "--infer-model",
+                "fast-1",
+                "--secret-name",
+                "api_tok",
+                "--secret-host",
+                "api.example.com",
+                "--secret-host",
+                "staging.example.com",
+                "--secret-scheme",
+                "Bearer",
+            ])
+            .command,
+        )
+        .unwrap()
+        {
+            SyscallRequest::SpawnAgent {
+                model,
+                max_calls_per_minute,
+                initial_scopes,
+                ..
+            } => {
+                assert_eq!(model, Some("smart-1".into()));
+                assert_eq!(max_calls_per_minute, Some(30));
+                assert!(initial_scopes.contains(&CapabilityScope::Infer {
+                    max_tokens_per_turn: 512,
+                    allowed_models: vec!["smart-1".into(), "fast-1".into()],
+                }));
+                assert!(initial_scopes.contains(&CapabilityScope::SecretUse {
+                    secret_name: "api_tok".into(),
+                    allowed_hosts: vec!["api.example.com".into(), "staging.example.com".into()],
+                    header_name: "Authorization".into(),
+                    scheme_prefix: Some("Bearer".into()),
+                }));
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        // cap grant --secret-* with custom header and --max-calls-per-minute
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "cap",
+                    "grant",
+                    &aid_s,
+                    "--secret-name",
+                    "api_tok",
+                    "--secret-host",
+                    "api.example.com",
+                    "--secret-header",
+                    "X-Api-Key",
+                    "--max-calls-per-minute",
+                    "10",
+                ])
+                .command
+            )
+            .unwrap(),
+            SyscallRequest::CapGrant {
+                agent_id: AgentId(aid),
+                scope: CapabilityScope::SecretUse {
+                    secret_name: "api_tok".into(),
+                    allowed_hosts: vec!["api.example.com".into()],
+                    header_name: "X-Api-Key".into(),
+                    scheme_prefix: None,
+                },
+                ttl_secs: None,
+                require_approval: false,
+                max_calls_per_minute: Some(10),
+            }
+        );
+
+        // cap attenuate --infer-model --max-calls-per-minute
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "cap",
+                    "attenuate",
+                    &cid_s,
+                    "--to",
+                    &aid_s,
+                    "--infer-max-tokens",
+                    "128",
+                    "--infer-model",
+                    "fast-1",
+                    "--max-calls-per-minute",
+                    "5",
+                ])
+                .command
+            )
+            .unwrap(),
+            SyscallRequest::CapAttenuate {
+                parent_cap_id: CapId(cid),
+                target_agent_id: AgentId(aid),
+                scope: CapabilityScope::Infer {
+                    max_tokens_per_turn: 128,
+                    allowed_models: vec!["fast-1".into()],
+                },
+                ttl_secs: None,
+                require_approval: false,
+                max_calls_per_minute: Some(5),
+            }
+        );
+
+        // --model on ask, vcm compact, agent fork, agent delegate
+        assert_eq!(
+            build_request(parse(&["aether", "ask", &aid_s, "hi", "--model", "fast-1"]).command)
+                .unwrap(),
+            SyscallRequest::Ask {
+                agent_id: AgentId(aid),
+                prompt: "hi".into(),
+                max_steps: None,
+                recall_query: None,
+                recall_k: None,
+                model: Some("fast-1".into()),
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&["aether", "vcm", "compact", &aid_s, "--model", "fast-1"]).command
+            )
+            .unwrap(),
+            SyscallRequest::VcmCompact {
+                agent_id: AgentId(aid),
+                preserve_recent_pages: None,
+                max_summary_tokens: None,
+                model: Some("fast-1".into()),
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "agent",
+                    "fork",
+                    &aid_s,
+                    "--name",
+                    "f",
+                    "--token-budget",
+                    "100",
+                    "--model",
+                    "fast-1",
+                    "--max-calls-per-minute",
+                    "12",
+                ])
+                .command
+            )
+            .unwrap(),
+            SyscallRequest::AgentFork {
+                source_agent_id: AgentId(aid),
+                checkpoint_id: None,
+                name: "f".into(),
+                token_budget: 100,
+                priority: None,
+                initial_scopes: vec![],
+                ttl_secs: None,
+                require_approval: false,
+                model: Some("fast-1".into()),
+                max_calls_per_minute: Some(12),
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&["aether", "agent", "delegate", &aid_s, "--model", "fast-1", "do it",])
+                    .command
+            )
+            .unwrap(),
+            SyscallRequest::DelegateGoldfish {
+                parent_agent_id: AgentId(aid),
+                cap_id: None,
+                name: None,
+                system_prompt: String::new(),
+                prompt: "do it".into(),
+                token_budget: 1024,
+                max_steps: None,
+                path_bounds: None,
+                recall_query: None,
+                recall_k: None,
+                ttl_secs: None,
+                model: Some("fast-1".into()),
+            }
+        );
+
+        // --auth-secret on net fetch
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "net",
+                    "fetch",
+                    &aid_s,
+                    "--cap",
+                    &cid_s,
+                    "--auth-secret",
+                    "api_tok",
+                    "https://api.example.com/v1",
+                ])
+                .command
+            )
+            .unwrap(),
+            SyscallRequest::HttpFetch {
+                agent_id: AgentId(aid),
+                cap_id: CapId(cid),
+                method: HttpMethod::Get,
+                url: "https://api.example.com/v1".into(),
+                headers: vec![],
+                body_utf8: None,
+                timeout_ms: None,
+                auth_secret: Some("api_tok".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn clap_rejects_invalid_v4_usage() {
+        let aid = Uuid::new_v4().to_string();
+
+        // Missing --stdin / --value-env
+        assert_eq!(
+            Cli::try_parse_from(["aether", "secret", "set", "tok"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        // Mutually exclusive --stdin and --value-env
+        assert_eq!(
+            Cli::try_parse_from([
+                "aether",
+                "secret",
+                "set",
+                "tok",
+                "--stdin",
+                "--value-env",
+                "TOK",
+            ])
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        // Raw --value argv flag intentionally absent
+        assert_eq!(
+            Cli::try_parse_from(["aether", "secret", "set", "tok", "--value", "raw"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        // --infer-model requires --infer-max-tokens
+        assert_eq!(
+            Cli::try_parse_from(["aether", "cap", "grant", &aid, "--infer-model", "fast-1"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        // --secret-name requires --secret-host
+        assert_eq!(
+            Cli::try_parse_from(["aether", "cap", "grant", &aid, "--secret-name", "tok"])
+                .unwrap_err()
+                .exit_code(),
+            2
+        );
+        // --secret-host / --secret-header / --secret-scheme require --secret-name
+        assert_eq!(
+            Cli::try_parse_from([
+                "aether",
+                "cap",
+                "grant",
+                &aid,
+                "--secret-host",
+                "api.example.com",
+            ])
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        assert_eq!(
+            Cli::try_parse_from([
+                "aether",
+                "agent",
+                "spawn",
+                "--name",
+                "a",
+                "--role",
+                "elephant",
+                "--secret-header",
+                "X-Key",
+            ])
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        assert_eq!(
+            Cli::try_parse_from([
+                "aether",
+                "agent",
+                "spawn",
+                "--name",
+                "a",
+                "--role",
+                "elephant",
+                "--secret-scheme",
+                "Bearer",
+            ])
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        // Two scope selectors on cap grant rejected
+        assert_eq!(
+            Cli::try_parse_from([
+                "aether",
+                "cap",
+                "grant",
+                &aid,
+                "--secret-name",
+                "tok",
+                "--secret-host",
+                "api.example.com",
+                "--fs-read",
+                "/tmp/ws",
+            ])
+            .unwrap_err()
+            .exit_code(),
+            2
+        );
+        // agent spawn with no --secret-* still succeeds (default_value does not trigger requires)
+        let cli = parse(&[
+            "aether", "agent", "spawn", "--name", "plain", "--role", "elephant",
+        ]);
+        match build_request(cli.command).unwrap() {
+            SyscallRequest::SpawnAgent { initial_scopes, .. } => {
+                assert!(initial_scopes.is_empty());
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
     }
 }

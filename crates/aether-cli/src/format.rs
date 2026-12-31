@@ -136,6 +136,25 @@ pub fn format_metrics_prometheus(m: &MetricsSnapshot) -> String {
             "counter",
             m.trigger_auto_pauses_total,
         ),
+        ("secrets_stored", "gauge", m.secrets_stored),
+        (
+            "secret_injections_total",
+            "counter",
+            m.secret_injections_total,
+        ),
+        ("secret_denials_total", "counter", m.secret_denials_total),
+        (
+            "rate_limit_denials_total",
+            "counter",
+            m.rate_limit_denials_total,
+        ),
+        (
+            "provider_fallbacks_total",
+            "counter",
+            m.provider_fallbacks_total,
+        ),
+        ("budget_topups_total", "counter", m.budget_topups_total),
+        ("agents_pruned_total", "counter", m.agents_pruned_total),
     ];
 
     let mut lines = Vec::with_capacity(entries.len() * 2);
@@ -207,7 +226,7 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             vcm,
         } => {
             let mut out = format!(
-                "AGENT_ID: {}\nNAME: {}\nROLE: {:?}\nPARENT: {}\nSTATE: {:?}\nPRIORITY: {}\nBUDGET: {}/{}\nTURN: {}",
+                "AGENT_ID: {}\nNAME: {}\nROLE: {:?}\nPARENT: {}\nSTATE: {:?}\nPRIORITY: {}\nBUDGET: {}/{}\nTURN: {}\nMODEL: {}",
                 agent.agent_id,
                 agent.name,
                 agent.role,
@@ -216,7 +235,8 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
                 agent.priority,
                 agent.token_budget_used,
                 agent.token_budget_total,
-                agent.current_turn
+                agent.current_turn,
+                opt_display(&agent.model)
             );
             out.push_str("\n\nCAPABILITIES:\n");
             out.push_str(&format_cap_table(capabilities));
@@ -286,14 +306,9 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             if let Some(parent) = cap.parent_cap_id {
                 out.push_str(&format!("\nPARENT: {parent}"));
             }
-            let approval = if cap.require_approval {
-                " [approval]"
-            } else {
-                ""
-            };
             out.push_str(&format!(
-                "\nSCOPE: {}{approval}\nREVOKED: {}\nEXPIRES_AT_MS: {}",
-                format_scope_short(&cap.scope),
+                "\nSCOPE: {}\nREVOKED: {}\nEXPIRES_AT_MS: {}",
+                format_cap_scope(cap),
                 cap.revoked,
                 cap.expires_at_ms
             ));
@@ -404,32 +419,20 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             ));
             out
         }
-        ResponsePayload::AuditEntries(entries) => {
-            let rows = entries
-                .iter()
-                .map(|e| {
-                    let prefix = truncate_chars(&e.entry_hash, 12);
-                    vec![
-                        e.seq.to_string(),
-                        e.timestamp_ms.to_string(),
-                        e.event_type.clone(),
-                        opt_display(&e.agent_id),
-                        e.actor_uid.to_string(),
-                        prefix,
-                    ]
-                })
-                .collect::<Vec<_>>();
-            render_table(
-                &[
-                    "SEQ",
-                    "TIMESTAMP_MS",
-                    "TYPE",
-                    "AGENT_ID",
-                    "UID",
-                    "HASH_PREFIX",
-                ],
-                &rows,
-            )
+        ResponsePayload::AuditEntries(entries) => format_audit_entries_table(entries),
+        ResponsePayload::AuditQueryResult {
+            entries,
+            truncated,
+            last_seq,
+        } => {
+            let mut out = format_audit_entries_table(entries);
+            if *truncated {
+                out.push_str(&format!(
+                    "\nTRUNCATED: true\nLAST_SEQ: {}",
+                    opt_display(last_seq)
+                ));
+            }
+            out
         }
         ResponsePayload::AuditVerified(res) => format!(
             "VALID: {}\nCHECKED: {}\nFIRST_CORRUPT_SEQ: {}\nREASON: {}",
@@ -482,26 +485,45 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             ));
             out
         }
-        ResponsePayload::Health(h) => format!(
-            "HEALTHY: {}\nVERSION: {}\nUPTIME_MS: {}\nSTATE_DB_OK: {}\nAUDIT_DB_OK: {}\nSEMFS_DB_OK: {}\nCLOCK_ROLLBACK_DETECTED: {}\nINFERENCE_CIRCUIT_OPEN: {}\nOPENAT2: {}\nBWRAP: {} (version: {})\nSECCOMP: {} (enforced: {})\nCGROUP_V2: {} (enforced: {})",
-            h.healthy,
-            h.version,
-            h.uptime_ms,
-            h.state_db_ok,
-            h.audit_db_ok,
-            h.semfs_db_ok,
-            h.clock_rollback_detected,
-            h.inference_circuit_open,
-            h.sandbox.openat2_available,
-            h.sandbox.bwrap_available,
-            h.sandbox.bwrap_version.as_deref().unwrap_or("-"),
-            h.sandbox.seccomp_available,
-            h.sandbox.seccomp_enforced,
-            h.sandbox.cgroup_v2_available,
-            h.sandbox.cgroup_v2_enforced,
-        ),
+        ResponsePayload::Health(h) => {
+            let mut out = format!(
+                "HEALTHY: {}\nVERSION: {}\nUPTIME_MS: {}\nSTATE_DB_OK: {}\nAUDIT_DB_OK: {}\nSEMFS_DB_OK: {}\nCLOCK_ROLLBACK_DETECTED: {}\nINFERENCE_CIRCUIT_OPEN: {}\nOPENAT2: {}\nBWRAP: {} (version: {})\nSECCOMP: {} (enforced: {})\nCGROUP_V2: {} (enforced: {})",
+                h.healthy,
+                h.version,
+                h.uptime_ms,
+                h.state_db_ok,
+                h.audit_db_ok,
+                h.semfs_db_ok,
+                h.clock_rollback_detected,
+                h.inference_circuit_open,
+                h.sandbox.openat2_available,
+                h.sandbox.bwrap_available,
+                h.sandbox.bwrap_version.as_deref().unwrap_or("-"),
+                h.sandbox.seccomp_available,
+                h.sandbox.seccomp_enforced,
+                h.sandbox.cgroup_v2_available,
+                h.sandbox.cgroup_v2_enforced,
+            );
+            if !h.provider_circuits.is_empty() {
+                let circuits = h
+                    .provider_circuits
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{}({})={}",
+                            c.name,
+                            c.kind,
+                            if c.circuit_open { "open" } else { "ok" }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!("\nPROVIDER_CIRCUITS: {circuits}"));
+            }
+            out
+        }
         ResponsePayload::Metrics(m) => format!(
-            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nSWARMS_ACTIVE: {}\nSWARM_POSTS_TOTAL: {}\nPARALLEL_DELEGATIONS_TOTAL: {}\nTURN_QUEUE_DEPTH: {}\nCHECKPOINTS_TOTAL: {}\nVCM_COMPACTIONS_TOTAL: {}\nAPPROVALS_PENDING: {} | APPROVED: {} | DENIED: {} | EXPIRED: {}\nTRIGGERS_ACTIVE: {} | FIRES: {} | SKIPS: {} | AUTO_PAUSES: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
+            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nSWARMS_ACTIVE: {}\nSWARM_POSTS_TOTAL: {}\nPARALLEL_DELEGATIONS_TOTAL: {}\nTURN_QUEUE_DEPTH: {}\nCHECKPOINTS_TOTAL: {}\nVCM_COMPACTIONS_TOTAL: {}\nAPPROVALS_PENDING: {} | APPROVED: {} | DENIED: {} | EXPIRED: {}\nTRIGGERS_ACTIVE: {} | FIRES: {} | SKIPS: {} | AUTO_PAUSES: {}\nSECRETS_STORED: {} | INJECTIONS: {} | DENIALS: {}\nRATE_LIMIT_DENIALS_TOTAL: {}\nPROVIDER_FALLBACKS_TOTAL: {}\nBUDGET_TOPUPS_TOTAL: {}\nAGENTS_PRUNED_TOTAL: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
             m.uptime_ms,
             m.agent_count,
             m.active_agent_count,
@@ -531,6 +553,13 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             m.trigger_fires_total,
             m.trigger_skips_total,
             m.trigger_auto_pauses_total,
+            m.secrets_stored,
+            m.secret_injections_total,
+            m.secret_denials_total,
+            m.rate_limit_denials_total,
+            m.provider_fallbacks_total,
+            m.budget_topups_total,
+            m.agents_pruned_total,
             m.inference_retries_total,
             m.inference_latency.count,
             m.inference_latency.sum_ms,
@@ -862,7 +891,125 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
         ResponsePayload::TriggerDeleted { trigger_id } => {
             format!("DELETED_TRIGGER: {trigger_id}")
         }
+        ResponsePayload::SecretStored(s) => format!(
+            "NAME: {}\nSHA256_FINGERPRINT: {}\nBYTE_LEN: {}\nCREATED_AT_MS: {}\nUPDATED_AT_MS: {}",
+            s.name, s.sha256_fingerprint, s.byte_len, s.created_at_ms, s.updated_at_ms
+        ),
+        ResponsePayload::SecretList(secrets) => {
+            let rows = secrets
+                .iter()
+                .map(|s| {
+                    vec![
+                        s.name.clone(),
+                        s.sha256_fingerprint.clone(),
+                        s.byte_len.to_string(),
+                        s.updated_at_ms.to_string(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            render_table(&["NAME", "FINGERPRINT", "BYTES", "UPDATED_AT_MS"], &rows)
+        }
+        ResponsePayload::SecretDeleted { name } => format!("DELETED_SECRET: {name}"),
+        ResponsePayload::ProviderList(providers) => {
+            let rows = providers
+                .iter()
+                .map(|p| {
+                    let fallback = match (&p.fallback_provider, &p.fallback_model) {
+                        (Some(fp), Some(fm)) => format!("{fp}:{fm}"),
+                        (Some(fp), None) => fp.clone(),
+                        _ => "-".to_string(),
+                    };
+                    vec![
+                        p.name.clone(),
+                        p.kind.clone(),
+                        p.default_model.clone(),
+                        p.models.join(","),
+                        p.is_default.to_string(),
+                        p.circuit_open.to_string(),
+                        fallback,
+                    ]
+                })
+                .collect::<Vec<_>>();
+            render_table(
+                &[
+                    "NAME",
+                    "KIND",
+                    "DEFAULT_MODEL",
+                    "MODELS",
+                    "DEFAULT",
+                    "CIRCUIT_OPEN",
+                    "FALLBACK",
+                ],
+                &rows,
+            )
+        }
+        ResponsePayload::AgentBudgetToppedUp {
+            agent,
+            added_tokens,
+            resumed,
+        } => format!(
+            "AGENT_ID: {}\nNAME: {}\nSTATE: {:?}\nADDED_TOKENS: {}\nBUDGET: {}/{}\nRESUMED: {}",
+            agent.agent_id,
+            agent.name,
+            agent.state,
+            added_tokens,
+            agent.token_budget_used,
+            agent.token_budget_total,
+            resumed
+        ),
+        ResponsePayload::AgentsPruned(r) => {
+            let mut out = format!(
+                "DRY_RUN: {}\nPRUNED_COUNT: {}\nSKIPPED_COUNT: {}\nDELETED_CAPS: {}\nDELETED_PAGES: {}\nDELETED_CHECKPOINTS: {}\nDELETED_APPROVALS: {}\nDELETED_TRIGGERS: {}\nDELETED_SWARM_MEMBERS: {}",
+                r.dry_run,
+                r.pruned_agents.len(),
+                r.skipped_agents.len(),
+                r.deleted_caps,
+                r.deleted_pages,
+                r.deleted_checkpoints,
+                r.deleted_approvals,
+                r.deleted_triggers,
+                r.deleted_swarm_members
+            );
+            if !r.skipped_agents.is_empty() {
+                let rows = r
+                    .skipped_agents
+                    .iter()
+                    .map(|s| vec![s.agent_id.to_string(), s.reason.clone()])
+                    .collect::<Vec<_>>();
+                out.push_str("\n\n");
+                out.push_str(&render_table(&["AGENT_ID", "REASON"], &rows));
+            }
+            out
+        }
     }
+}
+
+fn format_audit_entries_table(entries: &[aether_proto::AuditEntryView]) -> String {
+    let rows = entries
+        .iter()
+        .map(|e| {
+            let prefix = truncate_chars(&e.entry_hash, 12);
+            vec![
+                e.seq.to_string(),
+                e.timestamp_ms.to_string(),
+                e.event_type.clone(),
+                opt_display(&e.agent_id),
+                e.actor_uid.to_string(),
+                prefix,
+            ]
+        })
+        .collect::<Vec<_>>();
+    render_table(
+        &[
+            "SEQ",
+            "TIMESTAMP_MS",
+            "TYPE",
+            "AGENT_ID",
+            "UID",
+            "HASH_PREFIX",
+        ],
+        &rows,
+    )
 }
 
 pub fn format_error(err: &ProtocolError, json: bool) -> String {
@@ -885,31 +1032,38 @@ fn format_agent_table(agents: &[AgentInfo]) -> String {
                 format!("{:?}", a.state),
                 format!("{}/{}", a.token_budget_used, a.token_budget_total),
                 a.priority.to_string(),
+                opt_display(&a.model),
             ]
         })
         .collect::<Vec<_>>();
     render_table(
         &[
-            "ID", "NAME", "ROLE", "PARENT", "STATE", "BUDGET", "PRIORITY",
+            "ID", "NAME", "ROLE", "PARENT", "STATE", "BUDGET", "PRIORITY", "MODEL",
         ],
         &rows,
     )
+}
+
+fn format_cap_scope(c: &CapabilityRecord) -> String {
+    let mut s = format_scope_short(&c.scope);
+    if c.require_approval {
+        s.push_str(" [approval]");
+    }
+    if let Some(rpm) = c.max_calls_per_minute {
+        s.push_str(&format!(" [rpm={rpm}]"));
+    }
+    s
 }
 
 fn format_cap_table(caps: &[CapabilityRecord]) -> String {
     let rows = caps
         .iter()
         .map(|c| {
-            let scope = if c.require_approval {
-                format!("{} [approval]", format_scope_short(&c.scope))
-            } else {
-                format_scope_short(&c.scope)
-            };
             vec![
                 c.cap_id.to_string(),
                 c.owner_agent_id.to_string(),
                 opt_display(&c.parent_cap_id),
-                scope,
+                format_cap_scope(c),
                 c.revoked.to_string(),
                 c.expires_at_ms.to_string(),
             ]
@@ -1053,7 +1207,17 @@ fn format_scope_short(scope: &CapabilityScope) -> String {
         }
         CapabilityScope::Infer {
             max_tokens_per_turn,
-        } => format!("Infer(max={max_tokens_per_turn})"),
+            allowed_models,
+        } => {
+            if allowed_models.is_empty() {
+                format!("Infer(max={max_tokens_per_turn})")
+            } else {
+                format!(
+                    "Infer(max={max_tokens_per_turn}, models=[{}])",
+                    allowed_models.join(",")
+                )
+            }
+        }
         CapabilityScope::Net {
             allowed_hosts,
             allowed_ports,
@@ -1096,6 +1260,18 @@ fn format_scope_short(scope: &CapabilityScope) -> String {
             can_read,
             can_post,
         } => format!("BoardAccess(swarm={swarm_id}, read={can_read}, post={can_post})"),
+        CapabilityScope::SecretUse {
+            secret_name,
+            allowed_hosts,
+            header_name,
+            scheme_prefix,
+        } => {
+            let hosts = allowed_hosts.join(",");
+            let scheme = scheme_prefix.as_deref().unwrap_or("-");
+            format!(
+                "SecretUse(secret={secret_name}, hosts=[{hosts}], header={header_name}, scheme={scheme})"
+            )
+        }
     }
 }
 
@@ -1175,11 +1351,11 @@ fn format_row(cells: &[String], widths: &[usize]) -> String {
 mod tests {
     use super::*;
     use aether_proto::{
-        AgentId, AgentRole, AgentState, ApprovalId, ApprovalStatus, AskOutcome,
+        AgentId, AgentPruneResult, AgentRole, AgentState, ApprovalId, ApprovalStatus, AskOutcome,
         AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupFileEntry, BackupManifest,
         CapId, CheckpointId, DaemonStatus, ErrorCode, HealthReport, LatencyStats, MessageRole,
-        PageId, SandboxCapabilities, SemFsHit, SwarmId, TriggerId, TriggerState, VcmCompactResult,
-        VcmZone,
+        PageId, ProviderHealth, ProviderProfileInfo, PruneSkippedAgent, SandboxCapabilities,
+        SecretMetadata, SemFsHit, SwarmId, TriggerId, TriggerState, VcmCompactResult, VcmZone,
     };
     use uuid::Uuid;
 
@@ -1197,6 +1373,7 @@ mod tests {
             current_turn: 2,
             created_at_ms: 1000,
             updated_at_ms: 2000,
+            model: None,
         }
     }
 
@@ -1212,6 +1389,7 @@ mod tests {
             revoked: false,
             created_at_ms: 1000,
             require_approval: false,
+            max_calls_per_minute: None,
         }
     }
 
@@ -1298,6 +1476,13 @@ mod tests {
             trigger_fires_total: 11,
             trigger_skips_total: 2,
             trigger_auto_pauses_total: 1,
+            secrets_stored: 3,
+            secret_injections_total: 8,
+            secret_denials_total: 2,
+            rate_limit_denials_total: 5,
+            provider_fallbacks_total: 4,
+            budget_topups_total: 6,
+            agents_pruned_total: 7,
         }
     }
 
@@ -1630,6 +1815,7 @@ mod tests {
                 cgroup_v2_available: true,
                 cgroup_v2_enforced: true,
             },
+            provider_circuits: vec![],
         });
         let h_out = format_response(&health, false);
         assert!(h_out.contains("HEALTHY: true"));
@@ -1693,6 +1879,13 @@ mod tests {
             ("trigger_fires_total", "counter", 11),
             ("trigger_skips_total", "counter", 2),
             ("trigger_auto_pauses_total", "counter", 1),
+            ("secrets_stored", "gauge", 3),
+            ("secret_injections_total", "counter", 8),
+            ("secret_denials_total", "counter", 2),
+            ("rate_limit_denials_total", "counter", 5),
+            ("provider_fallbacks_total", "counter", 4),
+            ("budget_topups_total", "counter", 6),
+            ("agents_pruned_total", "counter", 7),
         ] {
             let expected = format!("# TYPE aether_{name} {kind}\naether_{name} {val}");
             assert!(
@@ -1700,11 +1893,16 @@ mod tests {
                 "missing prometheus line: {expected}"
             );
         }
-        assert_eq!(prom.lines().count(), 39 * 2);
+        assert_eq!(prom.lines().count(), 46 * 2);
         assert!(m_out.contains("CHECKPOINTS_TOTAL: 6"));
         assert!(m_out.contains("VCM_COMPACTIONS_TOTAL: 2"));
         assert!(m_out.contains("APPROVALS_PENDING: 1 | APPROVED: 9 | DENIED: 3 | EXPIRED: 1"));
         assert!(m_out.contains("TRIGGERS_ACTIVE: 4 | FIRES: 11 | SKIPS: 2 | AUTO_PAUSES: 1"));
+        assert!(m_out.contains("SECRETS_STORED: 3 | INJECTIONS: 8 | DENIALS: 2"));
+        assert!(m_out.contains("RATE_LIMIT_DENIALS_TOTAL: 5"));
+        assert!(m_out.contains("PROVIDER_FALLBACKS_TOTAL: 4"));
+        assert!(m_out.contains("BUDGET_TOPUPS_TOTAL: 6"));
+        assert!(m_out.contains("AGENTS_PRUNED_TOTAL: 7"));
 
         let backup = ResponsePayload::BackupCompleted(BackupManifest {
             aether_version: "1.0.0".into(),
@@ -1960,5 +2158,219 @@ mod tests {
             false
         )
         .contains("DELETED_TRIGGER:"));
+    }
+
+    #[test]
+    fn formats_v4_payloads_circuits_models_and_rpm() {
+        let secret_meta = SecretMetadata {
+            name: "api_tok".into(),
+            sha256_fingerprint: "deadbeef".repeat(8),
+            byte_len: 20,
+            created_at_ms: 1000,
+            updated_at_ms: 2000,
+        };
+        let stored = ResponsePayload::SecretStored(secret_meta.clone());
+        let s_out = format_response(&stored, false);
+        assert!(s_out.contains("NAME: api_tok"));
+        assert!(s_out.contains("SHA256_FINGERPRINT:"));
+        assert!(s_out.contains("BYTE_LEN: 20"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&stored, true)).unwrap(),
+            stored
+        );
+
+        let slist = ResponsePayload::SecretList(vec![secret_meta]);
+        let sl_out = format_response(&slist, false);
+        for col in ["NAME", "FINGERPRINT", "BYTES", "UPDATED_AT_MS"] {
+            assert!(sl_out.lines().next().unwrap().contains(col));
+        }
+        assert!(sl_out.contains("api_tok"));
+
+        let sdel = ResponsePayload::SecretDeleted {
+            name: "api_tok".into(),
+        };
+        assert_eq!(format_response(&sdel, false), "DELETED_SECRET: api_tok");
+
+        let providers = ResponsePayload::ProviderList(vec![
+            ProviderProfileInfo {
+                name: "fast".into(),
+                kind: "deterministic".into(),
+                default_model: "fast-1".into(),
+                models: vec!["fast-1".into()],
+                is_default: true,
+                circuit_open: false,
+                fallback_provider: None,
+                fallback_model: None,
+            },
+            ProviderProfileInfo {
+                name: "primary".into(),
+                kind: "openai".into(),
+                default_model: "smart-1".into(),
+                models: vec!["smart-1".into(), "smart-2".into()],
+                is_default: false,
+                circuit_open: true,
+                fallback_provider: Some("fast".into()),
+                fallback_model: Some("fast-1".into()),
+            },
+        ]);
+        let p_out = format_response(&providers, false);
+        for col in [
+            "NAME",
+            "KIND",
+            "DEFAULT_MODEL",
+            "MODELS",
+            "DEFAULT",
+            "CIRCUIT_OPEN",
+            "FALLBACK",
+        ] {
+            assert!(p_out.lines().next().unwrap().contains(col));
+        }
+        assert!(p_out.contains("fast:fast-1"));
+        assert!(p_out.contains("smart-1,smart-2"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&providers, true)).unwrap(),
+            providers
+        );
+
+        let mut agent = sample_agent();
+        agent.model = Some("smart-1".into());
+        let agents_out = format_response(&ResponsePayload::AgentList(vec![agent.clone()]), false);
+        assert!(agents_out.lines().next().unwrap().contains("MODEL"));
+        assert!(agents_out.contains("smart-1"));
+
+        let inspect_out = format_response(
+            &ResponsePayload::AgentInspected {
+                agent: agent.clone(),
+                capabilities: vec![],
+                vcm: sample_vcm(),
+            },
+            false,
+        );
+        assert!(inspect_out.contains("MODEL: smart-1"));
+
+        let topup = ResponsePayload::AgentBudgetToppedUp {
+            agent,
+            added_tokens: 500,
+            resumed: true,
+        };
+        let t_out = format_response(&topup, false);
+        assert!(t_out.contains("ADDED_TOKENS: 500"));
+        assert!(t_out.contains("RESUMED: true"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&topup, true)).unwrap(),
+            topup
+        );
+
+        let aq = ResponsePayload::AuditQueryResult {
+            entries: vec![AuditEntryView {
+                seq: 3,
+                timestamp_ms: 123,
+                agent_id: None,
+                actor_uid: 1000,
+                event_type: "SecretUsed".into(),
+                payload: serde_json::json!({}),
+                prev_hash: "0".repeat(64),
+                entry_hash: "abcdef0123456789".repeat(4),
+            }],
+            truncated: true,
+            last_seq: Some(3),
+        };
+        let aq_out = format_response(&aq, false);
+        assert!(aq_out.contains("SecretUsed"));
+        assert!(aq_out.contains("TRUNCATED: true"));
+        assert!(aq_out.contains("LAST_SEQ: 3"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&aq, true)).unwrap(),
+            aq
+        );
+
+        let aq_full = ResponsePayload::AuditQueryResult {
+            entries: vec![],
+            truncated: false,
+            last_seq: None,
+        };
+        assert!(!format_response(&aq_full, false).contains("TRUNCATED:"));
+
+        let pruned = ResponsePayload::AgentsPruned(AgentPruneResult {
+            dry_run: true,
+            pruned_agents: vec![AgentId(Uuid::nil())],
+            skipped_agents: vec![PruneSkippedAgent {
+                agent_id: AgentId(Uuid::from_u128(2)),
+                reason: "referenced by swarm_posts.agent_id".into(),
+            }],
+            deleted_caps: 3,
+            deleted_pages: 4,
+            deleted_checkpoints: 1,
+            deleted_approvals: 2,
+            deleted_triggers: 1,
+            deleted_swarm_members: 1,
+        });
+        let pr_out = format_response(&pruned, false);
+        assert!(pr_out.contains("DRY_RUN: true"));
+        assert!(pr_out.contains("PRUNED_COUNT: 1"));
+        assert!(pr_out.contains("SKIPPED_COUNT: 1"));
+        assert!(pr_out.contains("DELETED_SWARM_MEMBERS: 1"));
+        assert!(pr_out.contains("referenced by swarm_posts.agent_id"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&pruned, true)).unwrap(),
+            pruned
+        );
+
+        let health = ResponsePayload::Health(HealthReport {
+            healthy: true,
+            version: "4.0.0".into(),
+            uptime_ms: 99,
+            state_db_ok: true,
+            audit_db_ok: true,
+            semfs_db_ok: true,
+            clock_rollback_detected: false,
+            inference_circuit_open: false,
+            sandbox: SandboxCapabilities::default(),
+            provider_circuits: vec![
+                ProviderHealth {
+                    name: "fast".into(),
+                    kind: "deterministic".into(),
+                    circuit_open: false,
+                },
+                ProviderHealth {
+                    name: "primary".into(),
+                    kind: "openai".into(),
+                    circuit_open: true,
+                },
+            ],
+        });
+        let h_out = format_response(&health, false);
+        assert!(h_out.contains("PROVIDER_CIRCUITS: fast(deterministic)=ok, primary(openai)=open"));
+
+        let infer_cap = CapabilityRecord {
+            cap_id: CapId(Uuid::from_u128(10)),
+            scope: CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+                allowed_models: vec!["smart-1".into(), "fast-1".into()],
+            },
+            max_calls_per_minute: Some(15),
+            ..sample_cap()
+        };
+        let secret_cap = CapabilityRecord {
+            cap_id: CapId(Uuid::from_u128(11)),
+            scope: CapabilityScope::SecretUse {
+                secret_name: "api_tok".into(),
+                allowed_hosts: vec!["api.example.com".into()],
+                header_name: "Authorization".into(),
+                scheme_prefix: Some("Bearer".into()),
+            },
+            require_approval: true,
+            max_calls_per_minute: Some(5),
+            ..sample_cap()
+        };
+        let cg = format_response(&ResponsePayload::CapGranted(infer_cap.clone()), false);
+        assert!(cg.contains("Infer(max=256, models=[smart-1,fast-1]) [rpm=15]"));
+        let cl = format_response(
+            &ResponsePayload::CapList(vec![infer_cap, secret_cap]),
+            false,
+        );
+        assert!(cl.contains(
+            "SecretUse(secret=api_tok, hosts=[api.example.com], header=Authorization, scheme=Bearer) [approval] [rpm=5]"
+        ));
     }
 }

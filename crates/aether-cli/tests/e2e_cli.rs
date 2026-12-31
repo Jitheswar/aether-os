@@ -1289,7 +1289,7 @@ async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
             .contains("DELETED_TRIGGER:"));
     }
 
-    // 6. Prometheus metrics expose all 39 series including all 10 v3.0 series.
+    // 6. Prometheus metrics expose all 46 series including v3.0 and v4.0 series.
     let out = run_aether(&socket_path, &["daemon", "metrics", "--prometheus"]).await;
     assert!(out.status.success());
     let prom = String::from_utf8(out.stdout).unwrap();
@@ -1297,7 +1297,7 @@ async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
         .lines()
         .filter(|l| l.starts_with("# TYPE aether_"))
         .count();
-    assert_eq!(series_count, 39, "expected 39 prometheus series:\n{prom}");
+    assert_eq!(series_count, 46, "expected 46 prometheus series:\n{prom}");
     for expected in [
         "aether_checkpoints_total 1",
         "aether_vcm_compactions_total 1",
@@ -1309,6 +1309,542 @@ async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
         "aether_trigger_fires_total",
         "aether_trigger_skips_total",
         "aether_trigger_auto_pauses_total",
+        "aether_secrets_stored 0",
+        "aether_secret_injections_total 0",
+        "aether_secret_denials_total 0",
+        "aether_rate_limit_denials_total 0",
+        "aether_provider_fallbacks_total 0",
+        "aether_budget_topups_total 0",
+        "aether_agents_pruned_total 0",
+    ] {
+        assert!(prom.contains(expected), "missing '{expected}' in:\n{prom}");
+    }
+
+    handle.shutdown();
+    handle.wait().await.expect("clean daemon shutdown");
+}
+
+async fn run_aether_with_stdin_env(
+    socket_path: &Path,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    envs: &[(&str, &str)],
+) -> Output {
+    let socket = socket_path.to_path_buf();
+    let owned_args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+    let owned_stdin = stdin_bytes.map(|b| b.to_vec());
+    let owned_envs: Vec<(String, String)> = envs
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aether"));
+        cmd.arg("--socket")
+            .arg(&socket)
+            .args(&owned_args)
+            .env_remove("AETHER_SOCKET")
+            .env_remove("AETHER_STATE_DIR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if owned_stdin.is_some() {
+            cmd.stdin(Stdio::piped());
+        }
+        for (k, v) in &owned_envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn aether binary");
+        if let Some(bytes) = owned_stdin {
+            let mut pipe = child.stdin.take().expect("stdin pipe");
+            pipe.write_all(&bytes).expect("write stdin");
+        }
+        child.wait_with_output().expect("wait aether binary")
+    })
+    .await
+    .expect("spawn_blocking aether")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metrics() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = Builder::new()
+        .prefix("ae4")
+        .tempdir_in("/tmp")
+        .expect("create short tempdir in /tmp");
+    let state_dir = tmp.path().join("st");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("hello.txt"), "rate-limit-ok").unwrap();
+    let socket_path = state_dir.join("aetherd.sock");
+    let ws_str = ws.to_str().unwrap();
+
+    // Start local loopback echo HTTP server for secret injection + scrubbing check.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let auth_line = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .map(|l| l.split_once(':').map(|(_, v)| v.trim()).unwrap_or(""))
+                .unwrap_or("");
+            let body = format!("{{\"echo\":\"{auth_line}\"}}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-Echo: {auth_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "fast".to_string(),
+        aetherd::ProviderProfileSpec {
+            provider: ProviderConfig::Deterministic,
+            default_model: "fast-1".to_string(),
+            models: vec!["fast-1".to_string()],
+            fallback_provider: Some("backup".to_string()),
+            fallback_model: Some("backup-1".to_string()),
+            resilience: None,
+        },
+    );
+    profiles.insert(
+        "backup".to_string(),
+        aetherd::ProviderProfileSpec {
+            provider: ProviderConfig::Deterministic,
+            default_model: "backup-1".to_string(),
+            models: vec!["backup-1".to_string()],
+            fallback_provider: None,
+            fallback_model: None,
+            resilience: None,
+        },
+    );
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir,
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        provider_registry: Some(aetherd::ProviderRegistryConfig {
+            default_provider: "fast".to_string(),
+            profiles,
+        }),
+        max_concurrent_turns: 2,
+        seccomp_mode: aether_sandbox::SeccompMode::Disabled,
+        cgroup_mode: aether_sandbox::CgroupMode::Disabled,
+        allow_loopback_net_for_tests: true,
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start_daemon failed");
+
+    // 1. Secret CRUD via --stdin (newline strip + zero-echo) and --value-env.
+    let raw_secret = "  sk_cli_live_987654321  ";
+    let stdin_payload = format!("{raw_secret}\n");
+    let out = run_aether_with_stdin_env(
+        &socket_path,
+        &["--json", "secret", "set", "api_tok", "--stdin"],
+        Some(stdin_payload.as_bytes()),
+        &[],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out_s = String::from_utf8_lossy(&out.stdout);
+    let err_s = String::from_utf8_lossy(&out.stderr);
+    assert!(!out_s.contains("sk_cli_live_987654321"), "secret echoed!");
+    assert!(!err_s.contains("sk_cli_live_987654321"), "secret echoed!");
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::SecretStored(meta) => {
+            assert_eq!(meta.name, "api_tok");
+            assert_eq!(meta.byte_len, raw_secret.len());
+        }
+        other => panic!("unexpected SecretStored: {other:?}"),
+    }
+
+    let env_secret = "sk_cli_env_0123456789";
+    let out = run_aether_with_stdin_env(
+        &socket_path,
+        &["secret", "set", "env_tok", "--value-env", "AE_TEST_SECRET"],
+        None,
+        &[("AE_TEST_SECRET", env_secret)],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&out.stdout).contains(env_secret));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(env_secret));
+
+    // Unset --value-env fails locally with exit code 1.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "secret",
+            "set",
+            "bad_tok",
+            "--value-env",
+            "AE_DEFINITELY_UNSET_VAR_42",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1));
+
+    // secret list (human table & --json) never exposes secret values.
+    let out = run_aether(&socket_path, &["secret", "list"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let sl = String::from_utf8(out.stdout).unwrap();
+    assert!(sl.contains("NAME"));
+    assert!(sl.contains("FINGERPRINT"));
+    assert!(sl.contains("api_tok"));
+    assert!(sl.contains("env_tok"));
+    assert!(!sl.contains("sk_cli_live_987654321"));
+    assert!(!sl.contains(env_secret));
+
+    let out = run_aether(&socket_path, &["secret", "delete", "env_tok"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("DELETED_SECRET: env_tok"));
+
+    // 2. provider list and daemon health provider circuits.
+    let out = run_aether(&socket_path, &["provider", "list"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let pl = String::from_utf8(out.stdout).unwrap();
+    for col in [
+        "NAME",
+        "KIND",
+        "DEFAULT_MODEL",
+        "MODELS",
+        "DEFAULT",
+        "CIRCUIT_OPEN",
+        "FALLBACK",
+    ] {
+        assert!(pl.contains(col), "missing {col}:\n{pl}");
+    }
+    assert!(pl.contains("backup:backup-1"));
+
+    let out = run_aether(&socket_path, &["daemon", "health"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let hl = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        hl.contains("PROVIDER_CIRCUITS: backup(deterministic)=ok, fast(deterministic)=ok"),
+        "unexpected health output:\n{hl}"
+    );
+
+    // 3. agent spawn with --model, --infer-model, --secret-*, --max-calls-per-minute.
+    let port_s = port.to_string();
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "v4-ele",
+            "--role",
+            "elephant",
+            "--token-budget",
+            "15",
+            "--model",
+            "fast-1",
+            "--infer-max-tokens",
+            "256",
+            "--infer-model",
+            "fast-1",
+            "--net-host",
+            "127.0.0.1",
+            "--net-port",
+            &port_s,
+            "--net-allow-http",
+            "--secret-name",
+            "api_tok",
+            "--secret-host",
+            "127.0.0.1",
+            "--secret-header",
+            "Authorization",
+            "--secret-scheme",
+            "Bearer",
+        ],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (ele_id, net_cap_id) = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap()
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => {
+            assert_eq!(agent.model.as_deref(), Some("fast-1"));
+            let net_cap = capabilities
+                .iter()
+                .find(|c| matches!(c.scope, CapabilityScope::Net { .. }))
+                .expect("Net cap")
+                .cap_id;
+            (agent.agent_id, net_cap)
+        }
+        other => panic!("unexpected AgentSpawned: {other:?}"),
+    };
+    let ele_s = ele_id.to_string();
+    let net_cap_s = net_cap_id.to_string();
+
+    // agent list shows MODEL column and cap list shows Infer(models=...) and SecretUse(...).
+    let out = run_aether(&socket_path, &["agent", "list"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let alist = String::from_utf8(out.stdout).unwrap();
+    assert!(alist.lines().next().unwrap().contains("MODEL"));
+    assert!(alist.contains("fast-1"));
+
+    let out = run_aether(&socket_path, &["cap", "list", "--agent", &ele_s]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let clist = String::from_utf8(out.stdout).unwrap();
+    assert!(clist.contains("Infer(max=256, models=[fast-1])"));
+    assert!(clist.contains(
+        "SecretUse(secret=api_tok, hosts=[127.0.0.1], header=Authorization, scheme=Bearer)"
+    ));
+
+    // 4. net fetch --auth-secret injects raw secret and scrubs echoed body & headers.
+    let url = format!("http://127.0.0.1:{port}/echo");
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "net",
+            "fetch",
+            &ele_s,
+            "--cap",
+            &net_cap_s,
+            "--auth-secret",
+            "api_tok",
+            &url,
+        ],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let fetch_stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        !fetch_stdout.contains("sk_cli_live_987654321"),
+        "secret leaked in fetch result: {fetch_stdout}"
+    );
+    assert!(fetch_stdout.contains("[REDACTED_SECRET]"));
+    server_task.await.unwrap();
+
+    // 5. Rate quota enforcement via cap grant --max-calls-per-minute 1 -> exit code 1 RateLimited.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "cap",
+            "grant",
+            &ele_s,
+            "--fs-read",
+            ws_str,
+            "--max-calls-per-minute",
+            "1",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let fs_cap_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::CapGranted(c) => {
+            assert_eq!(c.max_calls_per_minute, Some(1));
+            c.cap_id
+        }
+        other => panic!("unexpected CapGranted: {other:?}"),
+    };
+    let fs_cap_s = fs_cap_id.to_string();
+
+    let out = run_aether(&socket_path, &["cap", "list", "--agent", &ele_s]).await;
+    assert!(String::from_utf8(out.stdout).unwrap().contains("[rpm=1]"));
+
+    let out = run_aether(
+        &socket_path,
+        &["fs", "read", &ele_s, "--cap", &fs_cap_s, "hello.txt"],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "rate-limit-ok");
+
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "fs",
+            "read",
+            &ele_s,
+            "--cap",
+            &fs_cap_s,
+            "hello.txt",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1));
+    let rl_err: ProtocolError = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(rl_err.code, ErrorCode::RateLimited);
+
+    // 6. Budget preemption -> agent top-up --resume-if-preempted -> ask --model succeeds.
+    let out = run_aether(
+        &socket_path,
+        &["--json", "ask", &ele_s, "hello [[tokens:50]]"],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Preempted),
+        other => panic!("unexpected AskResult: {other:?}"),
+    }
+
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "top-up",
+            &ele_s,
+            "--add-tokens",
+            "500",
+            "--resume-if-preempted",
+        ],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AgentBudgetToppedUp {
+            agent,
+            added_tokens,
+            resumed,
+        } => {
+            assert_eq!(added_tokens, 500);
+            assert!(resumed);
+            assert_eq!(agent.state, AgentState::Ready);
+            assert_eq!(agent.token_budget_total, 515);
+        }
+        other => panic!("unexpected AgentBudgetToppedUp: {other:?}"),
+    }
+
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "ask",
+            &ele_s,
+            "--model",
+            "fast-1",
+            "hi [[tokens:5]]",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Completed),
+        other => panic!("unexpected AskResult: {other:?}"),
+    }
+
+    // 7. audit query filtered by agent and event_type.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "audit",
+            "query",
+            "--agent",
+            &ele_s,
+            "--event-type",
+            "SecretUsed",
+            "--limit",
+            "10",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AuditQueryResult {
+            entries, truncated, ..
+        } => {
+            assert!(!truncated);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].event_type, "SecretUsed");
+        }
+        other => panic!("unexpected AuditQueryResult: {other:?}"),
+    }
+
+    // 8. agent kill -> agent prune --dry-run -> agent prune commit.
+    let out = run_aether(&socket_path, &["agent", "kill", &ele_s]).await;
+    assert_eq!(out.status.code(), Some(0));
+
+    let out = run_aether(&socket_path, &["--json", "agent", "prune", "--dry-run"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AgentsPruned(r) => {
+            assert!(r.dry_run);
+            assert_eq!(r.pruned_agents, vec![ele_id]);
+        }
+        other => panic!("unexpected AgentsPruned dry-run: {other:?}"),
+    }
+    let out = run_aether(&socket_path, &["--json", "agent", "list"]).await;
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AgentList(list) => assert_eq!(list.len(), 1),
+        other => panic!("unexpected AgentList: {other:?}"),
+    }
+
+    let out = run_aether(&socket_path, &["--json", "agent", "prune"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AgentsPruned(r) => {
+            assert!(!r.dry_run);
+            assert_eq!(r.pruned_agents, vec![ele_id]);
+        }
+        other => panic!("unexpected AgentsPruned commit: {other:?}"),
+    }
+    let out = run_aether(&socket_path, &["--json", "agent", "list"]).await;
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AgentList(list) => assert!(list.is_empty()),
+        other => panic!("unexpected AgentList: {other:?}"),
+    }
+
+    // 9. Verify all 46 Prometheus series reflect v4.0 operations.
+    let out = run_aether(&socket_path, &["daemon", "metrics", "--prometheus"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let prom = String::from_utf8(out.stdout).unwrap();
+    let series_count = prom
+        .lines()
+        .filter(|l| l.starts_with("# TYPE aether_"))
+        .count();
+    assert_eq!(series_count, 46, "expected 46 prometheus series:\n{prom}");
+    for expected in [
+        "aether_secrets_stored 1",
+        "aether_secret_injections_total 1",
+        "aether_secret_denials_total 0",
+        "aether_rate_limit_denials_total 1",
+        "aether_provider_fallbacks_total 0",
+        "aether_budget_topups_total 1",
+        "aether_agents_pruned_total 1",
     ] {
         assert!(prom.contains(expected), "missing '{expected}' in:\n{prom}");
     }
