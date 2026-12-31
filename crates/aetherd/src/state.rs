@@ -12,53 +12,10 @@ use aether_proto::{
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
 
+use crate::migrations::{
+    check_existing_user_version_ro, migrate_state_db, verify_quick_check, STATE_SCHEMA_VERSION,
+};
 use crate::{enforce_sqlite_sidecar_0600, open_sqlite_0600};
-
-const STATE_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS agents (
-    agent_id           TEXT PRIMARY KEY,
-    name               TEXT NOT NULL,
-    role               TEXT NOT NULL CHECK(role IN ('Elephant', 'Goldfish')),
-    parent_id          TEXT REFERENCES agents(agent_id),
-    state              TEXT NOT NULL CHECK(state IN ('Ready','Inferring','WaitingTool','Paused','Preempted','Interrupted','Terminated')),
-    priority           INTEGER NOT NULL,
-    token_budget_total INTEGER NOT NULL,
-    token_budget_used  INTEGER NOT NULL,
-    max_context_tokens INTEGER NOT NULL,
-    current_turn       INTEGER NOT NULL DEFAULT 0,
-    created_at_ms      INTEGER NOT NULL,
-    updated_at_ms      INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS capabilities (
-    cap_id         TEXT PRIMARY KEY,
-    owner_agent_id TEXT NOT NULL REFERENCES agents(agent_id),
-    parent_cap_id  TEXT REFERENCES capabilities(cap_id),
-    scope_json     TEXT NOT NULL,
-    expires_at_ms  INTEGER NOT NULL,
-    revoked        INTEGER NOT NULL DEFAULT 0,
-    created_at_ms  INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS vcm_pages (
-    page_id            TEXT PRIMARY KEY,
-    agent_id           TEXT NOT NULL REFERENCES agents(agent_id),
-    zone               TEXT NOT NULL CHECK(zone IN ('PinnedSystem', 'AppendOnlyHistory')),
-    seq                INTEGER NOT NULL,
-    role               TEXT NOT NULL CHECK(role IN ('System', 'User', 'Assistant', 'Tool')),
-    content            TEXT NOT NULL,
-    tool_calls_json    TEXT,
-    tool_call_id       TEXT,
-    tool_group_id      TEXT,
-    token_count        INTEGER NOT NULL,
-    priority           INTEGER NOT NULL,
-    last_accessed_turn INTEGER NOT NULL,
-    evicted            INTEGER NOT NULL DEFAULT 0,
-    created_at_ms      INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_vcm_pages_agent_zone_seq
-    ON vcm_pages(agent_id, zone, seq);
-";
 
 fn role_to_str(role: AgentRole) -> &'static str {
     match role {
@@ -289,15 +246,97 @@ pub struct StateStore {
 impl StateStore {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, KernelError> {
         let db_path = db_path.as_ref().to_path_buf();
+        check_existing_user_version_ro(&db_path, "state.db", STATE_SCHEMA_VERSION)
+            .map_err(|e| KernelError::Storage(e.to_string()))?;
         let conn = open_sqlite_0600(&db_path).map_err(db_err)?;
         conn.execute_batch("PRAGMA synchronous = FULL;")
             .map_err(db_err)?;
-        conn.execute_batch(STATE_SCHEMA).map_err(db_err)?;
+        verify_quick_check(&conn, "state.db").map_err(|e| KernelError::Storage(e.to_string()))?;
+        migrate_state_db(&conn).map_err(|e| KernelError::Storage(e.to_string()))?;
         enforce_sqlite_sidecar_0600(&db_path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             db_path,
         })
+    }
+
+    /// Reads the persisted monotonic clock watermark from `daemon_meta`, failing closed
+    /// if the stored value is corrupt (non-integer or negative).
+    pub fn load_last_seen_ms(&self) -> Result<Option<i64>, KernelError> {
+        let conn = self.lock_conn()?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM daemon_meta WHERE key = 'last_seen_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        match val {
+            None => Ok(None),
+            Some(s) => {
+                let parsed = s.trim().parse::<i64>().map_err(|e| {
+                    KernelError::Storage(format!("corrupt daemon_meta.last_seen_ms '{s}': {e}"))
+                })?;
+                if parsed < 0 {
+                    return Err(KernelError::Storage(format!(
+                        "negative daemon_meta.last_seen_ms '{s}'"
+                    )));
+                }
+                Ok(Some(parsed))
+            }
+        }
+    }
+
+    /// Advances `daemon_meta['last_seen_ms']` monotonically.
+    pub fn save_last_seen_ms(&self, now_ms: i64) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        Self::upsert_last_seen_ms(&conn, now_ms)?;
+        enforce_sqlite_sidecar_0600(&self.db_path);
+        Ok(())
+    }
+
+    fn upsert_last_seen_ms(conn: &Connection, ts_ms: i64) -> Result<(), KernelError> {
+        let existing: Option<String> = conn
+            .query_row(
+                "SELECT value FROM daemon_meta WHERE key = 'last_seen_ms'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        let prev = existing
+            .as_deref()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let next = prev.max(ts_ms);
+        conn.execute(
+            "INSERT INTO daemon_meta (key, value) VALUES ('last_seen_ms', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![next.to_string()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn health_check(&self) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map(|v| v == 1)
+            .unwrap_or(false)
+    }
+
+    /// Creates a consistent standalone snapshot via parameterized `VACUUM INTO ?1`.
+    pub fn backup_to(&self, dest: &Path) -> Result<(), KernelError> {
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| KernelError::InvalidInput("backup path is not valid UTF-8".into()))?;
+        let conn = self.lock_conn()?;
+        conn.execute("VACUUM INTO ?1", params![dest_str])
+            .map_err(db_err)?;
+        Ok(())
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KernelError> {

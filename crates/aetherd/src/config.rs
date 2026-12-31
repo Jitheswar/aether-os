@@ -1,0 +1,332 @@
+use std::ffi::CString;
+use std::fmt;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use tracing::{Event, Subscriber};
+use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
+use tracing_subscriber::fmt::FmtContext;
+use tracing_subscriber::registry::LookupSpan;
+use tracing_subscriber::EnvFilter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    #[default]
+    Pretty,
+    Json,
+}
+
+impl std::str::FromStr for LogFormat {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "pretty" => Ok(Self::Pretty),
+            "json" => Ok(Self::Json),
+            other => Err(format!(
+                "invalid log format '{other}' (expected 'pretty' or 'json')"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLimitsFile {
+    pub max_pids: Option<u32>,
+    pub memory_max_bytes: Option<u64>,
+    pub cpu_quota_percent: Option<u32>,
+}
+
+/// JSON configuration file loaded via `--config` / `AETHER_CONFIG`.
+/// Intentionally omits `llm_api_key` and `allow_loopback_net_for_tests`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    pub state_dir: Option<PathBuf>,
+    pub socket_path: Option<PathBuf>,
+    pub provider: Option<String>,
+    pub cassette_dir: Option<PathBuf>,
+    pub cassette_mode: Option<String>,
+    pub max_concurrent_turns: Option<usize>,
+    pub bwrap_bin: Option<PathBuf>,
+    pub systemd_run_bin: Option<PathBuf>,
+    pub seccomp_mode: Option<String>,
+    pub cgroup_mode: Option<String>,
+    pub resource_limits: Option<ResourceLimitsFile>,
+    pub audit_hmac_key_path: Option<PathBuf>,
+    pub log_format: Option<LogFormat>,
+    pub llm_base_url: Option<String>,
+    pub llm_model: Option<String>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("invalid config path: {0}")]
+    InvalidPath(String),
+    #[error("config file security check failed: {0}")]
+    Security(String),
+    #[error("config file I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("config file JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+pub const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
+
+/// Opens a regular secret/config file with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`,
+/// unconditionally verifies via `fstat` that it is a regular file owned by `euid`
+/// with exact mode `0o600` (even when running as root), and reads up to `max_bytes`.
+pub fn read_private_file_0600(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, ConfigError> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| ConfigError::InvalidPath(format!("{label} path contains NUL byte")))?;
+
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(ConfigError::Security(format!(
+                "{label} {} must not be a symlink",
+                path.display()
+            )));
+        }
+        return Err(ConfigError::Io(err));
+    }
+
+    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let file = File::from(owned);
+    let meta = file.metadata()?;
+
+    if !meta.is_file() {
+        return Err(ConfigError::Security(format!(
+            "{label} {} must be a regular file",
+            path.display()
+        )));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(ConfigError::Security(format!(
+            "{label} {} must be owned by uid {euid} (found {})",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    let mode = meta.mode() & 0o777;
+    if mode != 0o600 {
+        return Err(ConfigError::Security(format!(
+            "{label} {} must have exact mode 0o600 (found 0o{mode:o})",
+            path.display()
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ConfigError::Security(format!(
+            "{label} {} exceeds max size {max_bytes} bytes",
+            path.display()
+        )));
+    }
+
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
+    file.take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(ConfigError::Security(format!(
+            "{label} {} exceeds max size {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
+/// Loads and validates a `0o600` JSON config file (`#[serde(deny_unknown_fields)]`).
+pub fn load_config_file(path: &Path) -> Result<FileConfig, ConfigError> {
+    let bytes = read_private_file_0600(path, MAX_CONFIG_FILE_BYTES, "config file")?;
+    let cfg: FileConfig = serde_json::from_slice(&bytes)?;
+    Ok(cfg)
+}
+
+struct JsonFieldVisitor {
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl JsonFieldVisitor {
+    fn new() -> Self {
+        Self {
+            fields: serde_json::Map::new(),
+        }
+    }
+}
+
+impl tracing::field::Visit for JsonFieldVisitor {
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.fields
+            .insert(field.name().to_string(), serde_json::Value::from(value));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.fields
+            .insert(field.name().to_string(), serde_json::Value::from(value));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.fields
+            .insert(field.name().to_string(), serde_json::Value::from(value));
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        let v = serde_json::Number::from_f64(value)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null);
+        self.fields.insert(field.name().to_string(), v);
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.fields
+            .insert(field.name().to_string(), serde_json::Value::from(value));
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &(dyn std::error::Error + 'static),
+    ) {
+        self.fields.insert(
+            field.name().to_string(),
+            serde_json::Value::from(value.to_string()),
+        );
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn fmt::Debug) {
+        self.fields.insert(
+            field.name().to_string(),
+            serde_json::Value::from(format!("{value:?}")),
+        );
+    }
+}
+
+/// Zero-dependency single-line JSON formatter implementing `FormatEvent`.
+pub struct JsonLogFormatter;
+
+impl JsonLogFormatter {
+    pub fn format_record(
+        timestamp_ms: i64,
+        level: &str,
+        target: &str,
+        fields: serde_json::Map<String, serde_json::Value>,
+    ) -> String {
+        let mut obj = serde_json::Map::new();
+        obj.insert("ts_ms".to_string(), serde_json::Value::from(timestamp_ms));
+        obj.insert("level".to_string(), serde_json::Value::from(level));
+        obj.insert("target".to_string(), serde_json::Value::from(target));
+        obj.insert("fields".to_string(), serde_json::Value::Object(fields));
+        serde_json::to_string(&serde_json::Value::Object(obj)).unwrap_or_else(|_| {
+            r#"{"level":"ERROR","target":"aetherd","fields":{"message":"json_format_failed"}}"#
+                .to_string()
+        })
+    }
+}
+
+impl<S, N> FormatEvent<S, N> for JsonLogFormatter
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> fmt::Result {
+        let mut visitor = JsonFieldVisitor::new();
+        event.record(&mut visitor);
+        let meta = event.metadata();
+        let line = Self::format_record(
+            crate::now_ms(),
+            meta.level().as_str(),
+            meta.target(),
+            visitor.fields,
+        );
+        writeln!(writer, "{line}")
+    }
+}
+
+/// Initializes the global `tracing_subscriber` with either pretty or single-line JSON output.
+pub fn init_logging(format: LogFormat) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    match format {
+        LogFormat::Pretty => {
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        }
+        LogFormat::Json => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .event_format(JsonLogFormatter)
+                .try_init();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use tempfile::TempDir;
+
+    #[test]
+    fn rejects_0644_symlink_unknown_fields_and_forbidden_keys() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path().join("cfg.json");
+        std::fs::write(&p, r#"{"max_concurrent_turns": 2}"#).unwrap();
+
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = load_config_file(&p).expect_err("0o644 must be rejected");
+        assert!(matches!(err, ConfigError::Security(_)));
+
+        let link = dir.path().join("link.json");
+        symlink(&p, &link).unwrap();
+        let err = load_config_file(&link).expect_err("symlink must be rejected");
+        assert!(matches!(err, ConfigError::Security(_)));
+
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg = load_config_file(&p).unwrap();
+        assert_eq!(cfg.max_concurrent_turns, Some(2));
+
+        // Unknown / forbidden fields rejected.
+        for bad in [
+            r#"{"llm_api_key": "secret"}"#,
+            r#"{"allow_loopback_net_for_tests": true}"#,
+            r#"{"unknown_key": 1}"#,
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(load_config_file(&p).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn json_log_formatter_emits_valid_single_line_json() {
+        let mut fields = serde_json::Map::new();
+        fields.insert("message".into(), serde_json::Value::from("daemon started"));
+        fields.insert("pid".into(), serde_json::Value::from(42));
+        let line = JsonLogFormatter::format_record(12345, "INFO", "aetherd", fields);
+        assert!(!line.contains('\n'));
+        let val: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(val["level"], "INFO");
+        assert_eq!(val["target"], "aetherd");
+        assert_eq!(val["ts_ms"], 12345);
+        assert_eq!(val["fields"]["message"], "daemon started");
+        assert_eq!(val["fields"]["pid"], 42);
+    }
+}

@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 
 use aether_kernel::infer::CassetteMode;
+use aether_sandbox::{CgroupMode, ResourceLimits, SeccompMode};
+use aetherd::config::{init_logging, load_config_file, FileConfig, LogFormat};
 use aetherd::{start_daemon, DaemonConfig, ProviderConfig};
 use clap::{Parser, ValueEnum};
-use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ProviderArg {
@@ -19,56 +20,139 @@ enum CassetteModeArg {
     Replay,
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum LogFormatArg {
+    Pretty,
+    Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SeccompModeArg {
+    Required,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CgroupModeArg {
+    Required,
+    Auto,
+    Disabled,
+}
+
 #[derive(Debug, Parser)]
-#[command(name = "aetherd", version, about = "AetherOS v0.1 kernel daemon")]
+#[command(name = "aetherd", version, about = "AetherOS v1.0 kernel daemon")]
 struct Cli {
+    #[arg(long)]
+    config: Option<PathBuf>,
+
     #[arg(long)]
     state_dir: Option<PathBuf>,
 
     #[arg(long)]
     socket: Option<PathBuf>,
 
-    #[arg(long, value_enum, default_value_t = ProviderArg::Auto)]
-    provider: ProviderArg,
+    #[arg(long, value_enum)]
+    provider: Option<ProviderArg>,
 
     #[arg(long)]
     cassette_dir: Option<PathBuf>,
 
-    #[arg(long, value_enum, default_value_t = CassetteModeArg::Replay)]
-    cassette_mode: CassetteModeArg,
+    #[arg(long, value_enum)]
+    cassette_mode: Option<CassetteModeArg>,
 
-    #[arg(long, default_value_t = 4)]
-    max_concurrent_turns: usize,
+    #[arg(long)]
+    max_concurrent_turns: Option<usize>,
 
-    #[arg(long, default_value = "/usr/bin/bwrap")]
-    bwrap_bin: PathBuf,
+    #[arg(long)]
+    bwrap_bin: Option<PathBuf>,
+
+    #[arg(long)]
+    systemd_run_bin: Option<PathBuf>,
+
+    #[arg(long, value_enum)]
+    seccomp_mode: Option<SeccompModeArg>,
+
+    #[arg(long, value_enum)]
+    cgroup_mode: Option<CgroupModeArg>,
+
+    #[arg(long)]
+    max_pids: Option<u32>,
+
+    #[arg(long)]
+    memory_max_bytes: Option<u64>,
+
+    #[arg(long)]
+    cpu_quota_percent: Option<u32>,
+
+    #[arg(long)]
+    audit_hmac_key: Option<PathBuf>,
+
+    #[arg(long, value_enum)]
+    log_format: Option<LogFormatArg>,
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|s| !s.trim().is_empty())
 }
 
 fn default_state_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
-        if !xdg.trim().is_empty() {
-            return PathBuf::from(xdg).join("aetheros");
-        }
+    if let Some(xdg) = env_nonempty("XDG_STATE_HOME") {
+        return PathBuf::from(xdg).join("aetheros");
     }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.trim().is_empty() {
-            return PathBuf::from(home).join(".local/state/aetheros");
-        }
+    if let Some(home) = env_nonempty("HOME") {
+        return PathBuf::from(home).join(".local/state/aetheros");
     }
     PathBuf::from("/tmp/aetheros")
 }
 
-fn openai_config_from_env() -> Result<ProviderConfig, String> {
-    let base_url = std::env::var("AETHER_LLM_BASE_URL").unwrap_or_default();
-    if base_url.trim().is_empty() {
-        return Err("AETHER_LLM_BASE_URL must be set for openai provider".to_string());
+fn parse_provider(s: &str) -> Result<ProviderArg, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(ProviderArg::Auto),
+        "deterministic" => Ok(ProviderArg::Deterministic),
+        "openai" => Ok(ProviderArg::Openai),
+        "cassette" => Ok(ProviderArg::Cassette),
+        other => Err(format!("invalid provider '{other}'")),
     }
-    let api_key = std::env::var("AETHER_LLM_API_KEY")
-        .ok()
-        .filter(|k| !k.trim().is_empty());
-    let model = std::env::var("AETHER_LLM_MODEL")
-        .ok()
-        .filter(|m| !m.trim().is_empty())
+}
+
+fn parse_cassette_mode(s: &str) -> Result<CassetteModeArg, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "record" => Ok(CassetteModeArg::Record),
+        "replay" => Ok(CassetteModeArg::Replay),
+        other => Err(format!("invalid cassette_mode '{other}'")),
+    }
+}
+
+fn parse_seccomp_mode(s: &str) -> Result<SeccompMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "required" => Ok(SeccompMode::Required),
+        "disabled" => Ok(SeccompMode::Disabled),
+        other => Err(format!("invalid seccomp_mode '{other}'")),
+    }
+}
+
+fn parse_cgroup_mode(s: &str) -> Result<CgroupMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "required" => Ok(CgroupMode::Required),
+        "auto" => Ok(CgroupMode::Auto),
+        "disabled" => Ok(CgroupMode::Disabled),
+        other => Err(format!("invalid cgroup_mode '{other}'")),
+    }
+}
+
+fn openai_config(file_cfg: &FileConfig) -> Result<ProviderConfig, String> {
+    let base_url = env_nonempty("AETHER_LLM_BASE_URL")
+        .or_else(|| file_cfg.llm_base_url.clone())
+        .unwrap_or_default();
+    if base_url.trim().is_empty() {
+        return Err(
+            "AETHER_LLM_BASE_URL (or config llm_base_url) must be set for openai provider"
+                .to_string(),
+        );
+    }
+    let api_key = env_nonempty("AETHER_LLM_API_KEY");
+    let model = env_nonempty("AETHER_LLM_MODEL")
+        .or_else(|| file_cfg.llm_model.clone())
         .unwrap_or_else(|| "gpt-4o-mini".to_string());
     Ok(ProviderConfig::OpenAi {
         base_url,
@@ -77,16 +161,36 @@ fn openai_config_from_env() -> Result<ProviderConfig, String> {
     })
 }
 
-fn resolve_provider(cli: &Cli, state_dir: &std::path::Path) -> Result<ProviderConfig, String> {
-    match cli.provider {
+fn resolve_provider(
+    cli: &Cli,
+    file_cfg: &FileConfig,
+    state_dir: &std::path::Path,
+) -> Result<ProviderConfig, String> {
+    let provider_arg = match cli.provider {
+        Some(p) => p,
+        None => match file_cfg.provider.as_deref() {
+            Some(s) => parse_provider(s)?,
+            None => ProviderArg::Auto,
+        },
+    };
+    let cassette_mode = match cli.cassette_mode {
+        Some(m) => m,
+        None => match file_cfg.cassette_mode.as_deref() {
+            Some(s) => parse_cassette_mode(s)?,
+            None => CassetteModeArg::Replay,
+        },
+    };
+    let has_base_url = env_nonempty("AETHER_LLM_BASE_URL")
+        .or_else(|| file_cfg.llm_base_url.clone())
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+
+    match provider_arg {
         ProviderArg::Deterministic => Ok(ProviderConfig::Deterministic),
-        ProviderArg::Openai => openai_config_from_env(),
+        ProviderArg::Openai => openai_config(file_cfg),
         ProviderArg::Auto => {
-            if std::env::var("AETHER_LLM_BASE_URL")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-            {
-                openai_config_from_env()
+            if has_base_url {
+                openai_config(file_cfg)
             } else {
                 Ok(ProviderConfig::Deterministic)
             }
@@ -95,16 +199,14 @@ fn resolve_provider(cli: &Cli, state_dir: &std::path::Path) -> Result<ProviderCo
             let dir = cli
                 .cassette_dir
                 .clone()
+                .or_else(|| file_cfg.cassette_dir.clone())
                 .unwrap_or_else(|| state_dir.join("cassettes"));
-            let mode = match cli.cassette_mode {
+            let mode = match cassette_mode {
                 CassetteModeArg::Record => CassetteMode::Record,
                 CassetteModeArg::Replay => CassetteMode::Replay,
             };
-            let inner = if std::env::var("AETHER_LLM_BASE_URL")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false)
-            {
-                openai_config_from_env()?
+            let inner = if has_base_url {
+                openai_config(file_cfg)?
             } else {
                 ProviderConfig::Deterministic
             };
@@ -143,35 +245,54 @@ async fn main() {
         libc::umask(0o077);
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
     let cli = Cli::parse();
+
+    let config_path = cli
+        .config
+        .clone()
+        .or_else(|| env_nonempty("AETHER_CONFIG").map(PathBuf::from));
+    let file_cfg = match config_path {
+        Some(ref path) => match load_config_file(path) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("failed to load config {}: {err}", path.display());
+                std::process::exit(1);
+            }
+        },
+        None => FileConfig::default(),
+    };
+
+    // Strict precedence: CLI > env > config > builtin default.
+    let log_format = match cli.log_format {
+        Some(LogFormatArg::Pretty) => LogFormat::Pretty,
+        Some(LogFormatArg::Json) => LogFormat::Json,
+        None => match env_nonempty("AETHER_LOG_FORMAT") {
+            Some(s) => match s.parse::<LogFormat>() {
+                Ok(f) => f,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    std::process::exit(1);
+                }
+            },
+            None => file_cfg.log_format.unwrap_or(LogFormat::Pretty),
+        },
+    };
+    init_logging(log_format);
+
     let state_dir = cli
         .state_dir
         .clone()
-        .or_else(|| {
-            std::env::var("AETHER_STATE_DIR")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(|| env_nonempty("AETHER_STATE_DIR").map(PathBuf::from))
+        .or_else(|| file_cfg.state_dir.clone())
         .unwrap_or_else(default_state_dir);
     let socket_path = cli
         .socket
         .clone()
-        .or_else(|| {
-            std::env::var("AETHER_SOCKET")
-                .ok()
-                .filter(|s| !s.trim().is_empty())
-                .map(PathBuf::from)
-        })
+        .or_else(|| env_nonempty("AETHER_SOCKET").map(PathBuf::from))
+        .or_else(|| file_cfg.socket_path.clone())
         .unwrap_or_else(|| state_dir.join("aetherd.sock"));
 
-    let provider = match resolve_provider(&cli, &state_dir) {
+    let provider = match resolve_provider(&cli, &file_cfg, &state_dir) {
         Ok(p) => p,
         Err(msg) => {
             tracing::error!(error = %msg, "invalid provider configuration");
@@ -179,12 +300,75 @@ async fn main() {
         }
     };
 
+    let seccomp_mode = match cli.seccomp_mode {
+        Some(SeccompModeArg::Required) => SeccompMode::Required,
+        Some(SeccompModeArg::Disabled) => SeccompMode::Disabled,
+        None => match file_cfg.seccomp_mode.as_deref() {
+            Some(s) => match parse_seccomp_mode(s) {
+                Ok(m) => m,
+                Err(msg) => {
+                    tracing::error!(error = %msg, "invalid seccomp_mode");
+                    std::process::exit(1);
+                }
+            },
+            None => SeccompMode::Required,
+        },
+    };
+
+    let cgroup_mode = match cli.cgroup_mode {
+        Some(CgroupModeArg::Required) => CgroupMode::Required,
+        Some(CgroupModeArg::Auto) => CgroupMode::Auto,
+        Some(CgroupModeArg::Disabled) => CgroupMode::Disabled,
+        None => match file_cfg.cgroup_mode.as_deref() {
+            Some(s) => match parse_cgroup_mode(s) {
+                Ok(m) => m,
+                Err(msg) => {
+                    tracing::error!(error = %msg, "invalid cgroup_mode");
+                    std::process::exit(1);
+                }
+            },
+            None => CgroupMode::Auto,
+        },
+    };
+
+    let defaults = ResourceLimits::default();
+    let rl_file = file_cfg.resource_limits.as_ref();
+    let resource_limits = ResourceLimits {
+        max_pids: cli
+            .max_pids
+            .or_else(|| rl_file.and_then(|r| r.max_pids))
+            .unwrap_or(defaults.max_pids),
+        memory_max_bytes: cli
+            .memory_max_bytes
+            .or_else(|| rl_file.and_then(|r| r.memory_max_bytes))
+            .unwrap_or(defaults.memory_max_bytes),
+        cpu_quota_percent: cli
+            .cpu_quota_percent
+            .or_else(|| rl_file.and_then(|r| r.cpu_quota_percent))
+            .or(defaults.cpu_quota_percent),
+    };
+
     let config = DaemonConfig {
         state_dir,
         socket_path,
         provider,
-        max_concurrent_turns: cli.max_concurrent_turns,
-        bwrap_bin: cli.bwrap_bin,
+        max_concurrent_turns: cli
+            .max_concurrent_turns
+            .or(file_cfg.max_concurrent_turns)
+            .unwrap_or(4),
+        bwrap_bin: cli
+            .bwrap_bin
+            .or(file_cfg.bwrap_bin)
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/bwrap")),
+        systemd_run_bin: cli
+            .systemd_run_bin
+            .or(file_cfg.systemd_run_bin)
+            .unwrap_or_else(|| PathBuf::from("/usr/bin/systemd-run")),
+        seccomp_mode,
+        cgroup_mode,
+        resource_limits,
+        audit_hmac_key_path: cli.audit_hmac_key.or(file_cfg.audit_hmac_key_path),
+        allow_loopback_net_for_tests: false,
     };
 
     let handle = match start_daemon(config).await {

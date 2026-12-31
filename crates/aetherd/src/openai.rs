@@ -1,6 +1,8 @@
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use aether_kernel::infer::{
     FinishReason, InferenceMessage, InferenceProvider, InferenceRequest, InferenceResponse,
@@ -10,8 +12,14 @@ use aether_kernel::KernelError;
 use aether_proto::MessageRole;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
+use uuid::Uuid;
 
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_MAX_RETRIES: u32 = 3;
+pub const DEFAULT_BASE_BACKOFF: Duration = Duration::from_millis(250);
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+pub const DEFAULT_FAILURE_THRESHOLD: u32 = 5;
+pub const DEFAULT_CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -212,12 +220,192 @@ pub fn parse_chat_completion_response(body: &[u8]) -> Result<InferenceResponse, 
     })
 }
 
-/// HTTP client implementing `InferenceProvider` against an OpenAI-compatible `/chat/completions` endpoint.
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    matches!(status.as_u16(), 429 | 502 | 503 | 504)
+}
+
+fn parse_retry_after(header_val: Option<&reqwest::header::HeaderValue>) -> Option<Duration> {
+    let raw = header_val?.to_str().ok()?.trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER))
+}
+
+fn jittered_backoff(base: Duration, attempt: u32) -> Duration {
+    let exp = base.saturating_mul(1u32 << attempt.min(6));
+    let max_jitter_ms = (exp.as_millis() as u64) / 4;
+    if max_jitter_ms == 0 {
+        return exp;
+    }
+    let rand_u64 = u64::from_le_bytes(Uuid::new_v4().as_bytes()[..8].try_into().unwrap());
+    let jitter_ms = rand_u64 % (max_jitter_ms + 1);
+    exp.saturating_add(Duration::from_millis(jitter_ms))
+}
+
+#[derive(Debug)]
+enum BreakerState {
+    Closed { consecutive_failures: u32 },
+    Open { opened_at: Instant },
+    HalfOpen { probe_in_flight: bool },
+}
+
+struct CircuitBreaker {
+    state: Mutex<BreakerState>,
+    failure_threshold: u32,
+    cooldown: Duration,
+}
+
+impl CircuitBreaker {
+    fn new(failure_threshold: u32, cooldown: Duration) -> Self {
+        Self {
+            state: Mutex::new(BreakerState::Closed {
+                consecutive_failures: 0,
+            }),
+            failure_threshold: failure_threshold.max(1),
+            cooldown,
+        }
+    }
+
+    fn is_open(&self) -> bool {
+        let Ok(st) = self.state.lock() else {
+            return false;
+        };
+        matches!(&*st, BreakerState::Open { opened_at } if opened_at.elapsed() < self.cooldown)
+            || matches!(
+                &*st,
+                BreakerState::HalfOpen {
+                    probe_in_flight: true
+                }
+            )
+    }
+
+    fn allow_request(self: &Arc<Self>) -> Result<Option<ProbeGuard>, KernelError> {
+        let mut st = self
+            .state
+            .lock()
+            .map_err(|_| KernelError::InferenceFailed("circuit breaker poisoned".into()))?;
+        match &*st {
+            BreakerState::Closed { .. } => Ok(None),
+            BreakerState::Open { opened_at } => {
+                if opened_at.elapsed() >= self.cooldown {
+                    *st = BreakerState::HalfOpen {
+                        probe_in_flight: true,
+                    };
+                    Ok(Some(ProbeGuard {
+                        breaker: Arc::clone(self),
+                        resolved: false,
+                    }))
+                } else {
+                    Err(KernelError::InferenceFailed(
+                        "OpenAI circuit breaker is open".to_string(),
+                    ))
+                }
+            }
+            BreakerState::HalfOpen { probe_in_flight } => {
+                if *probe_in_flight {
+                    Err(KernelError::InferenceFailed(
+                        "OpenAI circuit breaker half-open probe already in flight".to_string(),
+                    ))
+                } else {
+                    *st = BreakerState::HalfOpen {
+                        probe_in_flight: true,
+                    };
+                    Ok(Some(ProbeGuard {
+                        breaker: Arc::clone(self),
+                        resolved: false,
+                    }))
+                }
+            }
+        }
+    }
+
+    fn record_success(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            *st = BreakerState::Closed {
+                consecutive_failures: 0,
+            };
+        }
+    }
+
+    fn record_upstream_failure(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            match *st {
+                BreakerState::Closed {
+                    consecutive_failures,
+                } => {
+                    let next = consecutive_failures.saturating_add(1);
+                    if next >= self.failure_threshold {
+                        *st = BreakerState::Open {
+                            opened_at: Instant::now(),
+                        };
+                    } else {
+                        *st = BreakerState::Closed {
+                            consecutive_failures: next,
+                        };
+                    }
+                }
+                BreakerState::HalfOpen { .. } | BreakerState::Open { .. } => {
+                    *st = BreakerState::Open {
+                        opened_at: Instant::now(),
+                    };
+                }
+            }
+        }
+    }
+
+    fn reset_aborted_probe(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            if matches!(*st, BreakerState::HalfOpen { .. }) {
+                *st = BreakerState::Open {
+                    opened_at: Instant::now(),
+                };
+            }
+        }
+    }
+}
+
+/// RAII guard ensuring a cancelled or dropped HalfOpen probe resets cleanly to `Open`.
+struct ProbeGuard {
+    breaker: Arc<CircuitBreaker>,
+    resolved: bool,
+}
+
+impl ProbeGuard {
+    fn succeed(mut self) {
+        self.resolved = true;
+        self.breaker.record_success();
+    }
+
+    fn fail(mut self) {
+        self.resolved = true;
+        self.breaker.record_upstream_failure();
+    }
+
+    fn neutral(mut self) {
+        // E.g. 4xx client error on a probe means upstream IS reachable.
+        self.resolved = true;
+        self.breaker.record_success();
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if !self.resolved {
+            self.breaker.reset_aborted_probe();
+        }
+    }
+}
+
+/// HTTP client implementing `InferenceProvider` against an OpenAI-compatible `/chat/completions` endpoint
+/// with retry/backoff/jitter and a consecutive-failure circuit breaker.
 pub struct OpenAiCompatProvider {
     client: Client,
     endpoint: String,
     api_key: Option<String>,
     model: String,
+    max_retries: u32,
+    base_backoff: Duration,
+    retries_counter: Option<Arc<AtomicU64>>,
+    breaker: Arc<CircuitBreaker>,
 }
 
 impl OpenAiCompatProvider {
@@ -243,7 +431,32 @@ impl OpenAiCompatProvider {
             endpoint,
             api_key,
             model,
+            max_retries: DEFAULT_MAX_RETRIES,
+            base_backoff: DEFAULT_BASE_BACKOFF,
+            retries_counter: None,
+            breaker: Arc::new(CircuitBreaker::new(
+                DEFAULT_FAILURE_THRESHOLD,
+                DEFAULT_CIRCUIT_COOLDOWN,
+            )),
         })
+    }
+
+    pub fn with_retries_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.retries_counter = Some(counter);
+        self
+    }
+
+    pub fn with_resilience_config(
+        mut self,
+        max_retries: u32,
+        base_backoff: Duration,
+        failure_threshold: u32,
+        cooldown: Duration,
+    ) -> Self {
+        self.max_retries = max_retries;
+        self.base_backoff = base_backoff;
+        self.breaker = Arc::new(CircuitBreaker::new(failure_threshold, cooldown));
+        self
     }
 
     pub fn endpoint(&self) -> &str {
@@ -260,52 +473,131 @@ impl InferenceProvider for OpenAiCompatProvider {
         "openai"
     }
 
+    fn is_circuit_open(&self) -> bool {
+        self.breaker.is_open()
+    }
+
     fn complete<'a>(
         &'a self,
         req: InferenceRequest,
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, KernelError>> + Send + 'a>> {
         Box::pin(async move {
+            let probe = self.breaker.allow_request()?;
             let body = build_request_body(&req, &self.model);
-            let mut request = self.client.post(&self.endpoint).json(&body);
-            if let Some(key) = &self.api_key {
-                // Never log the Authorization header or api_key.
-                request = request.bearer_auth(key);
-            }
 
-            let mut resp = request
-                .send()
-                .await
-                .map_err(|e| KernelError::InferenceFailed(format!("OpenAI request failed: {e}")))?;
-            let status = resp.status();
+            for attempt in 0..=self.max_retries {
+                let mut request = self.client.post(&self.endpoint).json(&body);
+                if let Some(key) = &self.api_key {
+                    request = request.bearer_auth(key);
+                }
 
-            if let Some(cl) = resp.content_length() {
-                if cl > MAX_RESPONSE_BYTES as u64 {
+                let resp = match request.send().await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let transient = e.is_connect() || e.is_timeout();
+                        if transient && attempt < self.max_retries {
+                            if let Some(c) = &self.retries_counter {
+                                c.fetch_add(1, Ordering::Relaxed);
+                            }
+                            tokio::time::sleep(jittered_backoff(self.base_backoff, attempt)).await;
+                            continue;
+                        }
+                        if let Some(p) = probe {
+                            p.fail();
+                        } else {
+                            self.breaker.record_upstream_failure();
+                        }
+                        return Err(KernelError::InferenceFailed(format!(
+                            "OpenAI request failed: {e}"
+                        )));
+                    }
+                };
+
+                let status = resp.status();
+                let retry_after = parse_retry_after(resp.headers().get("retry-after"));
+
+                if is_retryable_status(status) && attempt < self.max_retries {
+                    if let Some(c) = &self.retries_counter {
+                        c.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let delay =
+                        retry_after.unwrap_or_else(|| jittered_backoff(self.base_backoff, attempt));
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+
+                let mut resp = resp;
+                if let Some(cl) = resp.content_length() {
+                    if cl > MAX_RESPONSE_BYTES as u64 {
+                        if let Some(p) = probe {
+                            p.fail();
+                        }
+                        return Err(KernelError::InferenceFailed(format!(
+                            "OpenAI response content-length {cl} exceeds {MAX_RESPONSE_BYTES} byte limit"
+                        )));
+                    }
+                }
+
+                let mut buf = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(|e| {
+                    KernelError::InferenceFailed(format!("read OpenAI response body: {e}"))
+                })? {
+                    if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                        if let Some(p) = probe {
+                            p.fail();
+                        }
+                        return Err(KernelError::InferenceFailed(format!(
+                            "OpenAI response body exceeds {MAX_RESPONSE_BYTES} byte limit"
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+
+                if !status.is_success() {
+                    let snippet = String::from_utf8_lossy(&buf[..buf.len().min(512)]);
+                    if is_retryable_status(status) || status.is_server_error() {
+                        if let Some(p) = probe {
+                            p.fail();
+                        } else {
+                            self.breaker.record_upstream_failure();
+                        }
+                    } else if let Some(p) = probe {
+                        // Non-429 4xx does not trip the circuit breaker.
+                        p.neutral();
+                    }
                     return Err(KernelError::InferenceFailed(format!(
-                        "OpenAI response content-length {cl} exceeds {MAX_RESPONSE_BYTES} byte limit"
+                        "OpenAI endpoint returned HTTP {status}: {snippet}"
                     )));
                 }
-            }
 
-            let mut buf = Vec::new();
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                KernelError::InferenceFailed(format!("read OpenAI response body: {e}"))
-            })? {
-                if buf.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-                    return Err(KernelError::InferenceFailed(format!(
-                        "OpenAI response body exceeds {MAX_RESPONSE_BYTES} byte limit"
-                    )));
+                let parsed = parse_chat_completion_response(&buf);
+                match &parsed {
+                    Ok(_) => {
+                        if let Some(p) = probe {
+                            p.succeed();
+                        } else {
+                            self.breaker.record_success();
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(p) = probe {
+                            p.fail();
+                        } else {
+                            self.breaker.record_upstream_failure();
+                        }
+                    }
                 }
-                buf.extend_from_slice(&chunk);
+                return parsed;
             }
 
-            if !status.is_success() {
-                let snippet = String::from_utf8_lossy(&buf[..buf.len().min(512)]);
-                return Err(KernelError::InferenceFailed(format!(
-                    "OpenAI endpoint returned HTTP {status}: {snippet}"
-                )));
+            if let Some(p) = probe {
+                p.fail();
+            } else {
+                self.breaker.record_upstream_failure();
             }
-
-            parse_chat_completion_response(&buf)
+            Err(KernelError::InferenceFailed(
+                "OpenAI request exhausted retries".to_string(),
+            ))
         })
     }
 }
@@ -315,6 +607,21 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn sample_req() -> InferenceRequest {
+        InferenceRequest {
+            model: "test-model".into(),
+            messages: vec![InferenceMessage {
+                role: MessageRole::User,
+                content: "hello".into(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            tools: vec![],
+            max_tokens: 32,
+            temperature: 0.0,
+        }
+    }
 
     #[test]
     fn url_normalization_and_http_guard() {
@@ -414,30 +721,96 @@ mod tests {
             seen_auth
         });
 
-        let req = InferenceRequest {
-            model: "test-model".into(),
-            messages: vec![InferenceMessage {
-                role: MessageRole::User,
-                content: "hello".into(),
-                tool_calls: None,
-                tool_call_id: None,
-            }],
-            tools: vec![],
-            max_tokens: 32,
-            temperature: 0.0,
-        };
-
         let base = format!("http://{addr}/v1");
         let p_no_key = OpenAiCompatProvider::new(base.clone(), None, "m".into()).unwrap();
-        let r1 = p_no_key.complete(req.clone()).await.unwrap();
+        let r1 = p_no_key.complete(sample_req()).await.unwrap();
         assert_eq!(r1.content.as_deref(), Some("hi"));
 
         let p_with_key =
             OpenAiCompatProvider::new(base, Some("secret-token".into()), "m".into()).unwrap();
-        let r2 = p_with_key.complete(req).await.unwrap();
+        let r2 = p_with_key.complete(sample_req()).await.unwrap();
         assert_eq!(r2.content.as_deref(), Some("hi"));
 
         let seen = server.await.unwrap();
         assert_eq!(seen, vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn retries_429_and_trips_circuit_breaker_while_ignoring_4xx() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                ("429 Too Many Requests", "Retry-After: 0\r\n", "rate"),
+                (
+                    "200 OK",
+                    "",
+                    r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"recovered"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+                ),
+                ("401 Unauthorized", "", "bad key"),
+                ("503 Service Unavailable", "", "down1"),
+                ("503 Service Unavailable", "", "down2"),
+                (
+                    "200 OK",
+                    "",
+                    r#"{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"back"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+                ),
+            ];
+            for (status, extra_hdr, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let http = format!(
+                    "HTTP/1.1 {status}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        let retries = Arc::new(AtomicU64::new(0));
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None, "m".into())
+            .unwrap()
+            .with_retries_counter(retries.clone())
+            .with_resilience_config(1, Duration::from_millis(5), 2, Duration::from_millis(80));
+
+        // 429 -> 200 succeeds with 1 retry.
+        let r = provider.complete(sample_req()).await.unwrap();
+        assert_eq!(r.content.as_deref(), Some("recovered"));
+        assert_eq!(retries.load(Ordering::Relaxed), 1);
+
+        // 401 does not trip breaker.
+        assert!(provider.complete(sample_req()).await.is_err());
+        assert!(!provider.is_circuit_open());
+
+        // First 503 fails after 1 retry (2 requests total) -> 1 upstream failure recorded.
+        let p2 = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None, "m".into())
+            .unwrap()
+            .with_resilience_config(0, Duration::from_millis(1), 2, Duration::from_millis(80));
+        assert!(p2.complete(sample_req()).await.is_err());
+        assert!(!p2.is_circuit_open());
+        assert!(p2.complete(sample_req()).await.is_err());
+        assert!(p2.is_circuit_open());
+
+        // Wait cooldown -> HalfOpen probe recovers.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let recovered = p2.complete(sample_req()).await.unwrap();
+        assert_eq!(recovered.content.as_deref(), Some("back"));
+        assert!(!p2.is_circuit_open());
+
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn probe_guard_resets_half_open_on_drop() {
+        let breaker = Arc::new(CircuitBreaker::new(1, Duration::from_millis(10)));
+        breaker.record_upstream_failure();
+        std::thread::sleep(Duration::from_millis(15));
+        let guard = breaker.allow_request().unwrap().expect("expected probe");
+        assert!(breaker.is_open());
+        drop(guard);
+        assert!(breaker.is_open());
     }
 }

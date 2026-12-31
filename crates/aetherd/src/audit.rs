@@ -1,28 +1,24 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use aether_proto::{AgentId, AuditEntryView, AuditVerifyResult};
+use aether_proto::{AgentId, AuditCheckpointRecord, AuditEntryView, AuditVerifyResult};
+use rusqlite::types::ValueRef;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::config::read_private_file_0600;
+use crate::migrations::{
+    check_existing_user_version_ro, migrate_audit_db, verify_quick_check, AUDIT_SCHEMA_VERSION,
+};
 use crate::{enforce_sqlite_sidecar_0600, open_sqlite_0600};
 
 pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 pub const AUDIT_CHANNEL_CAPACITY: usize = 1024;
-
-const AUDIT_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS audit_events (
-    seq           INTEGER PRIMARY KEY,
-    timestamp_ms  INTEGER NOT NULL,
-    agent_id      TEXT,
-    actor_uid     INTEGER NOT NULL,
-    event_type    TEXT NOT NULL,
-    payload_json  TEXT NOT NULL,
-    prev_hash     TEXT NOT NULL,
-    entry_hash    TEXT NOT NULL
-);
-";
+pub const MAX_AUDIT_EXPORT_LIMIT: usize = 5000;
+pub const MAX_AUDIT_EXPORT_BYTES: usize = 768 * 1024;
+pub const MAX_HMAC_KEY_BYTES: usize = 4096;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AuditError {
@@ -69,10 +65,81 @@ pub fn compute_entry_hash(
     hex::encode(hasher.finalize())
 }
 
+/// Pure-Rust RFC 2104 HMAC-SHA256 using `sha2::Sha256`.
+pub fn hmac_sha256_bytes(key: &[u8], message: &[u8]) -> [u8; 32] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let digest = Sha256::digest(key);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let out = outer.finalize();
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&out);
+    arr
+}
+
+pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
+    hex::encode(hmac_sha256_bytes(key, message))
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn compute_checkpoint_anchor(
+    last_seq: i64,
+    tip_hash: &str,
+    hmac_key: Option<&[u8]>,
+) -> (&'static str, String) {
+    let msg = format!("{last_seq}|{tip_hash}");
+    if let Some(key) = hmac_key {
+        ("hmac-sha256", hmac_sha256_hex(key, msg.as_bytes()))
+    } else {
+        let digest = Sha256::digest(msg.as_bytes());
+        ("sha256", hex::encode(digest))
+    }
+}
+
 enum AuditCommand {
     Append {
         entry: AuditEntry,
         ack: Option<oneshot::Sender<Result<i64, AuditError>>>,
+    },
+    Checkpoint {
+        created_at_ms: i64,
+        ack: oneshot::Sender<Result<AuditCheckpointRecord, AuditError>>,
+    },
+    BackupTo {
+        dest: PathBuf,
+        ack: oneshot::Sender<Result<(), AuditError>>,
     },
     Flush(oneshot::Sender<()>),
     Shutdown(oneshot::Sender<()>),
@@ -80,13 +147,17 @@ enum AuditCommand {
 
 fn run_writer_loop(
     db_path: PathBuf,
+    hmac_key: Option<Vec<u8>>,
     init_tx: oneshot::Sender<Result<(), AuditError>>,
     mut rx: mpsc::Receiver<AuditCommand>,
 ) {
     let conn_res = (|| -> Result<(Connection, i64, String), AuditError> {
+        check_existing_user_version_ro(&db_path, "audit.db", AUDIT_SCHEMA_VERSION)
+            .map_err(|e| AuditError::Init(e.to_string()))?;
         let conn = open_sqlite_0600(&db_path)?;
         conn.execute_batch("PRAGMA synchronous = FULL;")?;
-        conn.execute_batch(AUDIT_SCHEMA)?;
+        verify_quick_check(&conn, "audit.db").map_err(|e| AuditError::Init(e.to_string()))?;
+        migrate_audit_db(&conn).map_err(|e| AuditError::Init(e.to_string()))?;
         enforce_sqlite_sidecar_0600(&db_path);
         let tip: Option<(i64, String)> = conn
             .query_row(
@@ -116,7 +187,6 @@ fn run_writer_loop(
                 let res = append_single(&conn, last_seq, &last_hash, &entry);
                 match res {
                     Ok((new_seq, new_hash)) => {
-                        // Advance cached chain tip ONLY after COMMIT succeeds.
                         last_seq = new_seq;
                         last_hash = new_hash;
                         enforce_sqlite_sidecar_0600(&db_path);
@@ -131,6 +201,29 @@ fn run_writer_loop(
                         }
                     }
                 }
+            }
+            AuditCommand::Checkpoint { created_at_ms, ack } => {
+                let res = insert_checkpoint(
+                    &conn,
+                    created_at_ms,
+                    last_seq,
+                    &last_hash,
+                    hmac_key.as_deref(),
+                );
+                if res.is_ok() {
+                    enforce_sqlite_sidecar_0600(&db_path);
+                }
+                let _ = ack.send(res);
+            }
+            AuditCommand::BackupTo { dest, ack } => {
+                let res = match dest.to_str() {
+                    Some(s) => conn
+                        .execute("VACUUM INTO ?1", params![s])
+                        .map(|_| ())
+                        .map_err(AuditError::Sqlite),
+                    None => Err(AuditError::Init("backup path is not valid UTF-8".into())),
+                };
+                let _ = ack.send(res);
             }
             AuditCommand::Flush(tx) => {
                 let _ = tx.send(());
@@ -188,34 +281,87 @@ fn append_single(
     tx_res
 }
 
+fn insert_checkpoint(
+    conn: &Connection,
+    created_at_ms: i64,
+    last_seq: i64,
+    tip_hash: &str,
+    hmac_key: Option<&[u8]>,
+) -> Result<AuditCheckpointRecord, AuditError> {
+    let (anchor_alg, anchor_hex) = compute_checkpoint_anchor(last_seq, tip_hash, hmac_key);
+    conn.execute(
+        "INSERT INTO audit_checkpoints (created_at_ms, last_seq, tip_hash, anchor_alg, anchor_hex)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![created_at_ms, last_seq, tip_hash, anchor_alg, anchor_hex],
+    )?;
+    let checkpoint_id = conn.last_insert_rowid();
+    Ok(AuditCheckpointRecord {
+        checkpoint_id,
+        created_at_ms,
+        last_seq,
+        tip_hash: tip_hash.to_string(),
+        anchor_alg: anchor_alg.to_string(),
+        anchor_hex,
+    })
+}
+
 /// Handle to the dedicated single-writer `audit.db` MPSC actor thread.
 #[derive(Clone)]
 pub struct AuditActor {
     tx: mpsc::Sender<AuditCommand>,
     db_path: PathBuf,
+    hmac_key: Option<Vec<u8>>,
 }
 
 impl AuditActor {
-    /// Opens `audit.db`, spawns the dedicated writer thread, and waits for initialization.
+    /// Opens `audit.db` without an HMAC checkpoint key.
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, AuditError> {
+        Self::open_with_hmac_key(db_path, None)
+    }
+
+    /// Opens `audit.db`, optionally loading an exact-`0o600` HMAC key file via `O_NOFOLLOW`.
+    pub fn open_with_hmac_key(
+        db_path: impl AsRef<Path>,
+        hmac_key_path: Option<&Path>,
+    ) -> Result<Self, AuditError> {
+        let hmac_key = match hmac_key_path {
+            Some(kp) => {
+                let bytes = read_private_file_0600(kp, MAX_HMAC_KEY_BYTES, "audit HMAC key")
+                    .map_err(|e| AuditError::Init(e.to_string()))?;
+                if bytes.is_empty() {
+                    return Err(AuditError::Init("audit HMAC key file is empty".to_string()));
+                }
+                Some(bytes)
+            }
+            None => None,
+        };
+
         let db_path = db_path.as_ref().to_path_buf();
         let (tx, rx) = mpsc::channel(AUDIT_CHANNEL_CAPACITY);
         let (init_tx, init_rx) = oneshot::channel();
         let thread_path = db_path.clone();
+        let thread_key = hmac_key.clone();
 
         thread::Builder::new()
             .name("aetherd-audit".to_string())
-            .spawn(move || run_writer_loop(thread_path, init_tx, rx))
+            .spawn(move || run_writer_loop(thread_path, thread_key, init_tx, rx))
             .map_err(|e| AuditError::Init(format!("spawn audit thread: {e}")))?;
 
         init_rx
             .blocking_recv()
             .map_err(|_| AuditError::Init("audit writer exited before ready".to_string()))??;
 
-        Ok(Self { tx, db_path })
+        Ok(Self {
+            tx,
+            db_path,
+            hmac_key,
+        })
     }
 
-    /// Appends a critical event and waits until SQLite `COMMIT` completes (`synchronous = FULL`).
+    pub fn has_hmac_key(&self) -> bool {
+        self.hmac_key.is_some()
+    }
+
     pub async fn log_critical(&self, entry: AuditEntry) -> Result<i64, AuditError> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.tx
@@ -228,7 +374,6 @@ impl AuditActor {
         ack_rx.await.map_err(|_| AuditError::Closed)?
     }
 
-    /// Enqueues a normal event asynchronously (applies backpressure if channel is full).
     pub async fn log_normal(&self, entry: AuditEntry) -> Result<(), AuditError> {
         self.tx
             .send(AuditCommand::Append { entry, ack: None })
@@ -236,7 +381,30 @@ impl AuditActor {
             .map_err(|_| AuditError::Closed)
     }
 
-    /// Waits until all previously enqueued appends have been committed.
+    pub async fn checkpoint(
+        &self,
+        created_at_ms: i64,
+    ) -> Result<AuditCheckpointRecord, AuditError> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.tx
+            .send(AuditCommand::Checkpoint {
+                created_at_ms,
+                ack: ack_tx,
+            })
+            .await
+            .map_err(|_| AuditError::Closed)?;
+        ack_rx.await.map_err(|_| AuditError::Closed)?
+    }
+
+    pub async fn backup_to(&self, dest: PathBuf) -> Result<(), AuditError> {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        self.tx
+            .send(AuditCommand::BackupTo { dest, ack: ack_tx })
+            .await
+            .map_err(|_| AuditError::Closed)?;
+        ack_rx.await.map_err(|_| AuditError::Closed)?
+    }
+
     pub async fn flush(&self) -> Result<(), AuditError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -246,7 +414,6 @@ impl AuditActor {
         rx.await.map_err(|_| AuditError::Closed)
     }
 
-    /// Flushes all pending appends and cleanly stops the writer thread.
     pub async fn shutdown(&self) -> Result<(), AuditError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -256,7 +423,20 @@ impl AuditActor {
         rx.await.map_err(|_| AuditError::Closed)
     }
 
-    /// Flushes queued writes and returns the last `limit` audit entries in chronological `seq ASC` order.
+    pub async fn health_check(&self) -> bool {
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || {
+            let Ok(conn) = open_read_only(&db_path) else {
+                return false;
+            };
+            conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+                .map(|v| v == 1)
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
     pub async fn tail(&self, limit: usize) -> Result<Vec<AuditEntryView>, AuditError> {
         self.flush().await?;
         let db_path = self.db_path.clone();
@@ -266,14 +446,38 @@ impl AuditActor {
             .map_err(|e| AuditError::Join(e.to_string()))?
     }
 
-    /// Flushes queued writes and verifies contiguous `seq`, valid JSON payloads, and SHA-256 hash linkage.
-    /// Returns `Ok(AuditVerifyResult { valid: false, first_corrupt_seq: Some(seq), .. })` on tampering.
-    pub async fn verify_chain(&self) -> Result<AuditVerifyResult, AuditError> {
+    pub async fn export_jsonl(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<(String, u64, Option<i64>, bool), AuditError> {
         self.flush().await?;
+        if limit == 0 {
+            return Ok((String::new(), 0, None, false));
+        }
+        let capped_limit = limit.clamp(1, MAX_AUDIT_EXPORT_LIMIT);
         let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || verify_chain_sync(&db_path))
+        tokio::task::spawn_blocking(move || export_jsonl_sync(&db_path, after_seq, capped_limit))
             .await
             .map_err(|e| AuditError::Join(e.to_string()))?
+    }
+
+    pub async fn verify_chain(&self) -> Result<AuditVerifyResult, AuditError> {
+        self.verify_chain_with_tip(None).await
+    }
+
+    pub async fn verify_chain_with_tip(
+        &self,
+        expected_tip: Option<(i64, String)>,
+    ) -> Result<AuditVerifyResult, AuditError> {
+        self.flush().await?;
+        let db_path = self.db_path.clone();
+        let hmac_key = self.hmac_key.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_chain_sync(&db_path, hmac_key.as_deref(), expected_tip.as_ref())
+        })
+        .await
+        .map_err(|e| AuditError::Join(e.to_string()))?
     }
 }
 
@@ -355,7 +559,120 @@ fn read_tail_sync(db_path: &Path, limit: i64) -> Result<Vec<AuditEntryView>, Aud
     res
 }
 
-fn verify_chain_sync(db_path: &Path) -> Result<AuditVerifyResult, AuditError> {
+fn export_jsonl_sync(
+    db_path: &Path,
+    after_seq: i64,
+    limit: usize,
+) -> Result<(String, u64, Option<i64>, bool), AuditError> {
+    let conn = open_read_only(db_path)?;
+    conn.execute_batch("BEGIN DEFERRED")?;
+    let res = (|| -> Result<(String, u64, Option<i64>, bool), AuditError> {
+        let mut stmt = conn.prepare(
+            "SELECT seq, timestamp_ms, agent_id, actor_uid, event_type, payload_json, prev_hash, entry_hash
+             FROM audit_events
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let fetch_limit = (limit as i64).saturating_add(1);
+        let mut rows = stmt.query(params![after_seq, fetch_limit])?;
+        let mut out = String::new();
+        let mut count = 0u64;
+        let mut last_seq: Option<i64> = None;
+        let mut truncated = false;
+
+        while let Some(row) = rows.next()? {
+            if count as usize >= limit {
+                truncated = true;
+                break;
+            }
+            let seq: i64 = row.get(0)?;
+            let timestamp_ms: i64 = row.get(1)?;
+            let agent_id_opt: Option<String> = row.get(2)?;
+            let actor_uid: u32 = row.get(3)?;
+            let event_type: String = row.get(4)?;
+            let payload_json: String = row.get(5)?;
+            let prev_hash: String = row.get(6)?;
+            let entry_hash: String = row.get(7)?;
+            let agent_id = agent_id_opt
+                .as_deref()
+                .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                .map(AgentId);
+            let payload = serde_json::from_str::<serde_json::Value>(&payload_json)
+                .unwrap_or(serde_json::Value::String(payload_json));
+            let view = AuditEntryView {
+                seq,
+                timestamp_ms,
+                agent_id,
+                actor_uid,
+                event_type,
+                payload,
+                prev_hash,
+                entry_hash,
+            };
+            let line = serde_json::to_string(&view)?;
+            let extra = line.len() + usize::from(!out.is_empty());
+            if out.len().saturating_add(extra) > MAX_AUDIT_EXPORT_BYTES {
+                truncated = true;
+                break;
+            }
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&line);
+            count += 1;
+            last_seq = Some(seq);
+        }
+
+        Ok((out, count, last_seq, truncated))
+    })();
+    let _ = conn.execute_batch("COMMIT");
+    res
+}
+
+fn val_i64(row: &rusqlite::Row<'_>, idx: usize, col: &str) -> Result<i64, String> {
+    match row.get_ref(idx).map_err(|e| format!("{col}: {e}"))? {
+        ValueRef::Integer(v) => Ok(v),
+        other => Err(format!(
+            "column '{col}' expected INTEGER, found {:?}",
+            other.data_type()
+        )),
+    }
+}
+
+fn val_text<'a>(row: &'a rusqlite::Row<'a>, idx: usize, col: &str) -> Result<&'a str, String> {
+    match row.get_ref(idx).map_err(|e| format!("{col}: {e}"))? {
+        ValueRef::Text(b) => std::str::from_utf8(b)
+            .map_err(|e| format!("column '{col}' contains invalid UTF-8: {e}")),
+        other => Err(format!(
+            "column '{col}' expected TEXT, found {:?}",
+            other.data_type()
+        )),
+    }
+}
+
+fn val_opt_text<'a>(
+    row: &'a rusqlite::Row<'a>,
+    idx: usize,
+    col: &str,
+) -> Result<Option<&'a str>, String> {
+    match row.get_ref(idx).map_err(|e| format!("{col}: {e}"))? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Text(b) => std::str::from_utf8(b)
+            .map(Some)
+            .map_err(|e| format!("column '{col}' contains invalid UTF-8: {e}")),
+        other => Err(format!(
+            "column '{col}' expected TEXT or NULL, found {:?}",
+            other.data_type()
+        )),
+    }
+}
+
+fn verify_chain_sync(
+    db_path: &Path,
+    hmac_key: Option<&[u8]>,
+    expected_tip: Option<&(i64, String)>,
+) -> Result<AuditVerifyResult, AuditError> {
     let conn = open_read_only(db_path)?;
     conn.execute_batch("BEGIN DEFERRED")?;
     let res = (|| -> Result<AuditVerifyResult, AuditError> {
@@ -368,17 +685,109 @@ fn verify_chain_sync(db_path: &Path) -> Result<AuditVerifyResult, AuditError> {
         let mut expected_seq: i64 = 1;
         let mut expected_prev = GENESIS_HASH.to_string();
         let mut checked: u64 = 0;
+        let mut seq_hashes: HashMap<i64, String> = HashMap::new();
 
         while let Some(row) = rows.next()? {
-            let seq: i64 = row.get(0)?;
-            let timestamp_ms: i64 = row.get(1)?;
-            let agent_id_opt: Option<String> = row.get(2)?;
-            let actor_uid: u32 = row.get(3)?;
-            let event_type: String = row.get(4)?;
-            let payload_json: String = row.get(5)?;
-            let prev_hash: String = row.get(6)?;
-            let entry_hash: String = row.get(7)?;
             checked += 1;
+            let seq = match val_i64(row, 0, "seq") {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(expected_seq),
+                        reason: Some(reason),
+                    });
+                }
+            };
+            let timestamp_ms = match val_i64(row, 1, "timestamp_ms") {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(seq),
+                        reason: Some(reason),
+                    });
+                }
+            };
+            let agent_id_opt = match val_opt_text(row, 2, "agent_id") {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(seq),
+                        reason: Some(reason),
+                    });
+                }
+            };
+            let actor_uid_i64 = match val_i64(row, 3, "actor_uid") {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(seq),
+                        reason: Some(reason),
+                    });
+                }
+            };
+            let actor_uid = match u32::try_from(actor_uid_i64) {
+                Ok(v) => v,
+                Err(_) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(seq),
+                        reason: Some(format!("actor_uid out of u32 range: {actor_uid_i64}")),
+                    });
+                }
+            };
+            let event_type = match val_text(row, 4, "event_type") {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(seq),
+                        reason: Some(reason),
+                    });
+                }
+            };
+            let payload_json = match val_text(row, 5, "payload_json") {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(seq),
+                        reason: Some(reason),
+                    });
+                }
+            };
+            let prev_hash = match val_text(row, 6, "prev_hash") {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(seq),
+                        reason: Some(reason),
+                    });
+                }
+            };
+            let entry_hash = match val_text(row, 7, "entry_hash") {
+                Ok(v) => v,
+                Err(reason) => {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(seq),
+                        reason: Some(reason),
+                    });
+                }
+            };
 
             if seq != expected_seq {
                 return Ok(AuditVerifyResult {
@@ -388,7 +797,7 @@ fn verify_chain_sync(db_path: &Path) -> Result<AuditVerifyResult, AuditError> {
                     reason: Some(format!("expected seq {expected_seq}, found {seq}")),
                 });
             }
-            if let Err(e) = serde_json::from_str::<serde_json::Value>(&payload_json) {
+            if let Err(e) = serde_json::from_str::<serde_json::Value>(payload_json) {
                 return Ok(AuditVerifyResult {
                     valid: false,
                     checked_entries: checked,
@@ -405,13 +814,13 @@ fn verify_chain_sync(db_path: &Path) -> Result<AuditVerifyResult, AuditError> {
                 });
             }
             let computed = compute_entry_hash(
-                &prev_hash,
+                prev_hash,
                 seq,
                 timestamp_ms,
-                agent_id_opt.as_deref(),
+                agent_id_opt,
                 actor_uid,
-                &event_type,
-                &payload_json,
+                event_type,
+                payload_json,
             );
             if entry_hash != computed {
                 return Ok(AuditVerifyResult {
@@ -422,8 +831,183 @@ fn verify_chain_sync(db_path: &Path) -> Result<AuditVerifyResult, AuditError> {
                 });
             }
 
+            seq_hashes.insert(seq, entry_hash.to_string());
             expected_seq += 1;
-            expected_prev = entry_hash;
+            expected_prev = entry_hash.to_string();
+        }
+        drop(rows);
+        drop(stmt);
+
+        let tip_seq = expected_seq - 1;
+        let tip_hash = expected_prev;
+
+        // Verify audit_checkpoints table if it exists (dynamic ValueRef guard per N3).
+        let has_checkpoints: bool = conn
+            .query_row(
+                "SELECT count(*) > 0 FROM sqlite_master WHERE type = 'table' AND name = 'audit_checkpoints'",
+                [],
+                |r| r.get(0),
+            )?;
+        if has_checkpoints {
+            let mut cp_stmt = conn.prepare(
+                "SELECT checkpoint_id, created_at_ms, last_seq, tip_hash, anchor_alg, anchor_hex
+                 FROM audit_checkpoints
+                 ORDER BY checkpoint_id ASC",
+            )?;
+            let mut cp_rows = cp_stmt.query([])?;
+            while let Some(row) = cp_rows.next()? {
+                let cp_id = match val_i64(row, 0, "checkpoint_id") {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        return Ok(AuditVerifyResult {
+                            valid: false,
+                            checked_entries: checked,
+                            first_corrupt_seq: Some(tip_seq),
+                            reason: Some(format!("audit_checkpoints tamper: {reason}")),
+                        });
+                    }
+                };
+                if let Err(reason) = val_i64(row, 1, "created_at_ms") {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(tip_seq),
+                        reason: Some(format!("checkpoint {cp_id} tamper: {reason}")),
+                    });
+                }
+                let cp_last_seq = match val_i64(row, 2, "last_seq") {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        return Ok(AuditVerifyResult {
+                            valid: false,
+                            checked_entries: checked,
+                            first_corrupt_seq: Some(tip_seq),
+                            reason: Some(format!("checkpoint {cp_id} tamper: {reason}")),
+                        });
+                    }
+                };
+                let cp_tip_hash = match val_text(row, 3, "tip_hash") {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        return Ok(AuditVerifyResult {
+                            valid: false,
+                            checked_entries: checked,
+                            first_corrupt_seq: Some(cp_last_seq),
+                            reason: Some(format!("checkpoint {cp_id} tamper: {reason}")),
+                        });
+                    }
+                };
+                let cp_alg = match val_text(row, 4, "anchor_alg") {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        return Ok(AuditVerifyResult {
+                            valid: false,
+                            checked_entries: checked,
+                            first_corrupt_seq: Some(cp_last_seq),
+                            reason: Some(format!("checkpoint {cp_id} tamper: {reason}")),
+                        });
+                    }
+                };
+                let cp_anchor = match val_text(row, 5, "anchor_hex") {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        return Ok(AuditVerifyResult {
+                            valid: false,
+                            checked_entries: checked,
+                            first_corrupt_seq: Some(cp_last_seq),
+                            reason: Some(format!("checkpoint {cp_id} tamper: {reason}")),
+                        });
+                    }
+                };
+
+                // Ensure anchored tip matches event chain history.
+                let tip_matches = if cp_last_seq == 0 {
+                    cp_tip_hash == GENESIS_HASH
+                } else {
+                    seq_hashes.get(&cp_last_seq).map(String::as_str) == Some(cp_tip_hash)
+                };
+                if !tip_matches {
+                    return Ok(AuditVerifyResult {
+                        valid: false,
+                        checked_entries: checked,
+                        first_corrupt_seq: Some(cp_last_seq),
+                        reason: Some(format!(
+                            "checkpoint {cp_id} tip_hash mismatch at seq {cp_last_seq}"
+                        )),
+                    });
+                }
+
+                match cp_alg {
+                    "hmac-sha256" => {
+                        let Some(key) = hmac_key else {
+                            return Ok(AuditVerifyResult {
+                                valid: false,
+                                checked_entries: checked,
+                                first_corrupt_seq: Some(cp_last_seq),
+                                reason: Some(format!(
+                                    "checkpoint {cp_id} uses hmac-sha256 but no HMAC key is loaded"
+                                )),
+                            });
+                        };
+                        let (_, expected) =
+                            compute_checkpoint_anchor(cp_last_seq, cp_tip_hash, Some(key));
+                        if !ct_eq_str(cp_anchor, &expected) {
+                            return Ok(AuditVerifyResult {
+                                valid: false,
+                                checked_entries: checked,
+                                first_corrupt_seq: Some(cp_last_seq),
+                                reason: Some(format!("checkpoint {cp_id} HMAC mismatch")),
+                            });
+                        }
+                    }
+                    "sha256" => {
+                        if hmac_key.is_some() {
+                            return Ok(AuditVerifyResult {
+                                valid: false,
+                                checked_entries: checked,
+                                first_corrupt_seq: Some(cp_last_seq),
+                                reason: Some(format!(
+                                    "checkpoint {cp_id} downgrade to sha256 while HMAC key is loaded"
+                                )),
+                            });
+                        }
+                        let (_, expected) =
+                            compute_checkpoint_anchor(cp_last_seq, cp_tip_hash, None);
+                        if !ct_eq_str(cp_anchor, &expected) {
+                            return Ok(AuditVerifyResult {
+                                valid: false,
+                                checked_entries: checked,
+                                first_corrupt_seq: Some(cp_last_seq),
+                                reason: Some(format!("checkpoint {cp_id} sha256 anchor mismatch")),
+                            });
+                        }
+                    }
+                    other => {
+                        return Ok(AuditVerifyResult {
+                            valid: false,
+                            checked_entries: checked,
+                            first_corrupt_seq: Some(cp_last_seq),
+                            reason: Some(format!(
+                                "checkpoint {cp_id} invalid anchor_alg '{other}'"
+                            )),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Optional out-of-band expected tip verification.
+        if let Some((exp_seq, exp_hash)) = expected_tip {
+            if tip_seq != *exp_seq || tip_hash != *exp_hash {
+                return Ok(AuditVerifyResult {
+                    valid: false,
+                    checked_entries: checked,
+                    first_corrupt_seq: Some(*exp_seq),
+                    reason: Some(format!(
+                        "expected tip ({exp_seq}, {exp_hash}) does not match actual tip ({tip_seq}, {tip_hash})"
+                    )),
+                });
+            }
         }
 
         Ok(AuditVerifyResult {
@@ -440,6 +1024,7 @@ fn verify_chain_sync(db_path: &Path) -> Result<AuditVerifyResult, AuditError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     fn mk_entry(event_type: &str, payload: serde_json::Value, ts: i64) -> AuditEntry {
@@ -450,6 +1035,29 @@ mod tests {
             event_type: event_type.to_string(),
             payload,
         }
+    }
+
+    #[test]
+    fn hmac_sha256_matches_rfc4231_test_vectors() {
+        // Test Case 1
+        let k1 = [0x0bu8; 20];
+        let d1 = b"Hi There";
+        assert_eq!(
+            hmac_sha256_hex(&k1, d1),
+            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+        );
+        // Test Case 2 (Jefe)
+        assert_eq!(
+            hmac_sha256_hex(b"Jefe", b"what do ya want for nothing?"),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // Test Case 6 (key > 64-byte block size)
+        let k6 = [0xaau8; 131];
+        let d6 = b"Test Using Larger Than Block-Size Key - Hash Key First";
+        assert_eq!(
+            hmac_sha256_hex(&k6, d6),
+            "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
+        );
     }
 
     #[tokio::test]
@@ -494,7 +1102,6 @@ mod tests {
             actor.shutdown().await.unwrap();
         }
 
-        // Re-open and continue chain seamlessly.
         let actor2 = tokio::task::spawn_blocking({
             let db = db.clone();
             move || AuditActor::open(&db)
@@ -514,7 +1121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn detects_payload_tamper_malformed_json_and_seq_gap() {
+    async fn detects_payload_tamper_malformed_json_seq_gap_and_type_tamper() {
         let dir = TempDir::new().unwrap();
         let db = dir.path().join("audit.db");
 
@@ -533,6 +1140,19 @@ mod tests {
                 .unwrap();
         }
         assert!(actor.verify_chain().await.unwrap().valid);
+
+        // N3 dynamic type tamper in audit_events (BLOB instead of TEXT) returns valid: false.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE audit_events SET payload_json = X'deadbeef' WHERE seq = 3",
+                [],
+            )
+            .unwrap();
+        }
+        let v_type = actor.verify_chain().await.unwrap();
+        assert!(!v_type.valid);
+        assert_eq!(v_type.first_corrupt_seq, Some(3));
 
         // Tamper payload_json on seq 2 (valid JSON, wrong hash).
         {
@@ -571,6 +1191,113 @@ mod tests {
         assert_eq!(v_gap.first_corrupt_seq, Some(2));
 
         actor.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_hmac_downgrade_missing_key_type_tamper_and_export() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("audit.db");
+        let key_path = dir.path().join("hmac.key");
+        std::fs::write(&key_path, b"super-secret-hmac-key-32bytes!!!").unwrap();
+        std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let cp = {
+            let db_c = db.clone();
+            let kp = key_path.clone();
+            let actor = tokio::task::spawn_blocking(move || {
+                AuditActor::open_with_hmac_key(&db_c, Some(&kp))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+
+            actor
+                .log_critical(mk_entry("E1", serde_json::json!({"a": 1}), 100))
+                .await
+                .unwrap();
+            let cp = actor.checkpoint(200).await.unwrap();
+            assert_eq!(cp.anchor_alg, "hmac-sha256");
+            assert_eq!(cp.last_seq, 1);
+
+            assert!(actor.verify_chain().await.unwrap().valid);
+            assert!(
+                actor
+                    .verify_chain_with_tip(Some((cp.last_seq, cp.tip_hash.clone())))
+                    .await
+                    .unwrap()
+                    .valid
+            );
+            assert!(
+                !actor
+                    .verify_chain_with_tip(Some((cp.last_seq, "deadbeef".into())))
+                    .await
+                    .unwrap()
+                    .valid
+            );
+
+            // Export JSONL
+            let (empty, count0, last0, trunc0) = actor.export_jsonl(0, 0).await.unwrap();
+            assert!(empty.is_empty());
+            assert_eq!(count0, 0);
+            assert_eq!(last0, None);
+            assert!(!trunc0);
+
+            let (jsonl, count, last, trunc) = actor.export_jsonl(0, 10).await.unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(last, Some(1));
+            assert!(!trunc);
+            let parsed: AuditEntryView = serde_json::from_str(&jsonl).unwrap();
+            assert_eq!(parsed.seq, 1);
+
+            actor.shutdown().await.unwrap();
+            cp
+        };
+
+        // Reopen WITHOUT key -> must fail closed on hmac-sha256 checkpoint.
+        {
+            let db_c = db.clone();
+            let actor_nokey = tokio::task::spawn_blocking(move || AuditActor::open(&db_c))
+                .await
+                .unwrap()
+                .unwrap();
+            let v = actor_nokey.verify_chain().await.unwrap();
+            assert!(!v.valid);
+            assert_eq!(v.first_corrupt_seq, Some(cp.last_seq));
+            actor_nokey.shutdown().await.unwrap();
+        }
+
+        // Insert downgraded 'sha256' checkpoint and reopen WITH key -> must fail closed.
+        {
+            let conn = Connection::open(&db).unwrap();
+            let (_, sha_hex) = compute_checkpoint_anchor(cp.last_seq, &cp.tip_hash, None);
+            conn.execute(
+                "INSERT INTO audit_checkpoints (created_at_ms, last_seq, tip_hash, anchor_alg, anchor_hex)
+                 VALUES (300, ?1, ?2, 'sha256', ?3)",
+                params![cp.last_seq, cp.tip_hash, sha_hex],
+            )
+            .unwrap();
+        }
+        {
+            let db_c = db.clone();
+            let kp = key_path.clone();
+            let actor_key = tokio::task::spawn_blocking(move || {
+                AuditActor::open_with_hmac_key(&db_c, Some(&kp))
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(!actor_key.verify_chain().await.unwrap().valid);
+
+            // N3 dynamic type tamper on audit_checkpoints returns valid: false.
+            let conn = Connection::open(&db).unwrap();
+            conn.execute(
+                "UPDATE audit_checkpoints SET anchor_hex = X'abcd' WHERE checkpoint_id = 1",
+                [],
+            )
+            .unwrap();
+            assert!(!actor_key.verify_chain().await.unwrap().valid);
+            actor_key.shutdown().await.unwrap();
+        }
     }
 
     #[test]

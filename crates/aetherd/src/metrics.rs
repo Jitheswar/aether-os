@@ -1,0 +1,139 @@
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use aether_proto::{LatencyStats, MetricsSnapshot};
+
+#[derive(Default)]
+pub struct LatencyRecorder {
+    count: AtomicU64,
+    sum_ms: AtomicU64,
+    max_ms: AtomicU64,
+}
+
+impl LatencyRecorder {
+    pub fn record_ms(&self, ms: u64) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_ms.fetch_add(ms, Ordering::Relaxed);
+        self.max_ms.fetch_max(ms, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> LatencyStats {
+        LatencyStats {
+            count: self.count.load(Ordering::Relaxed),
+            sum_ms: self.sum_ms.load(Ordering::Relaxed),
+            max_ms: self.max_ms.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub struct Metrics {
+    pub syscalls_total: AtomicU64,
+    pub syscall_errors_total: AtomicU64,
+    pub active_connections: AtomicU64,
+    pub active_turns: AtomicU64,
+    pub turns_completed: AtomicU64,
+    pub turns_preempted: AtomicU64,
+    pub turns_cancelled: AtomicU64,
+    pub tools_executed: AtomicU64,
+    pub sandbox_denials: AtomicU64,
+    pub net_requests_total: AtomicU64,
+    pub net_denials_total: AtomicU64,
+    pub delegations_total: AtomicU64,
+    pub inference_retries_total: Arc<AtomicU64>,
+    pub inference_latency: LatencyRecorder,
+    pub exec_latency: LatencyRecorder,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Metrics {
+    pub fn new() -> Self {
+        Self {
+            syscalls_total: AtomicU64::new(0),
+            syscall_errors_total: AtomicU64::new(0),
+            active_connections: AtomicU64::new(0),
+            active_turns: AtomicU64::new(0),
+            turns_completed: AtomicU64::new(0),
+            turns_preempted: AtomicU64::new(0),
+            turns_cancelled: AtomicU64::new(0),
+            tools_executed: AtomicU64::new(0),
+            sandbox_denials: AtomicU64::new(0),
+            net_requests_total: AtomicU64::new(0),
+            net_denials_total: AtomicU64::new(0),
+            delegations_total: AtomicU64::new(0),
+            inference_retries_total: Arc::new(AtomicU64::new(0)),
+            inference_latency: LatencyRecorder::default(),
+            exec_latency: LatencyRecorder::default(),
+        }
+    }
+
+    pub fn snapshot(
+        &self,
+        start_instant: Instant,
+        agent_count: u64,
+        active_agent_count: u64,
+        state_db_path: &Path,
+        audit_db_path: &Path,
+        semfs_db_path: &Path,
+    ) -> MetricsSnapshot {
+        MetricsSnapshot {
+            uptime_ms: start_instant.elapsed().as_millis() as u64,
+            agent_count,
+            active_agent_count,
+            syscalls_total: self.syscalls_total.load(Ordering::Relaxed),
+            syscall_errors_total: self.syscall_errors_total.load(Ordering::Relaxed),
+            active_connections: self.active_connections.load(Ordering::Relaxed),
+            active_turns: self.active_turns.load(Ordering::Relaxed),
+            turns_completed: self.turns_completed.load(Ordering::Relaxed),
+            turns_preempted: self.turns_preempted.load(Ordering::Relaxed),
+            turns_cancelled: self.turns_cancelled.load(Ordering::Relaxed),
+            tools_executed: self.tools_executed.load(Ordering::Relaxed),
+            sandbox_denials: self.sandbox_denials.load(Ordering::Relaxed),
+            net_requests_total: self.net_requests_total.load(Ordering::Relaxed),
+            net_denials_total: self.net_denials_total.load(Ordering::Relaxed),
+            delegations_total: self.delegations_total.load(Ordering::Relaxed),
+            inference_retries_total: self.inference_retries_total.load(Ordering::Relaxed),
+            inference_latency: self.inference_latency.snapshot(),
+            exec_latency: self.exec_latency.snapshot(),
+            state_db_bytes: db_file_size_bytes(state_db_path),
+            audit_db_bytes: db_file_size_bytes(audit_db_path),
+            semfs_db_bytes: db_file_size_bytes(semfs_db_path),
+        }
+    }
+}
+
+pub fn db_file_size_bytes(path: &Path) -> u64 {
+    let mut total = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let base = path.as_os_str().to_string_lossy();
+    for suffix in ["-wal", "-shm"] {
+        total = total.saturating_add(
+            std::fs::metadata(format!("{base}{suffix}"))
+                .map(|m| m.len())
+                .unwrap_or(0),
+        );
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_recorder_tracks_count_sum_and_max() {
+        let rec = LatencyRecorder::default();
+        rec.record_ms(10);
+        rec.record_ms(50);
+        rec.record_ms(20);
+        let snap = rec.snapshot();
+        assert_eq!(snap.count, 3);
+        assert_eq!(snap.sum_ms, 80);
+        assert_eq!(snap.max_ms, 50);
+    }
+}

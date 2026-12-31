@@ -1,8 +1,10 @@
-use std::collections::{HashSet, VecDeque};
-use std::fs;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -12,20 +14,25 @@ use aether_kernel::infer::{
 };
 use aether_kernel::sched::TurnGate;
 use aether_kernel::vcm::{
-    estimate_page_tokens, truncate_to_tokens, HistoryPageOptions, VcmPage, PRIORITY_SEMFS_RECALL,
+    truncate_to_tokens_with_milli, HistoryPageOptions, PreparedVcmAppend, PRIORITY_SEMFS_RECALL,
 };
 use aether_kernel::{Kernel, KernelError, KillAgentResult, SpawnAgentParams};
 use aether_proto::{
-    read_frame, write_frame, AgentId, AgentState, AskOutcome, CapId, CapabilityRecord,
-    CapabilityScope, DaemonStatus, ErrorCode, MessageRole, ProtocolError, RequestEnvelope,
-    ResponseEnvelope, ResponsePayload, SyscallRequest, SyscallResponse,
+    read_frame, write_frame, AgentId, AgentRole, AgentState, AskOutcome, BackupFileEntry,
+    BackupManifest, CapId, CapabilityRecord, CapabilityScope, DaemonStatus, ErrorCode,
+    HealthReport, HttpMethod, MessageRole, ProtocolError, RawRequestHeader, ResponseEnvelope,
+    ResponsePayload, SandboxCapabilities, SyscallRequest, SyscallResponse,
 };
 use aether_sandbox::bwrap::{run_sandboxed, BwrapSpec};
 use aether_sandbox::openat2::{
     open_dir_path_nosymlink, read_confined_file, write_confined_file, UDS_MAX_FILE_BYTES,
 };
-use aether_sandbox::SandboxError;
+use aether_sandbox::{
+    probe_sandbox_capabilities, CgroupMode, ResourceLimits, SandboxError, SeccompMode,
+};
+use reqwest::Client;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
@@ -34,10 +41,16 @@ use uuid::Uuid;
 
 use crate::audit::{AuditActor, AuditEntry, AuditError};
 use crate::lock::{InstanceLock, LockError};
+use crate::metrics::Metrics;
+use crate::migrations::STATE_SCHEMA_VERSION;
+use crate::net::{
+    build_net_client, execute_http_fetch, normalize_url_for_cap, DEFAULT_NET_TIMEOUT_MS,
+    MAX_NET_TIMEOUT_MS, NET_OP_PERMITS,
+};
 use crate::openai::OpenAiCompatProvider;
 use crate::semfs::{SemFsError, SemFsStore};
 use crate::state::StateStore;
-use crate::{now_ms, DaemonConfig, FileCassetteStore, ProviderConfig};
+use crate::{now_ms as wall_now_ms, DaemonConfig, FileCassetteStore, ProviderConfig};
 
 pub const MAX_CONNECTIONS: usize = 64;
 pub const MAX_SUN_PATH_BYTES: usize = 107;
@@ -45,11 +58,72 @@ pub const FRAME_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub const HEAVY_OP_PERMITS: usize = 4;
 pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_MAX_STEPS: u32 = 8;
+pub const MAX_DELEGATE_STEPS: u32 = 16;
 pub const DEFAULT_RECALL_K: usize = 5;
 pub const DEFAULT_SEMFS_TOP_K: usize = 10;
 pub const DEFAULT_MAX_CONTEXT_TOKENS: u32 = 8192;
 pub const DEFAULT_PRIORITY: u8 = 100;
 pub const DEFAULT_TTL_SECS: u64 = 3600;
+pub const MAX_SUBSCRIBE_WAIT_MS: u64 = 25_000;
+const CLOCK_ROLLBACK_THRESHOLD_MS: i64 = 1000;
+const MIN_CALIBRATION_PROMPT_CHARS: usize = 200;
+
+/// Lock-free monotonic clock preventing wall-clock rollbacks from reviving expired capabilities
+/// while advancing active capability TTLs at 1x real elapsed time during a rollback.
+pub struct MonotonicClock {
+    boot_instant: Instant,
+    boot_effective_ms: i64,
+    watermark_ms: AtomicI64,
+    in_rollback: AtomicBool,
+    ever_rolled_back: AtomicBool,
+}
+
+impl MonotonicClock {
+    pub fn new(boot_wall_ms: i64, persisted_last_seen_ms: Option<i64>) -> Self {
+        let persisted = persisted_last_seen_ms.unwrap_or(0);
+        let boot_effective_ms = boot_wall_ms.max(persisted);
+        let rolled_back_at_boot =
+            persisted > 0 && boot_wall_ms.saturating_add(CLOCK_ROLLBACK_THRESHOLD_MS) < persisted;
+        Self {
+            boot_instant: Instant::now(),
+            boot_effective_ms,
+            watermark_ms: AtomicI64::new(boot_effective_ms),
+            in_rollback: AtomicBool::new(rolled_back_at_boot),
+            ever_rolled_back: AtomicBool::new(rolled_back_at_boot),
+        }
+    }
+
+    /// Reads the monotonic timestamp and returns `(effective_ms, entered_new_rollback_episode)`.
+    pub fn now_with_wall(&self, wall_ms: i64) -> (i64, bool) {
+        let elapsed_ms = self.boot_instant.elapsed().as_millis() as i64;
+        let floor = self.boot_effective_ms.saturating_add(elapsed_ms);
+        let prev_wm = self.watermark_ms.load(Ordering::Relaxed);
+        let effective = wall_ms.max(floor).max(prev_wm);
+        self.watermark_ms.fetch_max(effective, Ordering::Relaxed);
+
+        let rolled = wall_ms.saturating_add(CLOCK_ROLLBACK_THRESHOLD_MS) < effective;
+        if rolled {
+            self.ever_rolled_back.store(true, Ordering::Relaxed);
+            let was = self.in_rollback.swap(true, Ordering::Relaxed);
+            (effective, !was)
+        } else {
+            self.in_rollback.store(false, Ordering::Relaxed);
+            (effective, false)
+        }
+    }
+
+    pub fn now_ms(&self) -> (i64, bool) {
+        self.now_with_wall(wall_now_ms())
+    }
+
+    pub fn current_watermark_ms(&self) -> i64 {
+        self.now_ms().0
+    }
+
+    pub fn clock_rollback_detected(&self) -> bool {
+        self.ever_rolled_back.load(Ordering::Relaxed)
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -57,6 +131,8 @@ pub enum DaemonError {
     InvalidSocketPath(String),
     #[error("directory permission error: {0}")]
     PermissionError(String),
+    #[error("invalid sandbox configuration: {0}")]
+    InvalidConfig(String),
     #[error("instance lock error: {0}")]
     Lock(#[from] LockError),
     #[error("audit error: {0}")]
@@ -109,16 +185,58 @@ struct DaemonCtx {
     kernel: Arc<Mutex<Kernel>>,
     mutation_lock: Arc<tokio::sync::Mutex<()>>,
     state: StateStore,
+    state_dir: PathBuf,
     audit: AuditActor,
     semfs: SemFsStore,
     provider: Arc<dyn InferenceProvider>,
     provider_model: String,
     turn_gate: TurnGate,
     heavy_ops: Arc<Semaphore>,
+    net_ops: Arc<Semaphore>,
+    net_client: Client,
+    allow_loopback_net_for_tests: bool,
     bwrap_bin: PathBuf,
+    systemd_run_bin: PathBuf,
+    seccomp_mode: SeccompMode,
+    effective_cgroup_mode: CgroupMode,
+    resource_limits: ResourceLimits,
+    sandbox_caps: SandboxCapabilities,
+    clock: Arc<MonotonicClock>,
+    metrics: Arc<Metrics>,
     start_instant: Instant,
     daemon_uid: u32,
     shutdown: CancellationToken,
+}
+
+fn read_now_ms(ctx: &DaemonCtx, actor_uid: u32) -> i64 {
+    let (ts, entered_rollback) = ctx.clock.now_ms();
+    if entered_rollback {
+        let audit = ctx.audit.clone();
+        let wall = wall_now_ms();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = audit
+                    .log_critical(AuditEntry {
+                        timestamp_ms: ts,
+                        agent_id: None,
+                        actor_uid,
+                        event_type: "ClockRollbackDetected".to_string(),
+                        payload: json!({ "wall_ms": wall, "effective_ms": ts }),
+                    })
+                    .await;
+            });
+        }
+    }
+    ts
+}
+
+fn persist_clock_bg(ctx: &DaemonCtx, ts: i64) {
+    let st = ctx.state.clone();
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        handle.spawn_blocking(move || {
+            let _ = st.save_last_seen_ms(ts);
+        });
+    }
 }
 
 /// RAII guard that unconditionally clears Zone 2 and restores an agent from
@@ -126,15 +244,22 @@ struct DaemonCtx {
 struct TurnGuard {
     kernel: Arc<Mutex<Kernel>>,
     state: StateStore,
+    clock: Arc<MonotonicClock>,
     agent_id: AgentId,
     armed: bool,
 }
 
 impl TurnGuard {
-    fn new(kernel: Arc<Mutex<Kernel>>, state: StateStore, agent_id: AgentId) -> Self {
+    fn new(
+        kernel: Arc<Mutex<Kernel>>,
+        state: StateStore,
+        clock: Arc<MonotonicClock>,
+        agent_id: AgentId,
+    ) -> Self {
         Self {
             kernel,
             state,
+            clock,
             agent_id,
             armed: true,
         }
@@ -150,7 +275,7 @@ impl Drop for TurnGuard {
         if !self.armed {
             return;
         }
-        let now = now_ms();
+        let now = self.clock.now_ms().0;
         let transitioned = if let Ok(mut k) = self.kernel.lock() {
             k.clear_ephemeral(self.agent_id);
             let st = k.get_agent(self.agent_id).map(|a| a.state);
@@ -175,14 +300,40 @@ impl Drop for TurnGuard {
     }
 }
 
+/// N2: Validates directory ownership/mode strictly without following symlinks
+/// via `symlink_metadata` + `open_dir_path_nosymlink` + `fstat`.
 fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError> {
-    if !path.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(DaemonError::PermissionError(format!(
+                    "directory path must not be a symlink: {}",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(DaemonError::PermissionError(format!(
+                    "path is not a directory: {}",
+                    path.display()
+                )));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+        }
+        Err(e) => return Err(DaemonError::Io(e)),
     }
-    let meta = fs::metadata(path)?;
+
+    let dir_file = fs::File::from(open_dir_path_nosymlink(path).map_err(|e| {
+        DaemonError::PermissionError(format!(
+            "directory {} failed nosymlink validation: {e}",
+            path.display()
+        ))
+    })?);
+    let meta = dir_file.metadata()?;
     if !meta.is_dir() {
         return Err(DaemonError::PermissionError(format!(
             "path is not a directory: {}",
@@ -208,6 +359,7 @@ fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError> {
 
 fn build_provider(
     cfg: ProviderConfig,
+    retries_counter: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<(Arc<dyn InferenceProvider>, String), DaemonError> {
     match cfg {
         ProviderConfig::Deterministic => Ok((
@@ -219,12 +371,13 @@ fn build_provider(
             api_key,
             model,
         } => {
-            let p = OpenAiCompatProvider::new(base_url, api_key, model)?;
+            let p = OpenAiCompatProvider::new(base_url, api_key, model)?
+                .with_retries_counter(retries_counter);
             let m = p.model().to_string();
             Ok((Arc::new(p), m))
         }
         ProviderConfig::Cassette { dir, mode, inner } => {
-            let (inner_p, model) = build_provider(*inner)?;
+            let (inner_p, model) = build_provider(*inner, retries_counter)?;
             let store = FileCassetteStore::new(dir)?;
             Ok((
                 Arc::new(CassetteProvider::new(inner_p, Arc::new(store), mode)),
@@ -234,15 +387,14 @@ fn build_provider(
     }
 }
 
-/// Starts `aetherd`: acquires lock(s), opens and reconciles databases, binds `0o600` UDS,
-/// and spawns the accept loop returning a [`DaemonHandle`].
+/// Starts `aetherd`: validates config, acquires lock(s), probes sandbox, opens and reconciles
+/// databases, binds `0o600` UDS, and spawns the accept loop returning a [`DaemonHandle`].
 pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
-    let sock_bytes = config.socket_path.as_os_str().as_bytes().len();
-    if sock_bytes == 0 || sock_bytes > MAX_SUN_PATH_BYTES {
-        return Err(DaemonError::InvalidSocketPath(format!(
-            "socket path byte length {sock_bytes} must be within 1..={MAX_SUN_PATH_BYTES}"
-        )));
-    }
+    config
+        .resource_limits
+        .validate()
+        .map_err(|e| DaemonError::InvalidConfig(e.to_string()))?;
+
     let socket_parent = config
         .socket_path
         .parent()
@@ -263,9 +415,16 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         ensure_dir_0700(&socket_parent, euid)?;
     }
 
+    // N2: Canonicalize socket parent BEFORE checking sun_path byte length <= 107.
     let state_dir = fs::canonicalize(&config.state_dir)?;
     let canon_sock_parent = fs::canonicalize(&socket_parent)?;
     let socket_path = canon_sock_parent.join(&socket_file_name);
+    let sock_bytes = socket_path.as_os_str().as_bytes().len();
+    if sock_bytes == 0 || sock_bytes > MAX_SUN_PATH_BYTES {
+        return Err(DaemonError::InvalidSocketPath(format!(
+            "canonical socket path byte length {sock_bytes} must be within 1..={MAX_SUN_PATH_BYTES}"
+        )));
+    }
 
     let mut protected_paths = vec![state_dir.clone(), socket_path.clone()];
     if canon_sock_parent != state_dir {
@@ -287,14 +446,48 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         Err(e) => return Err(DaemonError::Io(e)),
     }
 
+    // Composed startup sandbox probe (runs once inside spawn_blocking).
+    let bwrap_for_probe = config.bwrap_bin.clone();
+    let systemd_for_probe = config.systemd_run_bin.clone();
+    let probe = tokio::task::spawn_blocking(move || {
+        probe_sandbox_capabilities(&bwrap_for_probe, &systemd_for_probe)
+    })
+    .await
+    .map_err(|e| DaemonError::Join(e.to_string()))?;
+
+    let effective_cgroup_mode = match config.cgroup_mode {
+        CgroupMode::Required => CgroupMode::Required,
+        CgroupMode::Auto => {
+            if probe.cgroup_v2_available {
+                CgroupMode::Required
+            } else {
+                CgroupMode::Disabled
+            }
+        }
+        CgroupMode::Disabled => CgroupMode::Disabled,
+    };
+    let sandbox_caps = SandboxCapabilities {
+        openat2_available: probe.openat2_available,
+        bwrap_available: probe.bwrap_available,
+        bwrap_version: probe.bwrap_version,
+        seccomp_available: probe.seccomp_available,
+        seccomp_enforced: config.seccomp_mode == SeccompMode::Required && probe.seccomp_available,
+        cgroup_v2_available: probe.cgroup_v2_available,
+        cgroup_v2_enforced: effective_cgroup_mode == CgroupMode::Required
+            && probe.cgroup_v2_available,
+    };
+
     // Open all 3 decoupled SQLite WAL databases on blocking threads.
     let audit_path = state_dir.join("audit.db");
     let state_path = state_dir.join("state.db");
     let semfs_path = state_dir.join("semfs.db");
+    let hmac_key_path = config.audit_hmac_key_path.clone();
 
-    let audit = tokio::task::spawn_blocking(move || AuditActor::open(&audit_path))
-        .await
-        .map_err(|e| DaemonError::Join(e.to_string()))??;
+    let audit = tokio::task::spawn_blocking(move || {
+        AuditActor::open_with_hmac_key(&audit_path, hmac_key_path.as_deref())
+    })
+    .await
+    .map_err(|e| DaemonError::Join(e.to_string()))??;
     let state = tokio::task::spawn_blocking(move || StateStore::open(&state_path))
         .await
         .map_err(|e| DaemonError::Join(e.to_string()))??;
@@ -302,8 +495,39 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         .await
         .map_err(|e| DaemonError::Join(e.to_string()))??;
 
+    // Load persisted monotonic clock watermark BEFORE crash reconciliation.
+    let persisted_last_seen = {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || st.load_last_seen_ms())
+            .await
+            .map_err(|e| DaemonError::Join(e.to_string()))??
+    };
+    let boot_wall = wall_now_ms();
+    let clock = Arc::new(MonotonicClock::new(boot_wall, persisted_last_seen));
+    let (boot_ms, boot_rollback) = clock.now_with_wall(boot_wall);
+    {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || st.save_last_seen_ms(boot_ms))
+            .await
+            .map_err(|e| DaemonError::Join(e.to_string()))??;
+    }
+    if boot_rollback {
+        audit
+            .log_critical(AuditEntry {
+                timestamp_ms: boot_ms,
+                agent_id: None,
+                actor_uid: euid,
+                event_type: "ClockRollbackDetected".to_string(),
+                payload: json!({
+                    "wall_ms": boot_wall,
+                    "persisted_last_seen_ms": persisted_last_seen,
+                    "effective_ms": boot_ms,
+                }),
+            })
+            .await?;
+    }
+
     // Startup crash-recovery reconciliation.
-    let boot_ms = now_ms();
     let reconciled = {
         let st = state.clone();
         tokio::task::spawn_blocking(move || st.reconcile_on_startup(boot_ms))
@@ -337,7 +561,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             .await?;
     }
 
-    let (provider, provider_model) = build_provider(config.provider)?;
+    let metrics = Arc::new(Metrics::new());
+    let (provider, provider_model) =
+        build_provider(config.provider, metrics.inference_retries_total.clone())?;
+    let net_client = build_net_client(config.allow_loopback_net_for_tests)
+        .map_err(|e| DaemonError::InvalidConfig(format!("build SSRF-safe HTTP client: {e}")))?;
+
     let listener = UnixListener::bind(&socket_path)?;
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
 
@@ -346,13 +575,24 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         kernel: Arc::new(Mutex::new(kernel)),
         mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
         state,
+        state_dir: state_dir.clone(),
         audit,
         semfs,
         provider,
         provider_model,
         turn_gate: TurnGate::new(config.max_concurrent_turns),
         heavy_ops: Arc::new(Semaphore::new(HEAVY_OP_PERMITS)),
+        net_ops: Arc::new(Semaphore::new(NET_OP_PERMITS)),
+        net_client,
+        allow_loopback_net_for_tests: config.allow_loopback_net_for_tests,
         bwrap_bin: config.bwrap_bin,
+        systemd_run_bin: config.systemd_run_bin,
+        seccomp_mode: config.seccomp_mode,
+        effective_cgroup_mode,
+        resource_limits: config.resource_limits,
+        sandbox_caps,
+        clock,
+        metrics,
         start_instant: Instant::now(),
         daemon_uid: euid,
         shutdown: shutdown.clone(),
@@ -366,8 +606,11 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             event_type: "DaemonStarted".to_string(),
             payload: json!({
                 "pid": std::process::id(),
+                "version": env!("CARGO_PKG_VERSION"),
                 "provider": ctx.provider.name(),
                 "reconciled_agents": reconciled.len(),
+                "seccomp_enforced": ctx.sandbox_caps.seccomp_enforced,
+                "cgroup_v2_enforced": ctx.sandbox_caps.cgroup_v2_enforced,
             }),
         })
         .await?;
@@ -399,7 +642,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
                             };
                             if peer_uid != task_ctx.daemon_uid {
                                 let _ = task_ctx.audit.log_critical(AuditEntry {
-                                    timestamp_ms: now_ms(),
+                                    timestamp_ms: read_now_ms(&task_ctx, peer_uid),
                                     agent_id: None,
                                     actor_uid: peer_uid,
                                     event_type: "AuthRejected".to_string(),
@@ -413,7 +656,6 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
                                 let _permit = permit;
                                 handle_connection(stream, cctx, peer_uid).await;
                             }));
-                            // Reap finished handles periodically so the vec stays bounded.
                             conn_tasks.retain(|h| !h.is_finished());
                         }
                         Err(e) => {
@@ -424,8 +666,6 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             }
         }
 
-        // Clean shutdown: cancel all agent tokens, wait briefly for active connections,
-        // flush audit.db, unlink socket, and release locks by dropping `_locks` (never unlink).
         cancel_all_agents(&task_ctx.kernel);
         let drain_deadline = tokio::time::sleep(Duration::from_secs(2));
         tokio::pin!(drain_deadline);
@@ -436,10 +676,14 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             }
         }
 
+        let shutdown_ms = read_now_ms(&task_ctx, task_ctx.daemon_uid);
+        let st_shut = task_ctx.state.clone();
+        let _ = tokio::task::spawn_blocking(move || st_shut.save_last_seen_ms(shutdown_ms)).await;
+
         let _ = task_ctx
             .audit
             .log_normal(AuditEntry {
-                timestamp_ms: now_ms(),
+                timestamp_ms: shutdown_ms,
                 agent_id: None,
                 actor_uid: task_ctx.daemon_uid,
                 event_type: "DaemonShutdown".to_string(),
@@ -479,11 +723,39 @@ fn cancel_all_agents(kernel: &Arc<Mutex<Kernel>>) {
     }
 }
 
+struct ActiveConnGuard(Arc<Metrics>);
+impl ActiveConnGuard {
+    fn new(m: Arc<Metrics>) -> Self {
+        m.active_connections.fetch_add(1, Ordering::Relaxed);
+        Self(m)
+    }
+}
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct ActiveTurnGuard(Arc<Metrics>);
+impl ActiveTurnGuard {
+    fn new(m: Arc<Metrics>) -> Self {
+        m.active_turns.fetch_add(1, Ordering::Relaxed);
+        Self(m)
+    }
+}
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.0.active_turns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn handle_connection(mut stream: UnixStream, ctx: Arc<DaemonCtx>, actor_uid: u32) {
+    let _conn_guard = ActiveConnGuard::new(ctx.metrics.clone());
     loop {
-        let req_opt = match tokio::time::timeout(
+        // Two-phase decode: check protocol_version BEFORE deserializing SyscallRequest.
+        let hdr_opt = match tokio::time::timeout(
             FRAME_IO_TIMEOUT,
-            read_frame::<_, RequestEnvelope>(&mut stream),
+            read_frame::<_, RawRequestHeader>(&mut stream),
         )
         .await
         {
@@ -498,27 +770,68 @@ async fn handle_connection(mut stream: UnixStream, ctx: Arc<DaemonCtx>, actor_ui
             }
         };
 
-        let Some(env) = req_opt else {
+        let Some(header) = hdr_opt else {
             break;
         };
 
+        if let Err(pe) = header.check_version() {
+            ctx.metrics.syscalls_total.fetch_add(1, Ordering::Relaxed);
+            ctx.metrics
+                .syscall_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            let resp = ResponseEnvelope::new(header.request_id, SyscallResponse::Err(pe));
+            let _ = tokio::time::timeout(FRAME_IO_TIMEOUT, write_frame(&mut stream, &resp)).await;
+            break;
+        }
+
+        let request_id = header.request_id;
+        let env = match header.into_request_envelope() {
+            Ok(e) => e,
+            Err(pe) => {
+                ctx.metrics.syscalls_total.fetch_add(1, Ordering::Relaxed);
+                ctx.metrics
+                    .syscall_errors_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let resp = ResponseEnvelope::err(request_id, pe.code, pe.message);
+                let _ =
+                    tokio::time::timeout(FRAME_IO_TIMEOUT, write_frame(&mut stream, &resp)).await;
+                break;
+            }
+        };
+
+        let write_timeout = match &env.syscall {
+            SyscallRequest::SubscribeEvents {
+                wait_ms: Some(w), ..
+            } => FRAME_IO_TIMEOUT + Duration::from_millis((*w).min(MAX_SUBSCRIBE_WAIT_MS)),
+            _ => FRAME_IO_TIMEOUT,
+        };
         let is_shutdown = matches!(env.syscall, SyscallRequest::DaemonShutdown);
+
+        ctx.metrics.syscalls_total.fetch_add(1, Ordering::Relaxed);
         let result = dispatch_syscall(&ctx, actor_uid, env.syscall).await;
-        let resp = ResponseEnvelope {
-            request_id: env.request_id,
-            result: match result {
+        if let Err(ref pe) = result {
+            ctx.metrics
+                .syscall_errors_total
+                .fetch_add(1, Ordering::Relaxed);
+            if is_sandbox_audit_code(pe.code) {
+                ctx.metrics.sandbox_denials.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let resp = ResponseEnvelope::new(
+            env.request_id,
+            match result {
                 Ok(payload) => SyscallResponse::Ok(payload),
                 Err(err) => SyscallResponse::Err(err),
             },
-        };
+        );
 
-        if tokio::time::timeout(FRAME_IO_TIMEOUT, write_frame(&mut stream, &resp))
+        if tokio::time::timeout(write_timeout, write_frame(&mut stream, &resp))
             .await
             .is_err()
         {
             break;
         }
-        // Only stop the accept loop AFTER Ack has been flushed to the client.
         if is_shutdown {
             ctx.shutdown.cancel();
             break;
@@ -587,9 +900,10 @@ async fn audit_critical(
     event_type: &str,
     payload: serde_json::Value,
 ) -> Result<(), ProtocolError> {
+    let ts = read_now_ms(ctx, actor_uid);
     ctx.audit
         .log_critical(AuditEntry {
-            timestamp_ms: now_ms(),
+            timestamp_ms: ts,
             agent_id,
             actor_uid,
             event_type: event_type.to_string(),
@@ -607,10 +921,11 @@ async fn audit_normal(
     event_type: &str,
     payload: serde_json::Value,
 ) {
+    let ts = read_now_ms(ctx, actor_uid);
     let _ = ctx
         .audit
         .log_normal(AuditEntry {
-            timestamp_ms: now_ms(),
+            timestamp_ms: ts,
             agent_id,
             actor_uid,
             event_type: event_type.to_string(),
@@ -690,6 +1005,9 @@ fn canonicalize_scope(scope: CapabilityScope) -> Result<CapabilityScope, Sandbox
         CapabilityScope::SemFsQuery { path_prefix } => Ok(CapabilityScope::SemFsQuery {
             path_prefix: canonicalize_dir_nosymlink(&path_prefix)?,
         }),
+        CapabilityScope::SemFsWrite { root } => Ok(CapabilityScope::SemFsWrite {
+            root: canonicalize_dir_nosymlink(&root)?,
+        }),
         CapabilityScope::Exec {
             allowed_bins,
             workdir,
@@ -726,11 +1044,9 @@ fn canonicalize_scope(scope: CapabilityScope) -> Result<CapabilityScope, Sandbox
                 rw_binds: rw,
             })
         }
-        CapabilityScope::Infer {
-            max_tokens_per_turn,
-        } => Ok(CapabilityScope::Infer {
-            max_tokens_per_turn,
-        }),
+        other @ (CapabilityScope::Infer { .. }
+        | CapabilityScope::Net { .. }
+        | CapabilityScope::Delegate { .. }) => Ok(other),
     }
 }
 
@@ -759,22 +1075,22 @@ impl Drop for CancelOnDrop {
     }
 }
 
-fn combine_cancel(a: &CancellationToken, b: &CancellationToken) -> CancelOnDrop {
+fn combine_cancel(tokens: &[CancellationToken]) -> CancelOnDrop {
     let combined = CancellationToken::new();
-    let a = a.clone();
-    let b = b.clone();
-    let out = combined.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = a.cancelled() => out.cancel(),
-            _ = b.cancelled() => out.cancel(),
-            _ = out.cancelled() => {}
-        }
-    });
+    for tok in tokens {
+        let t = tok.clone();
+        let out = combined.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = t.cancelled() => out.cancel(),
+                _ = out.cancelled() => {}
+            }
+        });
+    }
     CancelOnDrop(combined)
 }
 
-/// Returns the 4 JSON parameter schemas exposed to `InferenceProvider.tools` (never contains `CapId`).
+/// Returns the 7 JSON parameter schemas exposed to `InferenceProvider.tools` (never contains `CapId`).
 fn ask_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -812,6 +1128,7 @@ fn ask_tool_definitions() -> Vec<ToolDefinition> {
                 "properties": {
                     "bin": { "type": "string" },
                     "args": { "type": "array", "items": { "type": "string" } },
+                    "workdir": { "type": "string" },
                     "timeout_ms": { "type": "integer" }
                 }
             }),
@@ -829,26 +1146,87 @@ fn ask_tool_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         },
+        ToolDefinition {
+            name: "semfs_index".to_string(),
+            description: "Index an authorized directory into the Semantic Filesystem.".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["root_path"],
+                "properties": {
+                    "root_path": { "type": "string" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "http_fetch".to_string(),
+            description: "Perform a read-only GET or HEAD HTTP request to an authorized host."
+                .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": { "type": "string" },
+                    "method": { "type": "string", "enum": ["GET", "HEAD"] },
+                    "headers": {
+                        "type": "array",
+                        "items": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "timeout_ms": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "delegate_goldfish".to_string(),
+            description: "Spawn an ephemeral read-only Goldfish child to execute a subtask."
+                .to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["prompt", "token_budget"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "system_prompt": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "token_budget": { "type": "integer" },
+                    "max_steps": { "type": "integer" },
+                    "path_bounds": { "type": "array", "items": { "type": "string" } },
+                    "recall_query": { "type": "string" },
+                    "recall_k": { "type": "integer" },
+                    "ttl_secs": { "type": "integer" }
+                }
+            }),
+        },
     ]
 }
 
-async fn persist_and_index_history(
+/// N8: Two-phase VCM append: prepare without mutating `Kernel` -> persist to `state.db` ->
+/// commit to in-memory `Kernel` ONLY if SQLite succeeds.
+async fn append_and_persist_history(
     ctx: &DaemonCtx,
     agent_id: AgentId,
-    appended: VcmPage,
-    evicted: Vec<VcmPage>,
+    role: MessageRole,
+    content: String,
+    opts: HistoryPageOptions,
+    now: i64,
 ) -> Result<(), ProtocolError> {
+    let prepared: PreparedVcmAppend = lock_kernel(&ctx.kernel)?
+        .prepare_append_history(agent_id, role, content, opts, now)
+        .map_err(map_kernel_err)?;
+
     let st = ctx.state.clone();
-    let app_clone = appended.clone();
-    let ev_clone = evicted.clone();
+    let app_clone = prepared.page.clone();
+    let ev_clone = prepared.evicted.clone();
     tokio::task::spawn_blocking(move || st.persist_history_append(&app_clone, &ev_clone))
         .await
         .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
         .map_err(map_kernel_err)?;
 
+    let evicted = prepared.evicted.clone();
+    lock_kernel(&ctx.kernel)?
+        .commit_append_history(prepared)
+        .map_err(map_kernel_err)?;
+
     if !evicted.is_empty() {
         let semfs = ctx.semfs.clone();
-        let now = now_ms();
         let _ = tokio::task::spawn_blocking(move || {
             for ev in evicted {
                 let mut text = ev.content;
@@ -907,6 +1285,7 @@ async fn execute_fs_read(
         )
     })?;
 
+    ctx.metrics.tools_executed.fetch_add(1, Ordering::Relaxed);
     audit_critical(
         ctx,
         actor_uid,
@@ -950,6 +1329,7 @@ async fn execute_fs_write(
         return Err(pe);
     }
 
+    ctx.metrics.tools_executed.fetch_add(1, Ordering::Relaxed);
     audit_critical(
         ctx,
         actor_uid,
@@ -974,6 +1354,7 @@ async fn execute_bwrap_exec(
     agent_id: AgentId,
     cap: &CapabilityRecord,
     cap_token: CancellationToken,
+    extra_cancel: &[CancellationToken],
     inv: ExecInvocation<'_>,
 ) -> Result<aether_sandbox::bwrap::BwrapOutput, ProtocolError> {
     let ExecInvocation {
@@ -1029,9 +1410,20 @@ async fn execute_bwrap_exec(
         ro_binds,
         rw_binds,
         timeout: Duration::from_millis(timeout_ms.max(1)),
+        seccomp_mode: ctx.seccomp_mode,
+        cgroup_mode: ctx.effective_cgroup_mode,
+        resource_limits: ctx.resource_limits.clone(),
+        systemd_run_bin: ctx.systemd_run_bin.clone(),
     };
 
-    let combined = combine_cancel(&cap_token, &ctx.shutdown);
+    // N5: Combine cap_token, shutdown, and agent turn_token (plus any parent tokens).
+    let mut tokens = Vec::with_capacity(2 + extra_cancel.len());
+    tokens.push(cap_token);
+    tokens.push(ctx.shutdown.clone());
+    tokens.extend(extra_cancel.iter().cloned());
+    let combined = combine_cancel(&tokens);
+
+    let t0 = Instant::now();
     let out = match run_sandboxed(&spec, combined.0.clone()).await {
         Ok(o) => o,
         Err(e) => {
@@ -1040,8 +1432,11 @@ async fn execute_bwrap_exec(
             return Err(pe);
         }
     };
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
     drop(combined);
 
+    ctx.metrics.exec_latency.record_ms(elapsed_ms);
+    ctx.metrics.tools_executed.fetch_add(1, Ordering::Relaxed);
     audit_critical(
         ctx,
         actor_uid,
@@ -1068,7 +1463,7 @@ async fn execute_semfs_query(
     require_fs_read: bool,
 ) -> Result<Vec<aether_proto::SemFsHit>, ProtocolError> {
     let (fs_roots, query_prefixes) = {
-        let now = now_ms();
+        let now = read_now_ms(ctx, actor_uid);
         let k = lock_kernel(&ctx.kernel)?;
         if k.get_agent(agent_id).is_none() {
             return Err(map_kernel_err(KernelError::AgentNotFound(agent_id)));
@@ -1113,6 +1508,7 @@ async fn execute_semfs_query(
     .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
     .map_err(map_semfs_err)?;
 
+    ctx.metrics.tools_executed.fetch_add(1, Ordering::Relaxed);
     audit_normal(
         ctx,
         actor_uid,
@@ -1123,6 +1519,660 @@ async fn execute_semfs_query(
     .await;
 
     Ok(hits)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http_fetch_audited(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    agent_id: AgentId,
+    cap: &CapabilityRecord,
+    cap_token: CancellationToken,
+    extra_cancel: &[CancellationToken],
+    method: HttpMethod,
+    url: &str,
+    headers: &[(String, String)],
+    timeout_ms: u64,
+) -> Result<crate::net::NetFetchOutput, ProtocolError> {
+    let mut tokens = Vec::with_capacity(2 + extra_cancel.len());
+    tokens.push(cap_token);
+    tokens.push(ctx.shutdown.clone());
+    tokens.extend(extra_cancel.iter().cloned());
+    let combined = combine_cancel(&tokens);
+
+    let res = execute_http_fetch(
+        &ctx.net_client,
+        &ctx.net_ops,
+        &cap.scope,
+        method,
+        url,
+        headers,
+        timeout_ms.clamp(1, MAX_NET_TIMEOUT_MS),
+        ctx.allow_loopback_net_for_tests,
+        &combined.0,
+    )
+    .await;
+    drop(combined);
+
+    match res {
+        Ok(out) => {
+            ctx.metrics
+                .net_requests_total
+                .fetch_add(1, Ordering::Relaxed);
+            ctx.metrics.tools_executed.fetch_add(1, Ordering::Relaxed);
+            audit_critical(
+                ctx,
+                actor_uid,
+                Some(agent_id),
+                "NetRequest",
+                json!({
+                    "method": method,
+                    "final_url": out.final_url,
+                    "status": out.status,
+                    "bytes": out.bytes,
+                    "truncated": out.truncated,
+                }),
+            )
+            .await?;
+            Ok(out)
+        }
+        Err(pe) => {
+            ctx.metrics
+                .net_denials_total
+                .fetch_add(1, Ordering::Relaxed);
+            audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "http_fetch", &pe).await;
+            Err(pe)
+        }
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Result<(u64, String), std::io::Error> {
+    let bytes = fs::read(path)?;
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Ok((bytes.len() as u64, hex::encode(hasher.finalize())))
+}
+
+async fn handle_backup(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    target_dir: PathBuf,
+) -> Result<ResponsePayload, ProtocolError> {
+    if !target_dir.is_absolute()
+        || target_dir
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        let pe = proto_err(
+            ErrorCode::SandboxDenied,
+            format!(
+                "backup target_dir must be absolute without '..': {}",
+                target_dir.display()
+            ),
+        );
+        audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonBackup", &pe).await;
+        return Err(pe);
+    }
+
+    // Check overlap against protected daemon paths (both raw and canonical when existing).
+    let protected = lock_kernel(&ctx.kernel)?.protected_paths().to_vec();
+    for prot in &protected {
+        if target_dir.starts_with(prot) || prot.starts_with(&target_dir) {
+            let pe = proto_err(
+                ErrorCode::SandboxDenied,
+                format!(
+                    "backup target_dir {} overlaps protected daemon path {}",
+                    target_dir.display(),
+                    prot.display()
+                ),
+            );
+            audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonBackup", &pe).await;
+            return Err(pe);
+        }
+    }
+
+    // Validate/create 0o700 target_dir and ensure it is completely empty (blocks dangling symlinks).
+    let prep_dir = target_dir.clone();
+    let euid = ctx.daemon_uid;
+    let canon_dir = tokio::task::spawn_blocking(move || -> Result<PathBuf, ProtocolError> {
+        match fs::symlink_metadata(&prep_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(proto_err(
+                        ErrorCode::SandboxDenied,
+                        format!(
+                            "backup target_dir must be a real directory: {}",
+                            prep_dir.display()
+                        ),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&prep_dir)
+                    .map_err(|e| {
+                        proto_err(ErrorCode::Internal, format!("create backup dir: {e}"))
+                    })?;
+            }
+            Err(e) => {
+                return Err(proto_err(
+                    ErrorCode::Internal,
+                    format!("stat backup dir: {e}"),
+                ));
+            }
+        }
+        let dir_file = fs::File::from(open_dir_path_nosymlink(&prep_dir).map_err(map_sandbox_err)?);
+        let meta = dir_file
+            .metadata()
+            .map_err(|e| proto_err(ErrorCode::Internal, format!("fstat backup dir: {e}")))?;
+        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+            let _ = fs::set_permissions(&prep_dir, fs::Permissions::from_mode(0o700));
+        }
+        let mut iter = fs::read_dir(&prep_dir)
+            .map_err(|e| proto_err(ErrorCode::Internal, format!("read backup dir: {e}")))?;
+        if iter.next().is_some() {
+            return Err(proto_err(
+                ErrorCode::SandboxDenied,
+                format!("backup target_dir is not empty: {}", prep_dir.display()),
+            ));
+        }
+        let canon = fs::canonicalize(&prep_dir)
+            .map_err(|e| proto_err(ErrorCode::Internal, format!("canonicalize backup dir: {e}")))?;
+        Ok(canon)
+    })
+    .await
+    .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
+
+    let canon_dir = match canon_dir {
+        Ok(d) => d,
+        Err(pe) => {
+            audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonBackup", &pe).await;
+            return Err(pe);
+        }
+    };
+
+    for prot in &protected {
+        if canon_dir.starts_with(prot) || prot.starts_with(&canon_dir) {
+            let pe = proto_err(
+                ErrorCode::SandboxDenied,
+                format!(
+                    "canonical backup target_dir {} overlaps protected path {}",
+                    canon_dir.display(),
+                    prot.display()
+                ),
+            );
+            audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonBackup", &pe).await;
+            return Err(pe);
+        }
+    }
+
+    let state_dest = canon_dir.join("state.db");
+    let audit_dest = canon_dir.join("audit.db");
+    let semfs_dest = canon_dir.join("semfs.db");
+    let manifest_dest = canon_dir.join("manifest.json");
+    let manifest_tmp = canon_dir.join(format!("manifest.{}.tmp", Uuid::new_v4()));
+
+    let cleanup_partials = || {
+        for p in [
+            &state_dest,
+            &audit_dest,
+            &semfs_dest,
+            &manifest_tmp,
+            &manifest_dest,
+        ] {
+            let _ = fs::remove_file(p);
+        }
+    };
+
+    // Hold mutation_lock + audit.flush() across state.db and audit.db for causal consistency.
+    let backup_core = async {
+        let _mutation = ctx.mutation_lock.lock().await;
+        ctx.audit
+            .flush()
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, format!("audit flush: {e}")))?;
+
+        let st = ctx.state.clone();
+        let sd = state_dest.clone();
+        tokio::task::spawn_blocking(move || st.backup_to(&sd))
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_kernel_err)?;
+
+        ctx.audit
+            .backup_to(audit_dest.clone())
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, format!("audit backup: {e}")))?;
+        Ok::<(), ProtocolError>(())
+    }
+    .await;
+
+    if let Err(pe) = backup_core {
+        cleanup_partials();
+        return Err(pe);
+    }
+
+    // SemFS backup under heavy_ops semaphore (outside mutation_lock).
+    let backup_semfs = async {
+        let _heavy = ctx
+            .heavy_ops
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| proto_err(ErrorCode::Internal, "heavy op semaphore closed"))?;
+        let sf = ctx.semfs.clone();
+        let sfd = semfs_dest.clone();
+        tokio::task::spawn_blocking(move || sf.backup_to(&sfd))
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_semfs_err)?;
+        Ok::<(), ProtocolError>(())
+    }
+    .await;
+
+    if let Err(pe) = backup_semfs {
+        cleanup_partials();
+        return Err(pe);
+    }
+
+    let created_at_ms = read_now_ms(ctx, actor_uid);
+    let sd_m = state_dest.clone();
+    let ad_m = audit_dest.clone();
+    let sfd_m = semfs_dest.clone();
+    let mt_m = manifest_tmp.clone();
+    let md_m = manifest_dest.clone();
+    let cd_m = canon_dir.clone();
+    let manifest_res =
+        tokio::task::spawn_blocking(move || -> Result<BackupManifest, ProtocolError> {
+            let mut files = Vec::with_capacity(3);
+            for (name, path) in [
+                ("state.db", &sd_m),
+                ("audit.db", &ad_m),
+                ("semfs.db", &sfd_m),
+            ] {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+                    .map_err(|e| proto_err(ErrorCode::Internal, format!("chmod {name}: {e}")))?;
+                let (bytes, sha256) = sha256_file_hex(path)
+                    .map_err(|e| proto_err(ErrorCode::Internal, format!("hash {name}: {e}")))?;
+                files.push(BackupFileEntry {
+                    name: name.to_string(),
+                    bytes,
+                    sha256,
+                });
+            }
+            let manifest = BackupManifest {
+                aether_version: env!("CARGO_PKG_VERSION").to_string(),
+                schema_version: STATE_SCHEMA_VERSION,
+                created_at_ms,
+                target_dir: cd_m.clone(),
+                files,
+            };
+            let encoded = serde_json::to_vec_pretty(&manifest)
+                .map_err(|e| proto_err(ErrorCode::Internal, format!("serialize manifest: {e}")))?;
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&mt_m)
+                .map_err(|e| proto_err(ErrorCode::Internal, format!("write manifest tmp: {e}")))?;
+            f.write_all(&encoded)
+                .map_err(|e| proto_err(ErrorCode::Internal, format!("write manifest: {e}")))?;
+            f.sync_data()
+                .map_err(|e| proto_err(ErrorCode::Internal, format!("sync manifest: {e}")))?;
+            drop(f);
+            fs::rename(&mt_m, &md_m)
+                .map_err(|e| proto_err(ErrorCode::Internal, format!("rename manifest: {e}")))?;
+            if let Ok(df) = fs::File::open(&cd_m) {
+                let _ = df.sync_all();
+            }
+            Ok(manifest)
+        })
+        .await
+        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
+
+    let manifest = match manifest_res {
+        Ok(m) => m,
+        Err(pe) => {
+            cleanup_partials();
+            return Err(pe);
+        }
+    };
+
+    audit_normal(
+        ctx,
+        actor_uid,
+        None,
+        "DaemonBackup",
+        json!({ "target_dir": manifest.target_dir, "files": manifest.files.len() }),
+    )
+    .await;
+
+    Ok(ResponsePayload::BackupCompleted(manifest))
+}
+
+struct DelegateRequest {
+    parent_agent_id: AgentId,
+    cap_id: Option<CapId>,
+    name: Option<String>,
+    system_prompt: String,
+    prompt: String,
+    token_budget: u64,
+    max_steps: u32,
+    path_bounds: Option<Vec<PathBuf>>,
+    recall_query: Option<String>,
+    recall_k: usize,
+    ttl_secs: u64,
+    nested: bool,
+    parent_turn_token: Option<CancellationToken>,
+}
+
+async fn handle_delegate_goldfish(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    req: DelegateRequest,
+) -> Result<ResponsePayload, ProtocolError> {
+    let DelegateRequest {
+        parent_agent_id,
+        cap_id,
+        name,
+        system_prompt,
+        prompt,
+        token_budget,
+        max_steps,
+        path_bounds,
+        recall_query,
+        recall_k,
+        ttl_secs,
+        nested,
+        parent_turn_token,
+    } = req;
+
+    let canon_bounds = match path_bounds {
+        Some(bounds) => {
+            let mut out = Vec::with_capacity(bounds.len());
+            for b in bounds {
+                let cb = tokio::task::spawn_blocking(move || canonicalize_dir_nosymlink(&b))
+                    .await
+                    .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                    .map_err(map_sandbox_err);
+                match cb {
+                    Ok(dir) => out.push(dir),
+                    Err(pe) => {
+                        audit_if_sandbox_denied(
+                            ctx,
+                            actor_uid,
+                            Some(parent_agent_id),
+                            "DelegateGoldfish",
+                            &pe,
+                        )
+                        .await;
+                        return Err(pe);
+                    }
+                }
+            }
+            Some(out)
+        }
+        None => None,
+    };
+
+    // Admit and spawn Goldfish child under mutation_lock.
+    let (prepared, delegate_cap_token, child_agent_id) = {
+        let _mutation = ctx.mutation_lock.lock().await;
+        let now = read_now_ms(ctx, actor_uid);
+
+        let admitted = (|| -> Result<(_, CancellationToken, AgentId), ProtocolError> {
+            let k = lock_kernel(&ctx.kernel)?;
+            let parent = k
+                .get_agent(parent_agent_id)
+                .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(parent_agent_id)))?;
+            if parent.role != AgentRole::Elephant {
+                return Err(proto_err(
+                    ErrorCode::AttenuationViolation,
+                    "only Elephant agents may delegate to Goldfish",
+                ));
+            }
+            let expected_state = if nested {
+                AgentState::WaitingTool
+            } else {
+                AgentState::Ready
+            };
+            if parent.state != expected_state {
+                return Err(map_kernel_err(KernelError::AgentNotReady {
+                    agent_id: parent_agent_id,
+                    state: parent.state,
+                }));
+            }
+
+            let (del_cap, del_tok) = if let Some(cid) = cap_id {
+                k.verify_agent_cap(parent_agent_id, cid, now)
+                    .map_err(map_kernel_err)?
+            } else {
+                k.resolve_tool_cap(
+                    parent_agent_id,
+                    "delegate_goldfish",
+                    &json!({ "token_budget": token_budget }),
+                    now,
+                )
+                .map_err(map_kernel_err)?
+            };
+
+            let (max_children, max_child_budget, allow_roles) = match &del_cap.scope {
+                CapabilityScope::Delegate {
+                    max_children,
+                    max_child_budget,
+                    allow_roles,
+                } => (*max_children, *max_child_budget, allow_roles),
+                _ => {
+                    return Err(proto_err(
+                        ErrorCode::CapabilityDenied,
+                        "capability is not Delegate",
+                    ));
+                }
+            };
+            if !allow_roles.contains(&AgentRole::Goldfish) {
+                return Err(proto_err(
+                    ErrorCode::AttenuationViolation,
+                    "Delegate capability does not allow Goldfish role",
+                ));
+            }
+            if token_budget == 0 || token_budget > max_child_budget {
+                return Err(proto_err(
+                    ErrorCode::AttenuationViolation,
+                    format!(
+                        "token_budget {token_budget} exceeds max_child_budget {max_child_budget}"
+                    ),
+                ));
+            }
+            let active_children = k.active_children_count(parent_agent_id);
+            if active_children >= max_children {
+                return Err(proto_err(
+                    ErrorCode::CapabilityDenied,
+                    format!(
+                        "parent {parent_agent_id} already has {active_children} active children (max {max_children})"
+                    ),
+                ));
+            }
+
+            let child_name = name.unwrap_or_else(|| format!("{}-goldfish", parent.name));
+            let prep = k
+                .prepare_spawn_agent(
+                    SpawnAgentParams {
+                        name: child_name,
+                        role: AgentRole::Goldfish,
+                        parent_id: Some(parent_agent_id),
+                        system_prompt,
+                        token_budget,
+                        max_context_tokens: parent.max_context_tokens,
+                        priority: parent.priority,
+                        initial_scopes: Vec::new(),
+                        path_bounds: canon_bounds,
+                        ttl_secs: Some(ttl_secs),
+                    },
+                    now,
+                )
+                .map_err(map_kernel_err)?;
+            let cid = prep.agent.agent_id;
+            Ok((prep, del_tok, cid))
+        })();
+
+        let (prep, del_tok, child_id) = match admitted {
+            Ok(v) => v,
+            Err(pe) => {
+                audit_if_sandbox_denied(
+                    ctx,
+                    actor_uid,
+                    Some(parent_agent_id),
+                    "DelegateGoldfish",
+                    &pe,
+                )
+                .await;
+                return Err(pe);
+            }
+        };
+
+        // Persist spawn bundle to state.db.
+        let st = ctx.state.clone();
+        let prep_db = prep.clone();
+        tokio::task::spawn_blocking(move || st.persist_spawn(&prep_db))
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_kernel_err)?;
+
+        for cap in &prep.capabilities {
+            let _ = audit_critical(
+                ctx,
+                actor_uid,
+                Some(child_id),
+                "CapAttenuated",
+                json!({ "cap_id": cap.cap_id, "parent_cap_id": cap.parent_cap_id }),
+            )
+            .await;
+        }
+        audit_normal(
+            ctx,
+            actor_uid,
+            Some(child_id),
+            "AgentSpawned",
+            json!({ "name": prep.agent.name, "role": "Goldfish", "parent_id": parent_agent_id }),
+        )
+        .await;
+        audit_critical(
+            ctx,
+            actor_uid,
+            Some(parent_agent_id),
+            "GoldfishDelegated",
+            json!({
+                "child_agent_id": child_id,
+                "token_budget": token_budget,
+                "nested": nested,
+            }),
+        )
+        .await?;
+
+        {
+            let mut k = lock_kernel(&ctx.kernel)?;
+            k.commit_spawn_agent(prep.clone(), now);
+        }
+        persist_clock_bg(ctx, now);
+        ctx.metrics
+            .delegations_total
+            .fetch_add(1, Ordering::Relaxed);
+        (prep, del_tok, child_id)
+    };
+    let _ = prepared;
+
+    // Build extra cancellation tokens: delegate cap revocation (+ parent turn token when nested).
+    let mut extra_cancel = vec![delegate_cap_token];
+    if let Some(ptok) = parent_turn_token {
+        extra_cancel.push(ptok);
+    }
+
+    // Execute child turn (reusing parent's TurnGate permit when nested to avoid deadlock).
+    let ask_res = Box::pin(handle_ask_inner(
+        ctx,
+        actor_uid,
+        child_agent_id,
+        prompt,
+        max_steps.clamp(1, MAX_DELEGATE_STEPS),
+        recall_query,
+        recall_k,
+        !nested,
+        extra_cancel,
+    ))
+    .await;
+
+    // Unconditionally terminate child, revoke its caps, purge its VCM index, and refund unused budget.
+    let budget_refunded = {
+        let _mutation = ctx.mutation_lock.lock().await;
+        let now = read_now_ms(ctx, actor_uid);
+        let preview = {
+            let k = lock_kernel(&ctx.kernel)?;
+            preview_kill_cascade(&k, child_agent_id).unwrap_or_default()
+        };
+        let mut refunded = 0u64;
+        if !preview.terminated_agents.is_empty() {
+            let st = ctx.state.clone();
+            let prev_db = preview.clone();
+            let _ =
+                tokio::task::spawn_blocking(move || st.persist_kill_cascade(&prev_db, now)).await;
+            let _ = audit_critical(
+                ctx,
+                actor_uid,
+                Some(child_agent_id),
+                "AgentRevoked",
+                json!({
+                    "reason": "delegate_completed",
+                    "terminated_agents": preview.terminated_agents.len(),
+                    "revoked_caps": preview.revoked_caps.len(),
+                }),
+            )
+            .await;
+            if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+                if let Ok(committed) = k.kill_agent(child_agent_id, now) {
+                    refunded = committed
+                        .parent_refunds
+                        .iter()
+                        .filter(|(pid, _)| *pid == parent_agent_id)
+                        .map(|(_, r)| *r)
+                        .sum();
+                }
+            }
+            let semfs = ctx.semfs.clone();
+            let term_ids = preview.terminated_agents;
+            let _ = tokio::task::spawn_blocking(move || {
+                for aid in term_ids {
+                    let _ = semfs.delete_vcm_for_agent(aid);
+                }
+            })
+            .await;
+            persist_clock_bg(ctx, now);
+        }
+        refunded
+    };
+
+    match ask_res {
+        Ok(ResponsePayload::AskResult {
+            outcome,
+            answer,
+            steps_taken,
+            tokens_used,
+            ..
+        }) => Ok(ResponsePayload::DelegatedGoldfishResult {
+            child_agent_id,
+            outcome,
+            answer,
+            steps_taken,
+            tokens_used,
+            budget_refunded,
+        }),
+        Ok(other) => Err(proto_err(
+            ErrorCode::Internal,
+            format!("unexpected delegation payload: {other:?}"),
+        )),
+        Err(pe) => Err(pe),
+    }
 }
 
 async fn dispatch_syscall(
@@ -1142,7 +2192,68 @@ async fn dispatch_syscall(
                 provider: ctx.provider.name().to_string(),
                 uptime_ms: ctx.start_instant.elapsed().as_millis() as u64,
                 agent_count,
+                sandbox: ctx.sandbox_caps.clone(),
             }))
+        }
+
+        SyscallRequest::DaemonHealth => {
+            let st = ctx.state.clone();
+            let state_db_ok = tokio::task::spawn_blocking(move || st.health_check())
+                .await
+                .unwrap_or(false);
+            let audit_db_ok = ctx.audit.health_check().await;
+            let sf = ctx.semfs.clone();
+            let semfs_db_ok = tokio::task::spawn_blocking(move || sf.health_check())
+                .await
+                .unwrap_or(false);
+            let inference_circuit_open = ctx.provider.is_circuit_open();
+            let seccomp_ok =
+                ctx.seccomp_mode != SeccompMode::Required || ctx.sandbox_caps.seccomp_available;
+            let cgroup_ok = ctx.effective_cgroup_mode != CgroupMode::Required
+                || ctx.sandbox_caps.cgroup_v2_available;
+            let healthy = state_db_ok
+                && audit_db_ok
+                && semfs_db_ok
+                && !inference_circuit_open
+                && seccomp_ok
+                && cgroup_ok;
+            Ok(ResponsePayload::Health(HealthReport {
+                healthy,
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                uptime_ms: ctx.start_instant.elapsed().as_millis() as u64,
+                state_db_ok,
+                audit_db_ok,
+                semfs_db_ok,
+                // Rollback is surfaced as a warning without failing healthy.
+                clock_rollback_detected: ctx.clock.clock_rollback_detected(),
+                inference_circuit_open,
+                sandbox: ctx.sandbox_caps.clone(),
+            }))
+        }
+
+        SyscallRequest::DaemonMetrics => {
+            let (agent_count, active_agent_count) = {
+                let k = lock_kernel(&ctx.kernel)?;
+                let list = k.list_agents();
+                let active = list
+                    .iter()
+                    .filter(|a| !matches!(a.state, AgentState::Terminated | AgentState::Preempted))
+                    .count() as u64;
+                (list.len() as u64, active)
+            };
+            let snap = ctx.metrics.snapshot(
+                ctx.start_instant,
+                agent_count,
+                active_agent_count,
+                &ctx.state_dir.join("state.db"),
+                &ctx.state_dir.join("audit.db"),
+                &ctx.state_dir.join("semfs.db"),
+            );
+            Ok(ResponsePayload::Metrics(snap))
+        }
+
+        SyscallRequest::DaemonBackup { target_dir } => {
+            handle_backup(ctx, actor_uid, target_dir).await
         }
 
         SyscallRequest::DaemonShutdown => Ok(ResponsePayload::Ack),
@@ -1161,7 +2272,6 @@ async fn dispatch_syscall(
         } => {
             let _mutation = ctx.mutation_lock.lock().await;
 
-            // Canonicalize directory paths via openat2 outside Kernel mutex.
             let mut canon_scopes = Vec::with_capacity(initial_scopes.len());
             for scope in initial_scopes {
                 match canonicalize_scope_blocking(scope).await {
@@ -1201,7 +2311,7 @@ async fn dispatch_syscall(
                 None => None,
             };
 
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let params = SpawnAgentParams {
                 name,
                 role,
@@ -1215,7 +2325,6 @@ async fn dispatch_syscall(
                 ttl_secs,
             };
 
-            // 1. Validate against Kernel (short lock).
             let prepared = {
                 let k = lock_kernel(&ctx.kernel)?;
                 k.prepare_spawn_agent(params, now)
@@ -1229,7 +2338,6 @@ async fn dispatch_syscall(
                 }
             };
 
-            // 2. Persist to state.db.
             let st = ctx.state.clone();
             let prep_for_db = prepared.clone();
             tokio::task::spawn_blocking(move || st.persist_spawn(&prep_for_db))
@@ -1237,7 +2345,6 @@ async fn dispatch_syscall(
                 .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
                 .map_err(map_kernel_err)?;
 
-            // 3. Flush critical audit entries for any initial capabilities + normal AgentSpawned.
             for cap in &prepared.capabilities {
                 let ev = if cap.parent_cap_id.is_some() {
                     "CapAttenuated"
@@ -1262,13 +2369,13 @@ async fn dispatch_syscall(
             )
             .await;
 
-            // 4. Commit mutation to in-memory Kernel.
             let agent = prepared.agent.clone();
             let capabilities = prepared.capabilities.clone();
             {
                 let mut k = lock_kernel(&ctx.kernel)?;
                 k.commit_spawn_agent(prepared, now);
             }
+            persist_clock_bg(ctx, now);
 
             Ok(ResponsePayload::AgentSpawned {
                 agent,
@@ -1294,7 +2401,7 @@ async fn dispatch_syscall(
 
         SyscallRequest::PauseAgent { agent_id } => {
             let _mutation = ctx.mutation_lock.lock().await;
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let info = lock_kernel(&ctx.kernel)?
                 .pause_agent(agent_id, now)
                 .map_err(map_kernel_err)?;
@@ -1305,13 +2412,14 @@ async fn dispatch_syscall(
             .await
             .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
             .map_err(map_kernel_err)?;
+            persist_clock_bg(ctx, now);
             audit_normal(ctx, actor_uid, Some(agent_id), "AgentPaused", json!({})).await;
             Ok(ResponsePayload::AgentUpdated(info))
         }
 
         SyscallRequest::ResumeAgent { agent_id } => {
             let _mutation = ctx.mutation_lock.lock().await;
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let info = lock_kernel(&ctx.kernel)?
                 .resume_agent(agent_id, now)
                 .map_err(map_kernel_err)?;
@@ -1322,21 +2430,20 @@ async fn dispatch_syscall(
             .await
             .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
             .map_err(map_kernel_err)?;
+            persist_clock_bg(ctx, now);
             audit_normal(ctx, actor_uid, Some(agent_id), "AgentResumed", json!({})).await;
             Ok(ResponsePayload::AgentUpdated(info))
         }
 
         SyscallRequest::KillAgent { agent_id } => {
             let _mutation = ctx.mutation_lock.lock().await;
-            let now = now_ms();
-            // 1. Validate and preview cascade without mutating Kernel.
+            let now = read_now_ms(ctx, actor_uid);
             let preview = {
                 let k = lock_kernel(&ctx.kernel)?;
                 preview_kill_cascade(&k, agent_id)?
             };
 
             if !preview.terminated_agents.is_empty() {
-                // 2. Persist to state.db.
                 let st = ctx.state.clone();
                 let prev_clone = preview.clone();
                 tokio::task::spawn_blocking(move || st.persist_kill_cascade(&prev_clone, now))
@@ -1344,7 +2451,6 @@ async fn dispatch_syscall(
                     .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
                     .map_err(map_kernel_err)?;
 
-                // 3. Flush critical AgentRevoked audit.
                 audit_critical(
                     ctx,
                     actor_uid,
@@ -1358,12 +2464,11 @@ async fn dispatch_syscall(
                 .await?;
             }
 
-            // 4. Commit to in-memory Kernel.
             let committed = lock_kernel(&ctx.kernel)?
                 .kill_agent(agent_id, now)
                 .map_err(map_kernel_err)?;
+            persist_clock_bg(ctx, now);
 
-            // Purge indexed VCM pages for terminated agents from semfs.db.
             if !committed.terminated_agents.is_empty() {
                 let semfs = ctx.semfs.clone();
                 let term_ids = committed.terminated_agents.clone();
@@ -1388,7 +2493,7 @@ async fn dispatch_syscall(
             recall_query,
             recall_k,
         } => {
-            handle_ask(
+            handle_ask_inner(
                 ctx,
                 actor_uid,
                 agent_id,
@@ -1396,6 +2501,43 @@ async fn dispatch_syscall(
                 max_steps.unwrap_or(DEFAULT_MAX_STEPS),
                 recall_query,
                 recall_k.unwrap_or(DEFAULT_RECALL_K),
+                true,
+                Vec::new(),
+            )
+            .await
+        }
+
+        SyscallRequest::DelegateGoldfish {
+            parent_agent_id,
+            cap_id,
+            name,
+            system_prompt,
+            prompt,
+            token_budget,
+            max_steps,
+            path_bounds,
+            recall_query,
+            recall_k,
+            ttl_secs,
+        } => {
+            handle_delegate_goldfish(
+                ctx,
+                actor_uid,
+                DelegateRequest {
+                    parent_agent_id,
+                    cap_id,
+                    name,
+                    system_prompt,
+                    prompt,
+                    token_budget,
+                    max_steps: max_steps.unwrap_or(DEFAULT_MAX_STEPS),
+                    path_bounds,
+                    recall_query,
+                    recall_k: recall_k.unwrap_or(DEFAULT_RECALL_K),
+                    ttl_secs: ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
+                    nested: false,
+                    parent_turn_token: None,
+                },
             )
             .await
         }
@@ -1413,7 +2555,7 @@ async fn dispatch_syscall(
                     return Err(pe);
                 }
             };
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let record = {
                 let k = lock_kernel(&ctx.kernel)?;
                 k.prepare_grant_cap(agent_id, scope, ttl_secs.unwrap_or(DEFAULT_TTL_SECS), now)
@@ -1471,7 +2613,7 @@ async fn dispatch_syscall(
                     return Err(pe);
                 }
             };
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let record = {
                 let k = lock_kernel(&ctx.kernel)?;
                 k.prepare_attenuate_cap(
@@ -1523,7 +2665,7 @@ async fn dispatch_syscall(
 
         SyscallRequest::CapRevoke { cap_id } => {
             let _mutation = ctx.mutation_lock.lock().await;
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let (owner, to_revoke) = {
                 let k = lock_kernel(&ctx.kernel)?;
                 preview_revoke_cascade(&k, cap_id)?
@@ -1566,7 +2708,7 @@ async fn dispatch_syscall(
         } => {
             let cap = {
                 let k = lock_kernel(&ctx.kernel)?;
-                k.verify_agent_cap(agent_id, cap_id, now_ms())
+                k.verify_agent_cap(agent_id, cap_id, read_now_ms(ctx, actor_uid))
             };
             let (cap, _tok) = match cap {
                 Ok(v) => v,
@@ -1592,7 +2734,7 @@ async fn dispatch_syscall(
         } => {
             let cap = {
                 let k = lock_kernel(&ctx.kernel)?;
-                k.verify_agent_cap(agent_id, cap_id, now_ms())
+                k.verify_agent_cap(agent_id, cap_id, read_now_ms(ctx, actor_uid))
             };
             let (cap, _tok) = match cap {
                 Ok(v) => v,
@@ -1616,7 +2758,7 @@ async fn dispatch_syscall(
         } => {
             let cap = {
                 let k = lock_kernel(&ctx.kernel)?;
-                k.verify_agent_cap(agent_id, cap_id, now_ms())
+                k.verify_agent_cap(agent_id, cap_id, read_now_ms(ctx, actor_uid))
             };
             let (cap, cap_token) = match cap {
                 Ok(v) => v,
@@ -1632,6 +2774,7 @@ async fn dispatch_syscall(
                 agent_id,
                 &cap,
                 cap_token,
+                &[],
                 ExecInvocation {
                     bin: &bin,
                     args,
@@ -1649,6 +2792,52 @@ async fn dispatch_syscall(
             })
         }
 
+        SyscallRequest::HttpFetch {
+            agent_id,
+            cap_id,
+            method,
+            url,
+            headers,
+            timeout_ms,
+        } => {
+            let cap = {
+                let k = lock_kernel(&ctx.kernel)?;
+                k.verify_agent_cap(agent_id, cap_id, read_now_ms(ctx, actor_uid))
+            };
+            let (cap, cap_token) = match cap {
+                Ok(v) => v,
+                Err(e) => {
+                    let pe = map_kernel_err(e);
+                    ctx.metrics
+                        .net_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "HttpFetch", &pe).await;
+                    return Err(pe);
+                }
+            };
+            let out = execute_http_fetch_audited(
+                ctx,
+                actor_uid,
+                agent_id,
+                &cap,
+                cap_token,
+                &[],
+                method,
+                &url,
+                &headers,
+                timeout_ms.unwrap_or(DEFAULT_NET_TIMEOUT_MS),
+            )
+            .await?;
+            Ok(ResponsePayload::HttpFetchResult {
+                status: out.status,
+                final_url: out.final_url,
+                headers: out.headers,
+                body_utf8: out.body_utf8,
+                bytes: out.bytes,
+                truncated: out.truncated,
+            })
+        }
+
         SyscallRequest::SemFsIndex { root_path } => {
             let _heavy = ctx
                 .heavy_ops
@@ -1657,7 +2846,7 @@ async fn dispatch_syscall(
                 .await
                 .map_err(|_| proto_err(ErrorCode::Internal, "heavy op semaphore closed"))?;
             let protected = lock_kernel(&ctx.kernel)?.protected_paths().to_vec();
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let semfs = ctx.semfs.clone();
             let stats_res = tokio::task::spawn_blocking(move || {
                 semfs.index_directory(&root_path, &protected, now)
@@ -1737,7 +2926,7 @@ async fn dispatch_syscall(
             .map_err(map_kernel_err)?
             .ok_or_else(|| map_kernel_err(KernelError::PageNotFound(page_id)))?;
 
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let (page, turn) = lock_kernel(&ctx.kernel)?
                 .insert_faulted_copy(agent_id, page_id, evicted.content, now)
                 .map_err(map_kernel_err)?;
@@ -1763,9 +2952,47 @@ async fn dispatch_syscall(
             Ok(ResponsePayload::VcmFaultedIn { page })
         }
 
-        SyscallRequest::SubscribeEvents { after_seq, limit } => {
+        SyscallRequest::SubscribeEvents {
+            after_seq,
+            limit,
+            wait_ms,
+        } => {
+            let max_items = limit.unwrap_or(50);
+            let wait = wait_ms.unwrap_or(0).min(MAX_SUBSCRIBE_WAIT_MS);
+            if wait == 0 {
+                let (events, dropped_before_seq) =
+                    lock_kernel(&ctx.kernel)?.events_after(after_seq, max_items);
+                return Ok(ResponsePayload::Events {
+                    events,
+                    dropped_before_seq,
+                });
+            }
+
+            let notify = lock_kernel(&ctx.kernel)?.event_notify();
+            let notified = notify.notified();
+            tokio::pin!(notified);
+            // Register waiter BEFORE checking buffer to prevent lost wakeups.
+            notified.as_mut().enable();
+
             let (events, dropped_before_seq) =
-                lock_kernel(&ctx.kernel)?.events_after(after_seq, limit.unwrap_or(50));
+                lock_kernel(&ctx.kernel)?.events_after(after_seq, max_items);
+            if !events.is_empty() || dropped_before_seq.is_some() {
+                return Ok(ResponsePayload::Events {
+                    events,
+                    dropped_before_seq,
+                });
+            }
+
+            let _ = tokio::time::timeout(Duration::from_millis(wait), async {
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = ctx.shutdown.cancelled() => {}
+                }
+            })
+            .await;
+
+            let (events, dropped_before_seq) =
+                lock_kernel(&ctx.kernel)?.events_after(after_seq, max_items);
             Ok(ResponsePayload::Events {
                 events,
                 dropped_before_seq,
@@ -1788,6 +3015,56 @@ async fn dispatch_syscall(
                 .await
                 .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
             Ok(ResponsePayload::AuditVerified(res))
+        }
+
+        SyscallRequest::AuditVerifyTip {
+            expected_seq,
+            expected_hash,
+        } => {
+            let res = ctx
+                .audit
+                .verify_chain_with_tip(Some((expected_seq, expected_hash)))
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
+            Ok(ResponsePayload::AuditVerified(res))
+        }
+
+        SyscallRequest::AuditCheckpoint => {
+            let ts = read_now_ms(ctx, actor_uid);
+            // Log AuditCheckpointed BEFORE anchoring so the returned (last_seq, tip_hash)
+            // immediately matches the live chain tip for `AuditVerifyTip`.
+            audit_normal(
+                ctx,
+                actor_uid,
+                None,
+                "AuditCheckpointed",
+                json!({ "requested_at_ms": ts }),
+            )
+            .await;
+            ctx.audit
+                .flush()
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
+            let record = ctx
+                .audit
+                .checkpoint(ts)
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
+            Ok(ResponsePayload::AuditCheckpointed(record))
+        }
+
+        SyscallRequest::AuditExport { after_seq, limit } => {
+            let (jsonl, count, last_seq, truncated) = ctx
+                .audit
+                .export_jsonl(after_seq.unwrap_or(0), limit.unwrap_or(500))
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?;
+            Ok(ResponsePayload::AuditExported {
+                jsonl,
+                count,
+                last_seq,
+                truncated,
+            })
         }
     }
 }
@@ -1822,12 +3099,16 @@ fn preview_revoke_cascade(
     Ok((owner, newly_revoked))
 }
 
+/// N4: Mirrors `Scheduler::kill_cascade` surviving-ancestor refund walk,
+/// aggregating refunds deterministically in first-seen ancestor order.
 fn preview_kill_cascade(
     kernel: &Kernel,
     root_agent_id: AgentId,
 ) -> Result<KillAgentResult, ProtocolError> {
     let agents = kernel.list_agents();
-    let Some(root) = agents.iter().find(|a| a.agent_id == root_agent_id) else {
+    let by_id: HashMap<AgentId, &aether_proto::AgentInfo> =
+        agents.iter().map(|a| (a.agent_id, a)).collect();
+    let Some(root) = by_id.get(&root_agent_id) else {
         return Err(map_kernel_err(KernelError::AgentNotFound(root_agent_id)));
     };
     if root.state == AgentState::Terminated {
@@ -1849,9 +3130,11 @@ fn preview_kill_cascade(
     }
 
     let mut terminated_agents = Vec::new();
-    let mut parent_refunds = Vec::new();
+    let mut refund_order: Vec<AgentId> = Vec::new();
+    let mut refund_totals: HashMap<AgentId, u64> = HashMap::new();
+
     for id in &subtree {
-        let Some(a) = agents.iter().find(|x| x.agent_id == *id) else {
+        let Some(a) = by_id.get(id) else {
             continue;
         };
         if a.state == AgentState::Terminated {
@@ -1860,17 +3143,35 @@ fn preview_kill_cascade(
         terminated_agents.push(*id);
         let unused = a.token_budget_total.saturating_sub(a.token_budget_used);
         if unused > 0 {
-            if let Some(pid) = a.parent_id {
-                if !visited.contains(&pid) {
-                    if let Some(parent) = agents.iter().find(|x| x.agent_id == pid) {
-                        if parent.state != AgentState::Terminated {
-                            parent_refunds.push((pid, unused));
-                        }
-                    }
+            // Walk upward to the nearest surviving ancestor outside `visited`.
+            let mut cur_parent = a.parent_id;
+            let mut seen_anc = HashSet::new();
+            while let Some(pid) = cur_parent {
+                if !seen_anc.insert(pid) {
+                    break;
                 }
+                let Some(parent) = by_id.get(&pid) else {
+                    break;
+                };
+                if !visited.contains(&pid)
+                    && !matches!(parent.state, AgentState::Terminated | AgentState::Preempted)
+                {
+                    let entry = refund_totals.entry(pid).or_insert_with(|| {
+                        refund_order.push(pid);
+                        0
+                    });
+                    *entry = entry.saturating_add(unused);
+                    break;
+                }
+                cur_parent = parent.parent_id;
             }
         }
     }
+
+    let parent_refunds: Vec<(AgentId, u64)> = refund_order
+        .into_iter()
+        .map(|pid| (pid, refund_totals[&pid]))
+        .collect();
 
     let all_caps = kernel.list_caps(None);
     let term_set: HashSet<AgentId> = terminated_agents.iter().copied().collect();
@@ -1911,11 +3212,18 @@ async fn handle_preempt(
     guard: &mut TurnGuard,
     reason: &str,
 ) -> Result<ResponsePayload, ProtocolError> {
-    let now = now_ms();
+    let now = read_now_ms(ctx, actor_uid);
     let info = {
         let mut k = lock_kernel(&ctx.kernel)?;
         k.clear_ephemeral(agent_id);
-        k.mark_preempted(agent_id, now).map_err(map_kernel_err)?
+        let i = k.mark_preempted(agent_id, now).map_err(map_kernel_err)?;
+        k.record_event(
+            "TurnCompleted",
+            Some(agent_id),
+            json!({ "outcome": "Preempted", "steps": steps_taken, "tokens_used": turn_tokens_used }),
+            now,
+        );
+        i
     };
     let st = ctx.state.clone();
     tokio::task::spawn_blocking(move || {
@@ -1929,7 +3237,9 @@ async fn handle_preempt(
     .await
     .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
     .map_err(map_kernel_err)?;
+    persist_clock_bg(ctx, now);
 
+    ctx.metrics.turns_preempted.fetch_add(1, Ordering::Relaxed);
     audit_critical(
         ctx,
         actor_uid,
@@ -1953,7 +3263,26 @@ async fn handle_preempt(
     })
 }
 
-async fn handle_ask(
+fn measure_prompt_chars(req: &InferenceRequest) -> usize {
+    let mut chars = 0usize;
+    for m in &req.messages {
+        chars = chars.saturating_add(m.content.chars().count());
+        if let Some(calls) = &m.tool_calls {
+            if let Ok(j) = serde_json::to_string(calls) {
+                chars = chars.saturating_add(j.chars().count());
+            }
+        }
+    }
+    if !req.tools.is_empty() {
+        if let Ok(j) = serde_json::to_string(&req.tools) {
+            chars = chars.saturating_add(j.chars().count());
+        }
+    }
+    chars
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_ask_inner(
     ctx: &DaemonCtx,
     actor_uid: u32,
     agent_id: AgentId,
@@ -1961,12 +3290,17 @@ async fn handle_ask(
     max_steps: u32,
     recall_query: Option<String>,
     recall_k: usize,
+    acquire_turn_gate: bool,
+    extra_cancel: Vec<CancellationToken>,
 ) -> Result<ResponsePayload, ProtocolError> {
-    // 1. Atomic admission: acquire TurnGate permit, verify Ready + Infer cap + budget, transition Ready -> Inferring.
-    let _turn_permit = ctx.turn_gate.acquire().await.map_err(map_kernel_err)?;
+    let _turn_permit = if acquire_turn_gate {
+        Some(ctx.turn_gate.acquire().await.map_err(map_kernel_err)?)
+    } else {
+        None
+    };
 
     let turn_token = {
-        let now = now_ms();
+        let now = read_now_ms(ctx, actor_uid);
         let res = (|| -> Result<CancellationToken, ProtocolError> {
             let mut k = lock_kernel(&ctx.kernel)?;
             let agent = k
@@ -2002,6 +3336,12 @@ async fn handle_ask(
                 .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
             k.transition_agent(agent_id, AgentState::Inferring, now)
                 .map_err(map_kernel_err)?;
+            k.record_event(
+                "TurnStarted",
+                Some(agent_id),
+                json!({ "max_steps": max_steps.max(1) }),
+                now,
+            );
             Ok(tok)
         })();
         match res {
@@ -2013,12 +3353,23 @@ async fn handle_ask(
         }
     };
 
-    let mut guard = TurnGuard::new(ctx.kernel.clone(), ctx.state.clone(), agent_id);
-    let combined_cancel = combine_cancel(&turn_token, &ctx.shutdown);
+    let _active_turn = ActiveTurnGuard::new(ctx.metrics.clone());
+    let mut guard = TurnGuard::new(
+        ctx.kernel.clone(),
+        ctx.state.clone(),
+        ctx.clock.clone(),
+        agent_id,
+    );
+
+    let mut cancel_tokens = Vec::with_capacity(2 + extra_cancel.len());
+    cancel_tokens.push(turn_token.clone());
+    cancel_tokens.push(ctx.shutdown.clone());
+    cancel_tokens.extend(extra_cancel);
+    let combined_cancel = combine_cancel(&cancel_tokens);
 
     {
         let st = ctx.state.clone();
-        let now = now_ms();
+        let now = read_now_ms(ctx, actor_uid);
         tokio::task::spawn_blocking(move || {
             st.update_agent_state(agent_id, AgentState::Inferring, now)
         })
@@ -2027,7 +3378,6 @@ async fn handle_ask(
         .map_err(map_kernel_err)?;
     }
 
-    // 2. Optional SemFS recall into Zone 2 (requires BOTH active SemFsQuery + FsRead caps).
     if let Some(q) = recall_query {
         let hits = execute_semfs_query(ctx, actor_uid, agent_id, &q, recall_k, true).await?;
         if !hits.is_empty() {
@@ -2035,14 +3385,15 @@ async fn handle_ask(
             for (i, h) in hits.iter().enumerate() {
                 text.push_str(&format!("[{}] ({}) {}\n", i + 1, h.path, h.text));
             }
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let mut k = lock_kernel(&ctx.kernel)?;
             if let Ok(vcm) = k.inspect_vcm(agent_id) {
                 let avail = vcm
                     .effective_limit
                     .saturating_sub(vcm.zone0_tokens.saturating_add(vcm.zone1_tokens));
                 if avail > 0 {
-                    let fitted = truncate_to_tokens(&text, avail);
+                    let fitted =
+                        truncate_to_tokens_with_milli(&text, avail, vcm.chars_per_token_milli);
                     let _ = k.push_ephemeral(agent_id, fitted, PRIORITY_SEMFS_RECALL, now);
                 }
             }
@@ -2054,9 +3405,8 @@ async fn handle_ask(
     let mut user_committed = false;
 
     for step in 0..max_steps.max(1) {
-        // 3. Pre-flight budget check & prompt assembly.
         let req_res: Result<Option<InferenceRequest>, ProtocolError> = (|| {
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let k = lock_kernel(&ctx.kernel)?;
             let agent = k
                 .get_agent(agent_id)
@@ -2071,10 +3421,9 @@ async fn handle_ask(
                 });
             }
 
-            let est_prompt: u64 = messages
-                .iter()
-                .map(|m| estimate_page_tokens(&m.content, m.tool_calls.as_deref()) as u64)
-                .sum();
+            let est_prompt = k
+                .estimate_agent_message_tokens(agent_id, &messages)
+                .map_err(map_kernel_err)? as u64;
             if agent.token_budget_used.saturating_add(est_prompt) > agent.token_budget_total {
                 Ok(None)
             } else {
@@ -2129,11 +3478,12 @@ async fn handle_ask(
             .await;
         };
 
-        // 4. Cooperative yield + inference racing cancellation.
+        let prompt_chars = measure_prompt_chars(&req);
+        let inf_start = Instant::now();
         tokio::task::yield_now().await;
         let resp = tokio::select! {
             _ = combined_cancel.0.cancelled() => {
-                let now = now_ms();
+                let now = read_now_ms(ctx, actor_uid);
                 let (transitioned, budget_remaining) = {
                     let mut k = lock_kernel(&ctx.kernel)?;
                     k.clear_ephemeral(agent_id);
@@ -2146,6 +3496,12 @@ async fn handle_ask(
                     } else {
                         false
                     };
+                    k.record_event(
+                        "TurnCompleted",
+                        Some(agent_id),
+                        json!({ "outcome": "Cancelled", "steps": step, "tokens_used": turn_tokens_used }),
+                        now,
+                    );
                     let remaining = k
                         .get_agent(agent_id)
                         .map(|a| a.token_budget_total.saturating_sub(a.token_budget_used))
@@ -2159,6 +3515,7 @@ async fn handle_ask(
                     })
                     .await;
                 }
+                ctx.metrics.turns_cancelled.fetch_add(1, Ordering::Relaxed);
                 guard.disarm();
                 return Ok(ResponsePayload::AskResult {
                     outcome: AskOutcome::Cancelled,
@@ -2170,11 +3527,23 @@ async fn handle_ask(
             }
             res = ctx.provider.complete(req) => res.map_err(map_kernel_err)?,
         };
+        ctx.metrics
+            .inference_latency
+            .record_ms(inf_start.elapsed().as_millis() as u64);
 
-        // 5. Post-call budget accounting.
+        // Adaptive in-memory token calibration ONLY for live OpenAI provider.
+        if ctx.provider.name() == "openai"
+            && resp.prompt_tokens > 0
+            && prompt_chars >= MIN_CALIBRATION_PROMPT_CHARS
+        {
+            if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+                let _ = k.record_token_calibration(agent_id, prompt_chars, resp.prompt_tokens);
+            }
+        }
+
         let step_tokens = (resp.prompt_tokens as u64).saturating_add(resp.completion_tokens as u64);
         let over_budget = {
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             let mut k = lock_kernel(&ctx.kernel)?;
             let agent = k
                 .get_agent(agent_id)
@@ -2185,6 +3554,17 @@ async fn handle_ask(
                 k.charge_tokens(agent_id, step_tokens, now)
                     .map_err(map_kernel_err)?;
                 turn_tokens_used = turn_tokens_used.saturating_add(step_tokens);
+                k.record_event(
+                    "StepCompleted",
+                    Some(agent_id),
+                    json!({
+                        "step": step,
+                        "prompt_tokens": resp.prompt_tokens,
+                        "completion_tokens": resp.completion_tokens,
+                        "tool_calls": resp.tool_calls.len(),
+                    }),
+                    now,
+                );
                 false
             }
         };
@@ -2201,26 +3581,23 @@ async fn handle_ask(
             .await;
         }
 
-        // Commit staged user prompt on step 0 only after passing budget check.
         if !user_committed {
-            let now = now_ms();
-            let (appended, evicted) = lock_kernel(&ctx.kernel)?
-                .append_history(
-                    agent_id,
-                    MessageRole::User,
-                    prompt.clone(),
-                    HistoryPageOptions::default(),
-                    now,
-                )
-                .map_err(map_kernel_err)?;
-            persist_and_index_history(ctx, agent_id, appended, evicted).await?;
+            let now = read_now_ms(ctx, actor_uid);
+            append_and_persist_history(
+                ctx,
+                agent_id,
+                MessageRole::User,
+                prompt.clone(),
+                HistoryPageOptions::default(),
+                now,
+            )
+            .await?;
             user_committed = true;
         }
 
-        // 6. Execute tool calls if any.
         if !resp.tool_calls.is_empty() {
             let tool_group_id = Uuid::new_v4();
-            let now = now_ms();
+            let now = read_now_ms(ctx, actor_uid);
             {
                 let mut k = lock_kernel(&ctx.kernel)?;
                 k.transition_agent(agent_id, AgentState::WaitingTool, now)
@@ -2236,44 +3613,116 @@ async fn handle_ask(
                 .map_err(map_kernel_err)?;
             }
 
-            let (asst_page, asst_ev) = lock_kernel(&ctx.kernel)?
-                .append_history(
+            append_and_persist_history(
+                ctx,
+                agent_id,
+                MessageRole::Assistant,
+                resp.content.unwrap_or_default(),
+                HistoryPageOptions {
+                    tool_calls: Some(resp.tool_calls.clone()),
+                    tool_call_id: None,
+                    tool_group_id: Some(tool_group_id),
+                    priority: None,
+                },
+                now,
+            )
+            .await?;
+
+            for tc in resp.tool_calls {
+                {
+                    let now_ts = read_now_ms(ctx, actor_uid);
+                    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+                        k.record_event(
+                            "ToolStarted",
+                            Some(agent_id),
+                            json!({ "tool": tc.name, "call_id": tc.call_id }),
+                            now_ts,
+                        );
+                    }
+                }
+                let tool_output = run_ask_tool(
+                    ctx,
+                    actor_uid,
                     agent_id,
-                    MessageRole::Assistant,
-                    resp.content.unwrap_or_default(),
+                    &tc.name,
+                    &tc.arguments,
+                    combined_cancel.0.clone(),
+                )
+                .await;
+                let tnow = read_now_ms(ctx, actor_uid);
+                {
+                    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+                        k.record_event(
+                            "ToolCompleted",
+                            Some(agent_id),
+                            json!({ "tool": tc.name, "call_id": tc.call_id, "bytes": tool_output.len() }),
+                            tnow,
+                        );
+                    }
+                }
+                // N5: If agent turn token was cancelled while tool ran (e.g. PauseAgent during bwrap),
+                // return AskOutcome::Cancelled cleanly.
+                if combined_cancel.0.is_cancelled() {
+                    let (transitioned, budget_remaining) = {
+                        let mut k = lock_kernel(&ctx.kernel)?;
+                        k.clear_ephemeral(agent_id);
+                        let st = k.get_agent(agent_id).map(|a| a.state);
+                        let transitioned = if matches!(
+                            st,
+                            Some(AgentState::Inferring | AgentState::WaitingTool)
+                        ) {
+                            k.transition_agent(agent_id, AgentState::Ready, tnow)
+                                .is_ok()
+                        } else {
+                            false
+                        };
+                        k.record_event(
+                            "TurnCompleted",
+                            Some(agent_id),
+                            json!({ "outcome": "Cancelled", "steps": step + 1, "tokens_used": turn_tokens_used }),
+                            tnow,
+                        );
+                        let rem = k
+                            .get_agent(agent_id)
+                            .map(|a| a.token_budget_total.saturating_sub(a.token_budget_used))
+                            .unwrap_or(0);
+                        (transitioned, rem)
+                    };
+                    if transitioned {
+                        let st = ctx.state.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            st.update_agent_state(agent_id, AgentState::Ready, tnow)
+                        })
+                        .await;
+                    }
+                    ctx.metrics.turns_cancelled.fetch_add(1, Ordering::Relaxed);
+                    guard.disarm();
+                    return Ok(ResponsePayload::AskResult {
+                        outcome: AskOutcome::Cancelled,
+                        answer: None,
+                        steps_taken: step + 1,
+                        tokens_used: turn_tokens_used,
+                        budget_remaining,
+                    });
+                }
+
+                append_and_persist_history(
+                    ctx,
+                    agent_id,
+                    MessageRole::Tool,
+                    tool_output,
                     HistoryPageOptions {
-                        tool_calls: Some(resp.tool_calls.clone()),
-                        tool_call_id: None,
+                        tool_calls: None,
+                        tool_call_id: Some(tc.call_id),
                         tool_group_id: Some(tool_group_id),
                         priority: None,
                     },
-                    now,
+                    tnow,
                 )
-                .map_err(map_kernel_err)?;
-            persist_and_index_history(ctx, agent_id, asst_page, asst_ev).await?;
-
-            for tc in resp.tool_calls {
-                let tool_output =
-                    run_ask_tool(ctx, actor_uid, agent_id, &tc.name, &tc.arguments).await;
-                let tnow = now_ms();
-                let (tool_page, tool_ev) = lock_kernel(&ctx.kernel)?
-                    .append_history(
-                        agent_id,
-                        MessageRole::Tool,
-                        tool_output,
-                        HistoryPageOptions {
-                            tool_calls: None,
-                            tool_call_id: Some(tc.call_id),
-                            tool_group_id: Some(tool_group_id),
-                            priority: None,
-                        },
-                        tnow,
-                    )
-                    .map_err(map_kernel_err)?;
-                persist_and_index_history(ctx, agent_id, tool_page, tool_ev).await?;
+                .await?;
             }
 
-            let rnow = now_ms();
+            let rnow = read_now_ms(ctx, actor_uid);
             {
                 let mut k = lock_kernel(&ctx.kernel)?;
                 k.transition_agent(agent_id, AgentState::Inferring, rnow)
@@ -2291,19 +3740,18 @@ async fn handle_ask(
             continue;
         }
 
-        // 7. Final completion.
-        let now = now_ms();
+        // Final completion.
+        let now = read_now_ms(ctx, actor_uid);
         let answer = resp.content.unwrap_or_default();
-        let (final_page, final_ev) = lock_kernel(&ctx.kernel)?
-            .append_history(
-                agent_id,
-                MessageRole::Assistant,
-                answer.clone(),
-                HistoryPageOptions::default(),
-                now,
-            )
-            .map_err(map_kernel_err)?;
-        persist_and_index_history(ctx, agent_id, final_page, final_ev).await?;
+        append_and_persist_history(
+            ctx,
+            agent_id,
+            MessageRole::Assistant,
+            answer.clone(),
+            HistoryPageOptions::default(),
+            now,
+        )
+        .await?;
 
         let (turn, budget_used, budget_remaining) = {
             let mut k = lock_kernel(&ctx.kernel)?;
@@ -2312,6 +3760,12 @@ async fn handle_ask(
             let info = k
                 .transition_agent(agent_id, AgentState::Ready, now)
                 .map_err(map_kernel_err)?;
+            k.record_event(
+                "TurnCompleted",
+                Some(agent_id),
+                json!({ "outcome": "Completed", "steps": step + 1, "tokens_used": turn_tokens_used }),
+                now,
+            );
             (
                 turn,
                 info.token_budget_used,
@@ -2332,7 +3786,9 @@ async fn handle_ask(
         .await
         .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
         .map_err(map_kernel_err)?;
+        persist_clock_bg(ctx, now);
 
+        ctx.metrics.turns_completed.fetch_add(1, Ordering::Relaxed);
         drop(combined_cancel);
         guard.disarm();
         return Ok(ResponsePayload::AskResult {
@@ -2344,8 +3800,8 @@ async fn handle_ask(
         });
     }
 
-    // Max steps exhausted without a final text reply.
-    let now = now_ms();
+    // Max steps exhausted.
+    let now = read_now_ms(ctx, actor_uid);
     let (turn, budget_used, budget_remaining) = {
         let mut k = lock_kernel(&ctx.kernel)?;
         let turn = k.increment_turn(agent_id, now).map_err(map_kernel_err)?;
@@ -2353,6 +3809,12 @@ async fn handle_ask(
         let info = k
             .transition_agent(agent_id, AgentState::Ready, now)
             .map_err(map_kernel_err)?;
+        k.record_event(
+            "TurnCompleted",
+            Some(agent_id),
+            json!({ "outcome": "MaxStepsReached", "steps": max_steps.max(1), "tokens_used": turn_tokens_used }),
+            now,
+        );
         (
             turn,
             info.token_budget_used,
@@ -2367,7 +3829,9 @@ async fn handle_ask(
     .await
     .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
     .map_err(map_kernel_err)?;
+    persist_clock_bg(ctx, now);
 
+    ctx.metrics.turns_completed.fetch_add(1, Ordering::Relaxed);
     drop(combined_cancel);
     guard.disarm();
     Ok(ResponsePayload::AskResult {
@@ -2496,16 +3960,71 @@ async fn run_ask_tool(
     agent_id: AgentId,
     tool_name: &str,
     args: &serde_json::Value,
+    turn_cancel: CancellationToken,
 ) -> String {
     let mut normalized_args = args.clone();
-    if tool_name == "exec" {
-        if let Some(bin_str) = args.get("bin").and_then(|v| v.as_str()) {
-            let bin_pb = PathBuf::from(bin_str);
-            match tokio::task::spawn_blocking(move || canonicalize_exec_bin(&bin_pb)).await {
+    match tool_name {
+        "exec" => {
+            if let Some(bin_str) = args.get("bin").and_then(|v| v.as_str()) {
+                let bin_pb = PathBuf::from(bin_str);
+                match tokio::task::spawn_blocking(move || canonicalize_exec_bin(&bin_pb)).await {
+                    Ok(Ok(canon)) => {
+                        if let Some(obj) = normalized_args.as_object_mut() {
+                            obj.insert(
+                                "bin".to_string(),
+                                serde_json::Value::String(canon.to_string_lossy().into_owned()),
+                            );
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        let pe = map_sandbox_err(e);
+                        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe)
+                            .await;
+                        return format_tool_error(&pe);
+                    }
+                    Err(e) => {
+                        return format_tool_error(&proto_err(ErrorCode::Internal, e.to_string()));
+                    }
+                }
+            }
+        }
+        "http_fetch" => {
+            let Some(url_str) = args.get("url").and_then(|v| v.as_str()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "http_fetch missing 'url' string",
+                ));
+            };
+            match normalize_url_for_cap(url_str) {
+                Ok((scheme, host, port)) => {
+                    if let Some(obj) = normalized_args.as_object_mut() {
+                        obj.insert("_scheme".to_string(), serde_json::Value::String(scheme));
+                        obj.insert("_host".to_string(), serde_json::Value::String(host));
+                        obj.insert("_port".to_string(), serde_json::Value::from(port));
+                    }
+                }
+                Err(pe) => {
+                    ctx.metrics
+                        .net_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                    return format_tool_error(&pe);
+                }
+            }
+        }
+        "semfs_index" => {
+            let Some(root_str) = args.get("root_path").and_then(|v| v.as_str()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "semfs_index missing 'root_path' string",
+                ));
+            };
+            let pb = PathBuf::from(root_str);
+            match tokio::task::spawn_blocking(move || canonicalize_dir_nosymlink(&pb)).await {
                 Ok(Ok(canon)) => {
                     if let Some(obj) = normalized_args.as_object_mut() {
                         obj.insert(
-                            "bin".to_string(),
+                            "root_path".to_string(),
                             serde_json::Value::String(canon.to_string_lossy().into_owned()),
                         );
                     }
@@ -2520,6 +4039,7 @@ async fn run_ask_tool(
                 }
             }
         }
+        _ => {}
     }
 
     let resolved = {
@@ -2527,12 +4047,22 @@ async fn run_ask_tool(
             Ok(g) => g,
             Err(e) => return format_tool_error(&e),
         };
-        k.resolve_tool_cap(agent_id, tool_name, &normalized_args, now_ms())
+        k.resolve_tool_cap(
+            agent_id,
+            tool_name,
+            &normalized_args,
+            read_now_ms(ctx, actor_uid),
+        )
     };
     let (cap, cap_token) = match resolved {
         Ok(v) => v,
         Err(e) => {
             let pe = map_kernel_err(e);
+            if tool_name == "http_fetch" {
+                ctx.metrics
+                    .net_denials_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
             return format_tool_error(&pe);
         }
@@ -2619,6 +4149,7 @@ async fn run_ask_tool(
                 agent_id,
                 &cap,
                 cap_token,
+                &[turn_cancel],
                 ExecInvocation {
                     bin,
                     args: exec_args,
@@ -2656,9 +4187,331 @@ async fn run_ask_tool(
                 Err(pe) => format_tool_error(&pe),
             }
         }
+        "semfs_index" => {
+            let Some(canon_str) = normalized_args.get("root_path").and_then(|v| v.as_str()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "semfs_index missing canonical root_path",
+                ));
+            };
+            let _heavy = match ctx.heavy_ops.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::Internal,
+                        "heavy op semaphore closed",
+                    ));
+                }
+            };
+            let protected = match lock_kernel(&ctx.kernel) {
+                Ok(k) => k.protected_paths().to_vec(),
+                Err(e) => return format_tool_error(&e),
+            };
+            let semfs = ctx.semfs.clone();
+            let root_pb = PathBuf::from(canon_str);
+            let now = read_now_ms(ctx, actor_uid);
+            let stats_res = tokio::task::spawn_blocking(move || {
+                semfs.index_directory(&root_pb, &protected, now)
+            })
+            .await;
+            let stats = match stats_res {
+                Ok(Ok(s)) => s,
+                Ok(Err(e)) => {
+                    let pe = map_semfs_err(e);
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                    return format_tool_error(&pe);
+                }
+                Err(e) => {
+                    return format_tool_error(&proto_err(ErrorCode::Internal, e.to_string()));
+                }
+            };
+            ctx.metrics.tools_executed.fetch_add(1, Ordering::Relaxed);
+            if let Err(pe) = audit_critical(
+                ctx,
+                actor_uid,
+                Some(agent_id),
+                "ToolExec",
+                json!({
+                    "tool": "semfs_index",
+                    "root_path": canon_str,
+                    "files_scanned": stats.files_scanned,
+                    "files_updated": stats.files_updated,
+                    "files_skipped": stats.files_skipped,
+                    "files_removed": stats.files_removed,
+                }),
+            )
+            .await
+            {
+                return format_tool_error(&pe);
+            }
+            json!({
+                "files_scanned": stats.files_scanned,
+                "files_updated": stats.files_updated,
+                "files_skipped": stats.files_skipped,
+                "files_removed": stats.files_removed,
+            })
+            .to_string()
+        }
+        "http_fetch" => {
+            let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "http_fetch missing 'url' string",
+                ));
+            };
+            let method = match args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_ascii_uppercase())
+                .as_deref()
+            {
+                None | Some("GET") => HttpMethod::Get,
+                Some("HEAD") => HttpMethod::Head,
+                Some(other) => {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        format!("unsupported http_fetch method '{other}'"),
+                    ));
+                }
+            };
+            let headers: Vec<(String, String)> = args
+                .get("headers")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|pair| {
+                            let p = pair.as_array()?;
+                            Some((
+                                p.first()?.as_str()?.to_string(),
+                                p.get(1)?.as_str()?.to_string(),
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(DEFAULT_NET_TIMEOUT_MS);
+            match execute_http_fetch_audited(
+                ctx,
+                actor_uid,
+                agent_id,
+                &cap,
+                cap_token,
+                &[turn_cancel],
+                method,
+                url,
+                &headers,
+                timeout_ms,
+            )
+            .await
+            {
+                Ok(out) => json!({
+                    "status": out.status,
+                    "final_url": out.final_url,
+                    "bytes": out.bytes,
+                    "truncated": out.truncated,
+                    "body_utf8": out.body_utf8,
+                })
+                .to_string(),
+                Err(pe) => format_tool_error(&pe),
+            }
+        }
+        "delegate_goldfish" => {
+            let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "delegate_goldfish missing 'prompt' string",
+                ));
+            };
+            let Some(token_budget) = args.get("token_budget").and_then(|v| v.as_u64()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "delegate_goldfish missing 'token_budget' integer",
+                ));
+            };
+            let system_prompt = args
+                .get("system_prompt")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let name = args.get("name").and_then(|v| v.as_str()).map(String::from);
+            let max_steps = args
+                .get("max_steps")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .unwrap_or(DEFAULT_MAX_STEPS)
+                .clamp(1, MAX_DELEGATE_STEPS);
+            let path_bounds = args
+                .get("path_bounds")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(PathBuf::from))
+                        .collect()
+                });
+            let recall_query = args
+                .get("recall_query")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let recall_k = args
+                .get("recall_k")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(DEFAULT_RECALL_K);
+            let ttl_secs = args
+                .get("ttl_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(DEFAULT_TTL_SECS);
+
+            match handle_delegate_goldfish(
+                ctx,
+                actor_uid,
+                DelegateRequest {
+                    parent_agent_id: agent_id,
+                    cap_id: Some(cap.cap_id),
+                    name,
+                    system_prompt,
+                    prompt: prompt.to_string(),
+                    token_budget,
+                    max_steps,
+                    path_bounds,
+                    recall_query,
+                    recall_k,
+                    ttl_secs,
+                    nested: true,
+                    parent_turn_token: Some(turn_cancel),
+                },
+            )
+            .await
+            {
+                Ok(ResponsePayload::DelegatedGoldfishResult {
+                    child_agent_id,
+                    outcome,
+                    answer,
+                    steps_taken,
+                    tokens_used,
+                    budget_refunded,
+                }) => json!({
+                    "child_agent_id": child_agent_id,
+                    "outcome": outcome,
+                    "answer": answer,
+                    "steps_taken": steps_taken,
+                    "tokens_used": tokens_used,
+                    "budget_refunded": budget_refunded,
+                })
+                .to_string(),
+                Ok(_) => format_tool_error(&proto_err(
+                    ErrorCode::Internal,
+                    "unexpected delegate_goldfish result",
+                )),
+                Err(pe) => format_tool_error(&pe),
+            }
+        }
         other => format_tool_error(&proto_err(
             ErrorCode::CapabilityDenied,
             format!("unknown tool '{other}'"),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monotonic_clock_prevents_rollback_revival_and_latches_episode() {
+        let clock = MonotonicClock::new(10_000, Some(20_000));
+        assert!(clock.clock_rollback_detected());
+
+        let (t1, entered1) = clock.now_with_wall(10_000);
+        assert!(t1 >= 20_000);
+        assert!(!entered1, "already latched at boot");
+
+        // Recover clock past watermark -> clears in_rollback latch.
+        let (t2, entered2) = clock.now_with_wall(25_000);
+        assert_eq!(t2, 25_000);
+        assert!(!entered2);
+
+        // New rollback episode triggers latch once.
+        let (t3, entered3) = clock.now_with_wall(20_000);
+        assert!(t3 >= 25_000);
+        assert!(entered3);
+        let (t4, entered4) = clock.now_with_wall(19_000);
+        assert!(t4 >= 25_000);
+        assert!(!entered4);
+    }
+
+    #[test]
+    fn preview_kill_cascade_refunds_surviving_grandparent_n4() {
+        let mut kernel = Kernel::new(vec![]);
+        let ele = kernel
+            .spawn_agent(
+                SpawnAgentParams {
+                    name: "ele".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: None,
+                    system_prompt: "p".into(),
+                    token_budget: 200,
+                    max_context_tokens: 1024,
+                    priority: 100,
+                    initial_scopes: vec![],
+                    path_bounds: None,
+                    ttl_secs: Some(3600),
+                },
+                1000,
+            )
+            .unwrap()
+            .0
+            .agent_id;
+        let mid = kernel
+            .spawn_agent(
+                SpawnAgentParams {
+                    name: "mid".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: Some(ele),
+                    system_prompt: "p".into(),
+                    token_budget: 80,
+                    max_context_tokens: 1024,
+                    priority: 100,
+                    initial_scopes: vec![],
+                    path_bounds: None,
+                    ttl_secs: Some(3600),
+                },
+                1001,
+            )
+            .unwrap()
+            .0
+            .agent_id;
+        let gf = kernel
+            .spawn_agent(
+                SpawnAgentParams {
+                    name: "gf".into(),
+                    role: AgentRole::Goldfish,
+                    parent_id: Some(mid),
+                    system_prompt: "p".into(),
+                    token_budget: 50,
+                    max_context_tokens: 1024,
+                    priority: 100,
+                    initial_scopes: vec![],
+                    path_bounds: None,
+                    ttl_secs: Some(3600),
+                },
+                1002,
+            )
+            .unwrap()
+            .0
+            .agent_id;
+
+        // Charge mid 10 tokens so mid unused=20, gf unused=50 -> total refund to ele = 70.
+        kernel.charge_tokens(mid, 10, 1003).unwrap();
+        let preview = preview_kill_cascade(&kernel, mid).unwrap();
+        assert_eq!(preview.terminated_agents, vec![mid, gf]);
+        assert_eq!(preview.parent_refunds, vec![(ele, 70)]);
+
+        let committed = kernel.kill_agent(mid, 1004).unwrap();
+        assert_eq!(preview.parent_refunds, committed.parent_refunds);
+        assert_eq!(kernel.get_agent(ele).unwrap().token_budget_total, 190);
     }
 }

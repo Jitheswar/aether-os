@@ -8,6 +8,9 @@ use aether_sandbox::SandboxError;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 
+use crate::migrations::{
+    check_existing_user_version_ro, migrate_semfs_db, verify_quick_check, SEMFS_SCHEMA_VERSION,
+};
 use crate::{enforce_sqlite_sidecar_0600, open_sqlite_0600};
 
 pub const EMBEDDER_ID: &str = "hashed-ngram-v1";
@@ -20,52 +23,6 @@ pub const MAX_CANDIDATES: usize = 50;
 pub const RRF_K: f64 = 60.0;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 const SQL_IN_BATCH_SIZE: usize = 900;
-
-const SEMFS_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS semfs_docs (
-    doc_id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    path           TEXT NOT NULL UNIQUE,
-    namespace      TEXT NOT NULL CHECK(namespace IN ('fs', 'vcm')),
-    content_sha256 TEXT NOT NULL,
-    size_bytes     INTEGER NOT NULL,
-    mtime_ms       INTEGER NOT NULL,
-    indexed_at_ms  INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS semfs_chunks (
-    chunk_id    INTEGER PRIMARY KEY AUTOINCREMENT,
-    doc_id      INTEGER NOT NULL REFERENCES semfs_docs(doc_id) ON DELETE CASCADE,
-    chunk_index INTEGER NOT NULL,
-    text        TEXT NOT NULL,
-    byte_start  INTEGER NOT NULL,
-    byte_end    INTEGER NOT NULL
-);
-
-CREATE VIRTUAL TABLE IF NOT EXISTS semfs_fts USING fts5(
-    text,
-    content='semfs_chunks',
-    content_rowid='chunk_id',
-    tokenize='unicode61'
-);
-
-CREATE TRIGGER IF NOT EXISTS semfs_chunks_ai AFTER INSERT ON semfs_chunks BEGIN
-    INSERT INTO semfs_fts(rowid, text) VALUES (new.chunk_id, new.text);
-END;
-CREATE TRIGGER IF NOT EXISTS semfs_chunks_ad AFTER DELETE ON semfs_chunks BEGIN
-    INSERT INTO semfs_fts(semfs_fts, rowid, text) VALUES ('delete', old.chunk_id, old.text);
-END;
-CREATE TRIGGER IF NOT EXISTS semfs_chunks_au AFTER UPDATE ON semfs_chunks BEGIN
-    INSERT INTO semfs_fts(semfs_fts, rowid, text) VALUES ('delete', old.chunk_id, old.text);
-    INSERT INTO semfs_fts(rowid, text) VALUES (new.chunk_id, new.text);
-END;
-
-CREATE TABLE IF NOT EXISTS semfs_vectors (
-    chunk_id    INTEGER PRIMARY KEY REFERENCES semfs_chunks(chunk_id) ON DELETE CASCADE,
-    embedder_id TEXT NOT NULL,
-    dims        INTEGER NOT NULL,
-    vector_blob BLOB NOT NULL
-);
-";
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SemFsIndexStats {
@@ -236,9 +193,19 @@ struct DocUpsert<'a> {
 impl SemFsStore {
     pub fn open(db_path: impl AsRef<Path>) -> Result<Self, SemFsError> {
         let db_path = db_path.as_ref().to_path_buf();
+        check_existing_user_version_ro(&db_path, "semfs.db", SEMFS_SCHEMA_VERSION)
+            .map_err(|e| SemFsError::Io(std::io::Error::other(e.to_string())))?;
         let write_conn = open_sqlite_0600(&db_path)?;
         write_conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
-        write_conn.execute_batch(SEMFS_SCHEMA)?;
+        if let Err(err) = verify_quick_check(&write_conn, "semfs.db") {
+            tracing::warn!(
+                error = %err,
+                path = %db_path.display(),
+                "semfs.db quick_check failed; consider removing semfs.db and rebuilding the index"
+            );
+        }
+        migrate_semfs_db(&write_conn)
+            .map_err(|e| SemFsError::Io(std::io::Error::other(e.to_string())))?;
         enforce_sqlite_sidecar_0600(&db_path);
 
         let read_conn = Connection::open_with_flags(
@@ -253,6 +220,25 @@ impl SemFsStore {
             read_conn: Arc::new(Mutex::new(read_conn)),
             db_path,
         })
+    }
+
+    pub fn health_check(&self) -> bool {
+        let Ok(conn) = self.read_conn.lock() else {
+            return false;
+        };
+        conn.query_row("SELECT 1", [], |r| r.get::<_, i64>(0))
+            .map(|v| v == 1)
+            .unwrap_or(false)
+    }
+
+    /// Creates a consistent standalone snapshot via parameterized `VACUUM INTO ?1`.
+    pub fn backup_to(&self, dest: &Path) -> Result<(), SemFsError> {
+        let dest_str = dest
+            .to_str()
+            .ok_or_else(|| SemFsError::Io(std::io::Error::other("backup path not UTF-8")))?;
+        let conn = self.write_conn.lock().map_err(|_| SemFsError::Poisoned)?;
+        conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
     }
 
     fn upsert_doc_chunks(conn: &Connection, doc: &DocUpsert<'_>) -> Result<(), SemFsError> {
@@ -367,20 +353,24 @@ impl SemFsStore {
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
                 Err(_) => {
+                    stats.files_scanned += 1;
                     stats.files_skipped += 1;
                     continue;
                 }
             };
             for entry_res in entries {
                 let Ok(entry) = entry_res else {
+                    stats.files_scanned += 1;
                     stats.files_skipped += 1;
                     continue;
                 };
                 let Ok(ft) = entry.file_type() else {
+                    stats.files_scanned += 1;
                     stats.files_skipped += 1;
                     continue;
                 };
                 if ft.is_symlink() {
+                    stats.files_scanned += 1;
                     stats.files_skipped += 1;
                     continue;
                 }
@@ -394,6 +384,7 @@ impl SemFsStore {
                     continue;
                 }
                 if !ft.is_file() {
+                    stats.files_scanned += 1;
                     stats.files_skipped += 1;
                     continue;
                 }

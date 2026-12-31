@@ -1,10 +1,15 @@
 pub mod audit;
+pub mod config;
 pub mod daemon;
 pub mod lock;
+pub mod metrics;
+pub mod migrations;
+pub mod net;
 pub mod openai;
 pub mod semfs;
 pub mod state;
 
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -13,13 +18,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_kernel::infer::{CassetteMode, CassetteStore, InferenceResponse};
 use aether_kernel::KernelError;
+use aether_sandbox::{CgroupMode, ResourceLimits, SeccompMode};
 use rusqlite::Connection;
 use uuid::Uuid;
 
 pub use daemon::{start_daemon, DaemonError, DaemonHandle};
 
 /// Configuration selecting the `InferenceProvider` implementation used by `aetherd`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum ProviderConfig {
     Deterministic,
     Cassette {
@@ -34,6 +40,30 @@ pub enum ProviderConfig {
     },
 }
 
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProviderConfig::Deterministic => write!(f, "Deterministic"),
+            ProviderConfig::Cassette { dir, mode, inner } => f
+                .debug_struct("Cassette")
+                .field("dir", dir)
+                .field("mode", mode)
+                .field("inner", inner)
+                .finish(),
+            ProviderConfig::OpenAi {
+                base_url,
+                api_key,
+                model,
+            } => f
+                .debug_struct("OpenAi")
+                .field("base_url", base_url)
+                .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
+                .field("model", model)
+                .finish(),
+        }
+    }
+}
+
 /// Runtime configuration passed to [`start_daemon`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -42,6 +72,34 @@ pub struct DaemonConfig {
     pub provider: ProviderConfig,
     pub max_concurrent_turns: usize,
     pub bwrap_bin: PathBuf,
+    pub systemd_run_bin: PathBuf,
+    pub seccomp_mode: SeccompMode,
+    pub cgroup_mode: CgroupMode,
+    pub resource_limits: ResourceLimits,
+    pub audit_hmac_key_path: Option<PathBuf>,
+    /// Test-only escape hatch enabling loopback targets in `HttpFetch`.
+    /// Must remain `false` in production and is never exposed via CLI/env/config files.
+    pub allow_loopback_net_for_tests: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        let state_dir = PathBuf::from("/tmp/aetheros");
+        let socket_path = state_dir.join("aetherd.sock");
+        Self {
+            state_dir,
+            socket_path,
+            provider: ProviderConfig::Deterministic,
+            max_concurrent_turns: 4,
+            bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+            systemd_run_bin: PathBuf::from("/usr/bin/systemd-run"),
+            seccomp_mode: SeccompMode::Required,
+            cgroup_mode: CgroupMode::Auto,
+            resource_limits: ResourceLimits::default(),
+            audit_hmac_key_path: None,
+            allow_loopback_net_for_tests: false,
+        }
+    }
 }
 
 /// Filesystem-backed `CassetteStore` writing `<dir>/<hash>.<uuid>.tmp` (mode `0o600`)

@@ -1,7 +1,130 @@
 use aether_proto::{
-    AgentInfo, CapabilityRecord, CapabilityScope, ProtocolError, ResponsePayload, VcmInspectInfo,
-    VcmPageInfo,
+    AgentInfo, CapabilityRecord, CapabilityScope, KernelEvent, MetricsSnapshot, ProtocolError,
+    ResponsePayload, VcmInspectInfo, VcmPageInfo,
 };
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorReport {
+    pub openat2_available: bool,
+    pub bwrap_available: bool,
+    pub bwrap_version: Option<String>,
+    pub seccomp_available: bool,
+    pub cgroup_v2_available: bool,
+    pub socket_path: PathBuf,
+    pub state_dir: PathBuf,
+    pub daemon_reachable: bool,
+    pub daemon_healthy: Option<bool>,
+    pub audit_valid: Option<bool>,
+    pub ok: bool,
+}
+
+impl DoctorReport {
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "openat2_available": self.openat2_available,
+            "bwrap_available": self.bwrap_available,
+            "bwrap_version": self.bwrap_version,
+            "seccomp_available": self.seccomp_available,
+            "cgroup_v2_available": self.cgroup_v2_available,
+            "socket_path": self.socket_path,
+            "state_dir": self.state_dir,
+            "daemon_reachable": self.daemon_reachable,
+            "daemon_healthy": self.daemon_healthy,
+            "audit_valid": self.audit_valid,
+            "ok": self.ok,
+        })
+    }
+
+    pub fn format(&self, json: bool) -> String {
+        if json {
+            return serde_json::to_string(&self.to_json_value())
+                .expect("DoctorReport JSON serialization cannot fail");
+        }
+        format!(
+            "OK: {}\nOPENAT2: {}\nBWRAP: {} (version: {})\nSECCOMP: {}\nCGROUP_V2: {}\nSTATE_DIR: {}\nSOCKET_PATH: {}\nDAEMON_REACHABLE: {}\nDAEMON_HEALTHY: {}\nAUDIT_VALID: {}",
+            self.ok,
+            self.openat2_available,
+            self.bwrap_available,
+            self.bwrap_version.as_deref().unwrap_or("-"),
+            self.seccomp_available,
+            self.cgroup_v2_available,
+            self.state_dir.display(),
+            self.socket_path.display(),
+            self.daemon_reachable,
+            opt_display(&self.daemon_healthy),
+            opt_display(&self.audit_valid)
+        )
+    }
+}
+
+pub fn format_metrics_prometheus(m: &MetricsSnapshot) -> String {
+    let entries: &[(&str, &str, u64)] = &[
+        ("uptime_ms", "gauge", m.uptime_ms),
+        ("agent_count", "gauge", m.agent_count),
+        ("active_agent_count", "gauge", m.active_agent_count),
+        ("syscalls_total", "counter", m.syscalls_total),
+        ("syscall_errors_total", "counter", m.syscall_errors_total),
+        ("active_connections", "gauge", m.active_connections),
+        ("active_turns", "gauge", m.active_turns),
+        ("turns_completed", "counter", m.turns_completed),
+        ("turns_preempted", "counter", m.turns_preempted),
+        ("turns_cancelled", "counter", m.turns_cancelled),
+        ("tools_executed", "counter", m.tools_executed),
+        ("sandbox_denials", "counter", m.sandbox_denials),
+        ("net_requests_total", "counter", m.net_requests_total),
+        ("net_denials_total", "counter", m.net_denials_total),
+        ("delegations_total", "counter", m.delegations_total),
+        (
+            "inference_retries_total",
+            "counter",
+            m.inference_retries_total,
+        ),
+        (
+            "inference_latency_count",
+            "counter",
+            m.inference_latency.count,
+        ),
+        (
+            "inference_latency_sum_ms",
+            "counter",
+            m.inference_latency.sum_ms,
+        ),
+        (
+            "inference_latency_max_ms",
+            "gauge",
+            m.inference_latency.max_ms,
+        ),
+        ("exec_latency_count", "counter", m.exec_latency.count),
+        ("exec_latency_sum_ms", "counter", m.exec_latency.sum_ms),
+        ("exec_latency_max_ms", "gauge", m.exec_latency.max_ms),
+        ("state_db_bytes", "gauge", m.state_db_bytes),
+        ("audit_db_bytes", "gauge", m.audit_db_bytes),
+        ("semfs_db_bytes", "gauge", m.semfs_db_bytes),
+    ];
+
+    let mut lines = Vec::with_capacity(entries.len() * 2);
+    for (name, kind, value) in entries {
+        lines.push(format!("# TYPE aether_{name} {kind}"));
+        lines.push(format!("aether_{name} {value}"));
+    }
+    lines.join("\n")
+}
+
+pub fn format_event_line(ev: &KernelEvent, json: bool) -> String {
+    if json {
+        return serde_json::to_string(ev).expect("KernelEvent serialization cannot fail");
+    }
+    let detail = serde_json::to_string(&ev.detail).unwrap_or_default();
+    format!(
+        "{} {} {} {} {}",
+        ev.seq,
+        ev.timestamp_ms,
+        ev.kind,
+        opt_display(&ev.agent_id),
+        single_line_truncate(&detail, 240)
+    )
+}
 
 pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
     if json {
@@ -10,8 +133,18 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
 
     match payload {
         ResponsePayload::Pong(status) => format!(
-            "VERSION: {}\nPID: {}\nPROVIDER: {}\nUPTIME_MS: {}\nAGENTS: {}",
-            status.version, status.pid, status.provider, status.uptime_ms, status.agent_count
+            "VERSION: {}\nPID: {}\nPROVIDER: {}\nUPTIME_MS: {}\nAGENTS: {}\nSANDBOX: openat2={} bwrap={} seccomp={}(enforced={}) cgroup_v2={}(enforced={})",
+            status.version,
+            status.pid,
+            status.provider,
+            status.uptime_ms,
+            status.agent_count,
+            status.sandbox.openat2_available,
+            status.sandbox.bwrap_available,
+            status.sandbox.seccomp_available,
+            status.sandbox.seccomp_enforced,
+            status.sandbox.cgroup_v2_available,
+            status.sandbox.cgroup_v2_enforced,
         ),
         ResponsePayload::Ack => "Daemon shutdown acknowledged".to_string(),
         ResponsePayload::AgentSpawned {
@@ -114,10 +247,7 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             out
         }
         ResponsePayload::CapGranted(cap) => {
-            let mut out = format!(
-                "CAP_ID: {}\nOWNER: {}",
-                cap.cap_id, cap.owner_agent_id
-            );
+            let mut out = format!("CAP_ID: {}\nOWNER: {}", cap.cap_id, cap.owner_agent_id);
             if let Some(parent) = cap.parent_cap_id {
                 out.push_str(&format!("\nPARENT: {parent}"));
             }
@@ -268,6 +398,121 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             opt_display(&res.first_corrupt_seq),
             res.reason.as_deref().unwrap_or("-")
         ),
+        ResponsePayload::HttpFetchResult {
+            status,
+            final_url,
+            headers,
+            body_utf8,
+            bytes,
+            truncated,
+        } => {
+            let mut out = format!("STATUS: {status}\nFINAL_URL: {final_url}\nBYTES: {bytes}");
+            if *truncated {
+                out.push_str(" [truncated]");
+            }
+            if !headers.is_empty() {
+                out.push_str("\n--- headers ---");
+                for (k, v) in headers {
+                    out.push_str(&format!("\n{k}: {v}"));
+                }
+            }
+            if !body_utf8.is_empty() {
+                out.push_str("\n--- body ---\n");
+                out.push_str(body_utf8.trim_end_matches('\n'));
+            }
+            out
+        }
+        ResponsePayload::DelegatedGoldfishResult {
+            child_agent_id,
+            outcome,
+            answer,
+            steps_taken,
+            tokens_used,
+            budget_refunded,
+        } => {
+            let mut out = format!(
+                "CHILD_AGENT_ID: {child_agent_id}\nOUTCOME: {outcome:?} (steps: {steps_taken})"
+            );
+            if let Some(text) = answer {
+                out.push('\n');
+                out.push_str(text);
+            }
+            out.push_str(&format!(
+                "\nTOKENS_USED: {tokens_used} | BUDGET_REFUNDED: {budget_refunded}"
+            ));
+            out
+        }
+        ResponsePayload::Health(h) => format!(
+            "HEALTHY: {}\nVERSION: {}\nUPTIME_MS: {}\nSTATE_DB_OK: {}\nAUDIT_DB_OK: {}\nSEMFS_DB_OK: {}\nCLOCK_ROLLBACK_DETECTED: {}\nINFERENCE_CIRCUIT_OPEN: {}\nOPENAT2: {}\nBWRAP: {} (version: {})\nSECCOMP: {} (enforced: {})\nCGROUP_V2: {} (enforced: {})",
+            h.healthy,
+            h.version,
+            h.uptime_ms,
+            h.state_db_ok,
+            h.audit_db_ok,
+            h.semfs_db_ok,
+            h.clock_rollback_detected,
+            h.inference_circuit_open,
+            h.sandbox.openat2_available,
+            h.sandbox.bwrap_available,
+            h.sandbox.bwrap_version.as_deref().unwrap_or("-"),
+            h.sandbox.seccomp_available,
+            h.sandbox.seccomp_enforced,
+            h.sandbox.cgroup_v2_available,
+            h.sandbox.cgroup_v2_enforced,
+        ),
+        ResponsePayload::Metrics(m) => format!(
+            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
+            m.uptime_ms,
+            m.agent_count,
+            m.active_agent_count,
+            m.syscalls_total,
+            m.syscall_errors_total,
+            m.active_connections,
+            m.active_turns,
+            m.turns_completed,
+            m.turns_preempted,
+            m.turns_cancelled,
+            m.tools_executed,
+            m.sandbox_denials,
+            m.net_requests_total,
+            m.net_denials_total,
+            m.delegations_total,
+            m.inference_retries_total,
+            m.inference_latency.count,
+            m.inference_latency.sum_ms,
+            m.inference_latency.max_ms,
+            m.exec_latency.count,
+            m.exec_latency.sum_ms,
+            m.exec_latency.max_ms,
+            m.state_db_bytes,
+            m.audit_db_bytes,
+            m.semfs_db_bytes,
+        ),
+        ResponsePayload::BackupCompleted(manifest) => {
+            let rows = manifest
+                .files
+                .iter()
+                .map(|f| vec![f.name.clone(), f.bytes.to_string(), f.sha256.clone()])
+                .collect::<Vec<_>>();
+            format!(
+                "AETHER_VERSION: {}\nSCHEMA_VERSION: {}\nCREATED_AT_MS: {}\nTARGET_DIR: {}\n{}",
+                manifest.aether_version,
+                manifest.schema_version,
+                manifest.created_at_ms,
+                manifest.target_dir.display(),
+                render_table(&["NAME", "BYTES", "SHA256"], &rows)
+            )
+        }
+        ResponsePayload::AuditCheckpointed(cp) => format!(
+            "CHECKPOINT_ID: {}\nCREATED_AT_MS: {}\nLAST_SEQ: {}\nTIP_HASH: {}\nANCHOR_ALG: {}\nANCHOR_HEX: {}",
+            cp.checkpoint_id,
+            cp.created_at_ms,
+            cp.last_seq,
+            cp.tip_hash,
+            cp.anchor_alg,
+            cp.anchor_hex,
+        ),
+        ResponsePayload::AuditExported { jsonl, .. } => jsonl.clone(),
     }
 }
 
@@ -331,14 +576,15 @@ fn format_cap_table(caps: &[CapabilityRecord]) -> String {
 
 fn format_vcm(vcm: &VcmInspectInfo) -> String {
     let header = format!(
-        "MAX_CONTEXT: {}\nEFFECTIVE_LIMIT: {}\nTURN: {}\nZONE0_TOKENS: {}\nZONE1_TOKENS: {}\nZONE2_TOKENS: {}\nEVICTED_COUNT: {}",
+        "MAX_CONTEXT: {}\nEFFECTIVE_LIMIT: {}\nTURN: {}\nZONE0_TOKENS: {}\nZONE1_TOKENS: {}\nZONE2_TOKENS: {}\nEVICTED_COUNT: {}\nCHARS_PER_TOKEN_MILLI: {}",
         vcm.max_context_tokens,
         vcm.effective_limit,
         vcm.current_turn,
         vcm.zone0_tokens,
         vcm.zone1_tokens,
         vcm.zone2_tokens,
-        vcm.evicted_count
+        vcm.evicted_count,
+        vcm.chars_per_token_milli
     );
     let mut all_pages: Vec<&VcmPageInfo> =
         Vec::with_capacity(vcm.resident_pages.len() + vcm.evicted_pages.len());
@@ -389,6 +635,35 @@ fn format_scope_short(scope: &CapabilityScope) -> String {
         CapabilityScope::Infer {
             max_tokens_per_turn,
         } => format!("Infer(max={max_tokens_per_turn})"),
+        CapabilityScope::Net {
+            allowed_hosts,
+            allowed_ports,
+            allow_http,
+            max_response_bytes,
+        } => {
+            let hosts = allowed_hosts.join(",");
+            let ports = allowed_ports
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("Net(hosts=[{hosts}], ports=[{ports}], http={allow_http}, max={max_response_bytes})")
+        }
+        CapabilityScope::SemFsWrite { root } => format!("SemFsWrite({})", root.display()),
+        CapabilityScope::Delegate {
+            max_children,
+            max_child_budget,
+            allow_roles,
+        } => {
+            let roles = allow_roles
+                .iter()
+                .map(|r| format!("{r:?}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "Delegate(max_children={max_children}, max_budget={max_child_budget}, roles=[{roles}])"
+            )
+        }
     }
 }
 
@@ -468,10 +743,10 @@ fn format_row(cells: &[String], widths: &[usize]) -> String {
 mod tests {
     use super::*;
     use aether_proto::{
-        AgentId, AgentRole, AgentState, AskOutcome, AuditEntryView, AuditVerifyResult, CapId,
-        DaemonStatus, ErrorCode, KernelEvent, MessageRole, PageId, SemFsHit, VcmZone,
+        AgentId, AgentRole, AgentState, AskOutcome, AuditCheckpointRecord, AuditEntryView,
+        AuditVerifyResult, BackupFileEntry, BackupManifest, CapId, DaemonStatus, ErrorCode,
+        HealthReport, LatencyStats, MessageRole, PageId, SandboxCapabilities, SemFsHit, VcmZone,
     };
-    use std::path::PathBuf;
     use uuid::Uuid;
 
     fn sample_agent() -> AgentInfo {
@@ -515,6 +790,7 @@ mod tests {
             zone1_tokens: 40,
             zone2_tokens: 0,
             evicted_count: 1,
+            chars_per_token_milli: 4000,
             resident_pages: vec![VcmPageInfo {
                 page_id: PageId(Uuid::nil()),
                 zone: VcmZone::PinnedSystem,
@@ -540,21 +816,65 @@ mod tests {
         }
     }
 
+    fn sample_metrics() -> MetricsSnapshot {
+        MetricsSnapshot {
+            uptime_ms: 5000,
+            agent_count: 4,
+            active_agent_count: 2,
+            syscalls_total: 100,
+            syscall_errors_total: 3,
+            active_connections: 1,
+            active_turns: 1,
+            turns_completed: 20,
+            turns_preempted: 2,
+            turns_cancelled: 1,
+            tools_executed: 15,
+            sandbox_denials: 4,
+            net_requests_total: 7,
+            net_denials_total: 2,
+            delegations_total: 5,
+            inference_retries_total: 3,
+            inference_latency: LatencyStats {
+                count: 20,
+                sum_ms: 4000,
+                max_ms: 600,
+            },
+            exec_latency: LatencyStats {
+                count: 8,
+                sum_ms: 1200,
+                max_ms: 350,
+            },
+            state_db_bytes: 16384,
+            audit_db_bytes: 32768,
+            semfs_db_bytes: 65536,
+        }
+    }
+
     #[test]
     fn formats_pong_and_ack() {
         let pong = ResponsePayload::Pong(DaemonStatus {
-            version: "0.1.0".into(),
+            version: "1.0.0".into(),
             pid: 42,
             provider: "deterministic".into(),
             uptime_ms: 1234,
             agent_count: 3,
+            sandbox: SandboxCapabilities {
+                openat2_available: true,
+                bwrap_available: true,
+                bwrap_version: Some("0.13.1".into()),
+                seccomp_available: true,
+                seccomp_enforced: true,
+                cgroup_v2_available: true,
+                cgroup_v2_enforced: true,
+            },
         });
         let text = format_response(&pong, false);
-        assert!(text.contains("VERSION: 0.1.0"));
+        assert!(text.contains("VERSION: 1.0.0"));
         assert!(text.contains("PID: 42"));
         assert!(text.contains("PROVIDER: deterministic"));
         assert!(text.contains("UPTIME_MS: 1234"));
         assert!(text.contains("AGENTS: 3"));
+        assert!(text.contains("seccomp=true(enforced=true)"));
 
         let json = format_response(&pong, true);
         let parsed: ResponsePayload = serde_json::from_str(&json).unwrap();
@@ -581,7 +901,35 @@ mod tests {
         assert!(out.contains("120/4096"));
         assert!(out.contains("Elephant"));
 
-        let caps = ResponsePayload::CapList(vec![sample_cap()]);
+        let net_cap = CapabilityRecord {
+            cap_id: CapId(Uuid::from_u128(2)),
+            scope: CapabilityScope::Net {
+                allowed_hosts: vec!["example.com".into()],
+                allowed_ports: vec![443],
+                allow_http: false,
+                max_response_bytes: 65536,
+            },
+            ..sample_cap()
+        };
+        let semfs_write_cap = CapabilityRecord {
+            cap_id: CapId(Uuid::from_u128(3)),
+            scope: CapabilityScope::SemFsWrite {
+                root: PathBuf::from("/tmp/ws/idx"),
+            },
+            ..sample_cap()
+        };
+        let delegate_cap = CapabilityRecord {
+            cap_id: CapId(Uuid::from_u128(4)),
+            scope: CapabilityScope::Delegate {
+                max_children: 3,
+                max_child_budget: 500,
+                allow_roles: vec![AgentRole::Goldfish],
+            },
+            ..sample_cap()
+        };
+
+        let caps =
+            ResponsePayload::CapList(vec![sample_cap(), net_cap, semfs_write_cap, delegate_cap]);
         let cap_out = format_response(&caps, false);
         let cap_header = cap_out.lines().next().unwrap();
         for col in [
@@ -595,6 +943,9 @@ mod tests {
             assert!(cap_header.contains(col));
         }
         assert!(cap_out.contains("FsRead(/tmp/ws)"));
+        assert!(cap_out.contains("Net(hosts=[example.com], ports=[443], http=false, max=65536)"));
+        assert!(cap_out.contains("SemFsWrite(/tmp/ws/idx)"));
+        assert!(cap_out.contains("Delegate(max_children=3, max_budget=500, roles=[Goldfish])"));
     }
 
     #[test]
@@ -608,6 +959,7 @@ mod tests {
         assert!(out.contains("AGENT_ID:"));
         assert!(out.contains("CAPABILITIES:"));
         assert!(out.contains("VCM:"));
+        assert!(out.contains("CHARS_PER_TOKEN_MILLI: 4000"));
         assert!(out.contains("PAGE_ID"));
         assert!(out.contains("system prompt"));
 
@@ -709,14 +1061,15 @@ mod tests {
         };
         assert!(format_response(&faulted, false).contains("LAST_ACCESSED_TURN: 1"));
 
+        let ev = KernelEvent {
+            seq: 5,
+            timestamp_ms: 100,
+            kind: "AgentSpawned".into(),
+            agent_id: Some(AgentId(Uuid::nil())),
+            detail: serde_json::json!({"name": "alpha\nbeta"}),
+        };
         let events = ResponsePayload::Events {
-            events: vec![KernelEvent {
-                seq: 5,
-                timestamp_ms: 100,
-                kind: "AgentSpawned".into(),
-                agent_id: Some(AgentId(Uuid::nil())),
-                detail: serde_json::json!({"name": "alpha"}),
-            }],
+            events: vec![ev.clone()],
             dropped_before_seq: Some(2),
         };
         let eo = format_response(&events, false);
@@ -724,6 +1077,13 @@ mod tests {
         for col in ["SEQ", "TIMESTAMP_MS", "KIND", "AGENT_ID", "DETAIL"] {
             assert!(eo.contains(col));
         }
+
+        let ev_line = format_event_line(&ev, false);
+        assert!(!ev_line.contains('\n'));
+        assert!(ev_line.starts_with("5 100 AgentSpawned "));
+        let ev_json = format_event_line(&ev, true);
+        assert!(!ev_json.contains('\n'));
+        assert_eq!(serde_json::from_str::<KernelEvent>(&ev_json).unwrap(), ev);
 
         let audit = ResponsePayload::AuditEntries(vec![AuditEntryView {
             seq: 1,
@@ -761,7 +1121,202 @@ mod tests {
     }
 
     #[test]
-    fn formats_error_human_and_json() {
+    fn formats_v1_payloads_and_prometheus() {
+        let fetch = ResponsePayload::HttpFetchResult {
+            status: 200,
+            final_url: "https://example.com/ok".into(),
+            headers: vec![("content-type".into(), "text/plain".into())],
+            body_utf8: "hello\n".into(),
+            bytes: 6,
+            truncated: true,
+        };
+        let fo = format_response(&fetch, false);
+        assert!(fo.contains("STATUS: 200"));
+        assert!(fo.contains("FINAL_URL: https://example.com/ok"));
+        assert!(fo.contains("[truncated]"));
+        assert!(fo.contains("content-type: text/plain"));
+        assert!(fo.contains("hello"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&fetch, true)).unwrap(),
+            fetch
+        );
+
+        let delegated = ResponsePayload::DelegatedGoldfishResult {
+            child_agent_id: AgentId(Uuid::nil()),
+            outcome: AskOutcome::Completed,
+            answer: Some("summary".into()),
+            steps_taken: 2,
+            tokens_used: 35,
+            budget_refunded: 65,
+        };
+        let d_out = format_response(&delegated, false);
+        assert!(d_out.contains("CHILD_AGENT_ID:"));
+        assert!(d_out.contains("summary"));
+        assert!(d_out.contains("BUDGET_REFUNDED: 65"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&delegated, true)).unwrap(),
+            delegated
+        );
+
+        let health = ResponsePayload::Health(HealthReport {
+            healthy: true,
+            version: "1.0.0".into(),
+            uptime_ms: 99,
+            state_db_ok: true,
+            audit_db_ok: true,
+            semfs_db_ok: true,
+            clock_rollback_detected: false,
+            inference_circuit_open: false,
+            sandbox: SandboxCapabilities {
+                openat2_available: true,
+                bwrap_available: true,
+                bwrap_version: Some("0.13.1".into()),
+                seccomp_available: true,
+                seccomp_enforced: true,
+                cgroup_v2_available: true,
+                cgroup_v2_enforced: true,
+            },
+        });
+        let h_out = format_response(&health, false);
+        assert!(h_out.contains("HEALTHY: true"));
+        assert!(h_out.contains("BWRAP: true (version: 0.13.1)"));
+        assert!(h_out.contains("SECCOMP: true (enforced: true)"));
+        assert!(h_out.contains("CGROUP_V2: true (enforced: true)"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&health, true)).unwrap(),
+            health
+        );
+
+        let m = sample_metrics();
+        let metrics = ResponsePayload::Metrics(m.clone());
+        let m_out = format_response(&metrics, false);
+        assert!(m_out.contains("SYSCALLS_TOTAL: 100 (errors: 3)"));
+        assert!(m_out.contains("INFERENCE_LATENCY: count=20 sum_ms=4000 max_ms=600"));
+        assert!(m_out.contains("EXEC_LATENCY: count=8 sum_ms=1200 max_ms=350"));
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&metrics, true)).unwrap(),
+            metrics
+        );
+
+        let prom = format_metrics_prometheus(&m);
+        for (name, kind, val) in [
+            ("uptime_ms", "gauge", 5000),
+            ("agent_count", "gauge", 4),
+            ("active_agent_count", "gauge", 2),
+            ("syscalls_total", "counter", 100),
+            ("syscall_errors_total", "counter", 3),
+            ("active_connections", "gauge", 1),
+            ("active_turns", "gauge", 1),
+            ("turns_completed", "counter", 20),
+            ("turns_preempted", "counter", 2),
+            ("turns_cancelled", "counter", 1),
+            ("tools_executed", "counter", 15),
+            ("sandbox_denials", "counter", 4),
+            ("net_requests_total", "counter", 7),
+            ("net_denials_total", "counter", 2),
+            ("delegations_total", "counter", 5),
+            ("inference_retries_total", "counter", 3),
+            ("inference_latency_count", "counter", 20),
+            ("inference_latency_sum_ms", "counter", 4000),
+            ("inference_latency_max_ms", "gauge", 600),
+            ("exec_latency_count", "counter", 8),
+            ("exec_latency_sum_ms", "counter", 1200),
+            ("exec_latency_max_ms", "gauge", 350),
+            ("state_db_bytes", "gauge", 16384),
+            ("audit_db_bytes", "gauge", 32768),
+            ("semfs_db_bytes", "gauge", 65536),
+        ] {
+            let expected = format!("# TYPE aether_{name} {kind}\naether_{name} {val}");
+            assert!(
+                prom.contains(&expected),
+                "missing prometheus line: {expected}"
+            );
+        }
+
+        let backup = ResponsePayload::BackupCompleted(BackupManifest {
+            aether_version: "1.0.0".into(),
+            schema_version: 1,
+            created_at_ms: 123,
+            target_dir: PathBuf::from("/tmp/bak"),
+            files: vec![BackupFileEntry {
+                name: "state.db".into(),
+                bytes: 4096,
+                sha256: "deadbeef".into(),
+            }],
+        });
+        let b_out = format_response(&backup, false);
+        assert!(b_out.contains("TARGET_DIR: /tmp/bak"));
+        assert!(b_out.contains("state.db"));
+        assert!(b_out.contains("deadbeef"));
+
+        let cp = ResponsePayload::AuditCheckpointed(AuditCheckpointRecord {
+            checkpoint_id: 7,
+            created_at_ms: 456,
+            last_seq: 12,
+            tip_hash: "abc".into(),
+            anchor_alg: "hmac-sha256".into(),
+            anchor_hex: "def".into(),
+        });
+        let c_out = format_response(&cp, false);
+        assert!(c_out.contains("CHECKPOINT_ID: 7"));
+        assert!(c_out.contains("ANCHOR_ALG: hmac-sha256"));
+
+        let exported = ResponsePayload::AuditExported {
+            jsonl: "{\"seq\":1}\n{\"seq\":2}\n".into(),
+            count: 2,
+            last_seq: Some(2),
+            truncated: false,
+        };
+        assert_eq!(
+            format_response(&exported, false),
+            "{\"seq\":1}\n{\"seq\":2}\n"
+        );
+        assert_eq!(
+            serde_json::from_str::<ResponsePayload>(&format_response(&exported, true)).unwrap(),
+            exported
+        );
+    }
+
+    #[test]
+    fn formats_doctor_report_and_error_types() {
+        let report = DoctorReport {
+            openat2_available: true,
+            bwrap_available: true,
+            bwrap_version: Some("0.13.1".into()),
+            seccomp_available: true,
+            cgroup_v2_available: false,
+            socket_path: PathBuf::from("/tmp/a.sock"),
+            state_dir: PathBuf::from("/tmp/st"),
+            daemon_reachable: true,
+            daemon_healthy: Some(true),
+            audit_valid: Some(true),
+            ok: true,
+        };
+        let human = report.format(false);
+        assert!(human.contains("OK: true"));
+        assert!(human.contains("BWRAP: true (version: 0.13.1)"));
+        assert!(human.contains("DAEMON_HEALTHY: true"));
+        assert!(human.contains("AUDIT_VALID: true"));
+
+        let val: serde_json::Value = serde_json::from_str(&report.format(true)).unwrap();
+        let obj = val.as_object().unwrap();
+        for key in [
+            "openat2_available",
+            "bwrap_available",
+            "bwrap_version",
+            "seccomp_available",
+            "cgroup_v2_available",
+            "socket_path",
+            "state_dir",
+            "daemon_reachable",
+            "daemon_healthy",
+            "audit_valid",
+            "ok",
+        ] {
+            assert!(obj.contains_key(key), "missing key {key}");
+        }
+        assert_eq!(obj.len(), 11);
+
         let err = ProtocolError {
             code: ErrorCode::CapabilityRevoked,
             message: "revoked by parent".into(),
@@ -773,5 +1328,14 @@ mod tests {
         let json = format_error(&err, true);
         let back: ProtocolError = serde_json::from_str(&json).unwrap();
         assert_eq!(back, err);
+
+        let ver_err = ProtocolError {
+            code: ErrorCode::UnsupportedProtocolVersion,
+            message: "unsupported protocol version 99".into(),
+        };
+        assert_eq!(
+            format_error(&ver_err, false),
+            "error (UnsupportedProtocolVersion): unsupported protocol version 99"
+        );
     }
 }

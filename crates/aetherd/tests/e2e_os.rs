@@ -1,21 +1,22 @@
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, MetadataExt};
+use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use aether_proto::{
-    read_frame, write_frame, AgentRole, AgentState, AskOutcome, CapabilityScope, ErrorCode,
-    ProtocolError, RequestEnvelope, ResponseEnvelope, ResponsePayload, SyscallRequest,
-    SyscallResponse, VcmZone,
+    read_frame, write_frame, AgentRole, AgentState, AskOutcome, AuditEntryView, BackupManifest,
+    CapabilityScope, ErrorCode, HttpMethod, ProtocolError, RequestEnvelope, ResponseEnvelope,
+    ResponsePayload, SyscallRequest, SyscallResponse, VcmZone,
 };
-use aetherd::{start_daemon, DaemonConfig, DaemonHandle, ProviderConfig};
+use aetherd::{start_daemon, DaemonConfig, DaemonError, DaemonHandle, ProviderConfig};
 use rusqlite::{Connection, OpenFlags};
+use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
-use tokio::net::UnixStream;
-use uuid::Uuid;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UnixStream};
 
 fn short_tempdir() -> TempDir {
     Builder::new()
@@ -37,6 +38,7 @@ async fn boot_daemon(state_dir: PathBuf) -> DaemonHandle {
         provider: ProviderConfig::Deterministic,
         max_concurrent_turns: 4,
         bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+        ..DaemonConfig::default()
     })
     .await
     .expect("start_daemon failed")
@@ -46,11 +48,8 @@ async fn send_syscall(socket_path: &Path, syscall: SyscallRequest) -> SyscallRes
     let mut stream = UnixStream::connect(socket_path)
         .await
         .expect("connect to daemon UDS");
-    let request_id = Uuid::new_v4();
-    let req = RequestEnvelope {
-        request_id,
-        syscall,
-    };
+    let req = RequestEnvelope::new(syscall);
+    let request_id = req.request_id;
     write_frame(&mut stream, &req)
         .await
         .expect("write request frame");
@@ -1353,10 +1352,7 @@ async fn cuj5_binary_flock_and_sigterm_shutdown() {
         }
         if socket_path.exists() {
             if let Ok(mut stream) = UnixStream::connect(&socket_path).await {
-                let req = RequestEnvelope {
-                    request_id: Uuid::new_v4(),
-                    syscall: SyscallRequest::Ping,
-                };
+                let req = RequestEnvelope::new(SyscallRequest::Ping);
                 if write_frame(&mut stream, &req).await.is_ok() {
                     if let Ok(Some(resp)) = read_frame::<_, ResponseEnvelope>(&mut stream).await {
                         if let SyscallResponse::Ok(ResponsePayload::Pong(st)) = resp.result {
@@ -1654,10 +1650,7 @@ async fn regression_b3_daemon_shutdown_syscall_exits_binary_cleanly() {
         }
         if socket_path.exists() {
             if let Ok(mut stream) = UnixStream::connect(&socket_path).await {
-                let req = RequestEnvelope {
-                    request_id: Uuid::new_v4(),
-                    syscall: SyscallRequest::Ping,
-                };
+                let req = RequestEnvelope::new(SyscallRequest::Ping);
                 if write_frame(&mut stream, &req).await.is_ok()
                     && matches!(
                         read_frame::<_, ResponseEnvelope>(&mut stream).await,
@@ -1896,4 +1889,1134 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
 
     handle.shutdown();
     handle.wait().await.expect("clean daemon shutdown");
+}
+
+#[tokio::test]
+async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
+    let tmp = short_tempdir();
+
+    // N2a: symlink state_dir rejected.
+    let real_st = tmp.path().join("real_st");
+    let link_st = tmp.path().join("link_st");
+    fs::create_dir_all(&real_st).unwrap();
+    fs::set_permissions(&real_st, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&real_st, &link_st).unwrap();
+    let err = start_daemon(DaemonConfig {
+        state_dir: link_st.clone(),
+        socket_path: real_st.join("aetherd.sock"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .err()
+    .expect("symlink state_dir must fail");
+    assert!(
+        matches!(err, DaemonError::PermissionError(_)),
+        "got {err:?}"
+    );
+
+    // N2b: symlink socket parent whose canonical path exceeds 107 bytes rejected.
+    let long_parent = tmp.path().join("a".repeat(55)).join("b".repeat(55));
+    fs::create_dir_all(&long_parent).unwrap();
+    fs::set_permissions(&long_parent, fs::Permissions::from_mode(0o700)).unwrap();
+    let short_link = tmp.path().join("sp");
+    symlink(&long_parent, &short_link).unwrap();
+    let err_sock = start_daemon(DaemonConfig {
+        state_dir: real_st.clone(),
+        socket_path: short_link.join("a.sock"),
+        ..DaemonConfig::default()
+    })
+    .await
+    .err()
+    .expect("symlink socket parent with long canonical path must fail");
+    assert!(
+        matches!(
+            err_sock,
+            DaemonError::PermissionError(_) | DaemonError::InvalidSocketPath(_)
+        ),
+        "got {err_sock:?}"
+    );
+
+    // Boot clean daemon for N5, N6, N7, N8.
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("good.txt"), "hello semfs").unwrap();
+    fs::write(ws.join("bin.dat"), b"x\0y").unwrap();
+    symlink(ws.join("good.txt"), ws.join("sym.txt")).unwrap();
+
+    let handle = boot_daemon(real_st.clone()).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    // N6: files_skipped <= files_scanned.
+    match call_ok(
+        &sock,
+        SyscallRequest::SemFsIndex {
+            root_path: ws.clone(),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SemFsIndexed {
+            files_scanned,
+            files_updated,
+            files_skipped,
+            ..
+        } => {
+            assert!(files_updated >= 1);
+            assert!(
+                files_skipped <= files_scanned,
+                "skipped={files_skipped} > scanned={files_scanned}"
+            );
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    let (aid, _caps) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "drift-ele".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 2000,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 512,
+                },
+                CapabilityScope::Exec {
+                    allowed_bins: vec![PathBuf::from("/usr/bin/sleep")],
+                    workdir: ws.clone(),
+                    ro_binds: vec![ws.clone()],
+                    rw_binds: vec![],
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent.agent_id, capabilities),
+        other => panic!("unexpected payload: {other:?}"),
+    };
+
+    // N7: exec tool workdir containing '..' is rejected.
+    let bad_workdir_prompt =
+        r#"try [[tool:exec:{"bin":"/usr/bin/sleep","args":["0"],"workdir":"/tmp/../etc"}]]"#;
+    match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: aid,
+            prompt: bad_workdir_prompt.into(),
+            max_steps: Some(2),
+            recall_query: None,
+            recall_k: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Completed),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    let tool_err_present = match call_ok(&sock, SyscallRequest::VcmInspect { agent_id: aid }).await
+    {
+        ResponsePayload::VcmInspected(info) => info.resident_pages.iter().any(|p| {
+            p.content_preview.contains("SandboxDenied") || p.content_preview.contains("error")
+        }),
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert!(
+        tool_err_present,
+        "N7 must record tool error for '..' workdir"
+    );
+
+    // N5: PauseAgent cancels in-flight bwrap sleep promptly returning AskOutcome::Cancelled.
+    let sock_pause = sock.clone();
+    let pause_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        call_ok(&sock_pause, SyscallRequest::PauseAgent { agent_id: aid }).await
+    });
+    let t0 = Instant::now();
+    let ask_res = call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: aid,
+            prompt: r#"run [[tool:exec:{"bin":"/usr/bin/sleep","args":["5"],"timeout_ms":10000}]]"#
+                .into(),
+            max_steps: Some(2),
+            recall_query: None,
+            recall_k: None,
+        },
+    )
+    .await;
+    let elapsed = t0.elapsed();
+    let _ = pause_task.await.unwrap();
+    match ask_res {
+        ResponsePayload::AskResult { outcome, .. } => {
+            assert_eq!(outcome, AskOutcome::Cancelled);
+        }
+        other => panic!("expected Cancelled, got {other:?}"),
+    }
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "bwrap was not cancelled promptly: {elapsed:?}"
+    );
+
+    call_ok(&sock, SyscallRequest::ResumeAgent { agent_id: aid }).await;
+
+    // N8: Two-phase VCM append leaves in-memory Zone 1 unchanged when state.db INSERT fails.
+    let z1_before = match call_ok(&sock, SyscallRequest::VcmInspect { agent_id: aid }).await {
+        ResponsePayload::VcmInspected(info) => info
+            .resident_pages
+            .iter()
+            .filter(|p| p.zone == VcmZone::AppendOnlyHistory)
+            .count(),
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    {
+        let conn = Connection::open(real_st.join("state.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_vcm_insert BEFORE INSERT ON vcm_pages
+             BEGIN SELECT RAISE(ABORT, 'injected vcm write failure'); END;",
+        )
+        .unwrap();
+    }
+    let err_n8 = call_err(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: aid,
+            prompt: "should fail to persist".into(),
+            max_steps: Some(1),
+            recall_query: None,
+            recall_k: None,
+        },
+    )
+    .await;
+    assert_eq!(err_n8.code, ErrorCode::Internal);
+    let z1_after = match call_ok(&sock, SyscallRequest::VcmInspect { agent_id: aid }).await {
+        ResponsePayload::VcmInspected(info) => info
+            .resident_pages
+            .iter()
+            .filter(|p| p.zone == VcmZone::AppendOnlyHistory)
+            .count(),
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert_eq!(
+        z1_before, z1_after,
+        "N8 violated: Zone 1 mutated despite DB failure"
+    );
+
+    handle.shutdown();
+    handle.wait().await.expect("clean daemon shutdown");
+}
+
+#[tokio::test]
+async fn v1_pillar2_sandbox_seccomp_and_cgroup_probe() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let handle = boot_daemon(state_dir).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    let status = match call_ok(&sock, SyscallRequest::Ping).await {
+        ResponsePayload::Pong(st) => st,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert!(status.sandbox.openat2_available);
+    assert!(status.sandbox.bwrap_available);
+    assert!(status.sandbox.seccomp_available);
+    assert!(status.sandbox.seccomp_enforced);
+
+    if Path::new("/usr/bin/python3").exists() {
+        let (aid, caps) = match call_ok(
+            &sock,
+            SyscallRequest::SpawnAgent {
+                name: "sbx-ele".into(),
+                role: AgentRole::Elephant,
+                parent_id: None,
+                system_prompt: "sys".into(),
+                token_budget: 1000,
+                max_context_tokens: None,
+                priority: None,
+                initial_scopes: vec![CapabilityScope::Exec {
+                    allowed_bins: vec![PathBuf::from("/usr/bin/python3")],
+                    workdir: ws.clone(),
+                    ro_binds: vec![ws.clone()],
+                    rw_binds: vec![],
+                }],
+                path_bounds: None,
+                ttl_secs: Some(600),
+            },
+        )
+        .await
+        {
+            ResponsePayload::AgentSpawned {
+                agent,
+                capabilities,
+            } => (agent.agent_id, capabilities),
+            other => panic!("unexpected payload: {other:?}"),
+        };
+        let exec_cap = caps[0].cap_id;
+
+        // Verify ptrace (101) and io_uring_setup (425) return EPERM (1) and RLIMIT_NOFILE == 256.
+        let py_probe = r#"
+import ctypes, errno, resource
+libc = ctypes.CDLL(None, use_errno=True)
+ctypes.set_errno(0)
+r1 = libc.syscall(101, 0, 0, 0, 0)
+e1 = ctypes.get_errno()
+ctypes.set_errno(0)
+r2 = libc.syscall(425, 8, 0)
+e2 = ctypes.get_errno()
+nofile = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+print(f"{r1}:{e1}|{r2}:{e2}|{nofile}")
+"#;
+        match call_ok(
+            &sock,
+            SyscallRequest::Exec {
+                agent_id: aid,
+                cap_id: exec_cap,
+                bin: "/usr/bin/python3".into(),
+                args: vec!["-c".into(), py_probe.into()],
+                timeout_ms: Some(10_000),
+            },
+        )
+        .await
+        {
+            ResponsePayload::ExecResult {
+                exit_code,
+                stdout,
+                stderr,
+                ..
+            } => {
+                assert_eq!(exit_code, 0, "stderr={stderr}");
+                assert_eq!(stdout.trim(), "-1:1|-1:1|256", "stdout={stdout}");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+
+        // Verify x32 ABI syscall (nr >= 0x40000000) is killed by seccomp (non-zero signal exit).
+        match call_ok(
+            &sock,
+            SyscallRequest::Exec {
+                agent_id: aid,
+                cap_id: exec_cap,
+                bin: "/usr/bin/python3".into(),
+                args: vec![
+                    "-c".into(),
+                    "import ctypes; ctypes.CDLL(None).syscall(0x40000027)".into(),
+                ],
+                timeout_ms: Some(10_000),
+            },
+        )
+        .await
+        {
+            ResponsePayload::ExecResult { exit_code, .. } => {
+                assert_ne!(exit_code, 0, "x32 ABI syscall must be killed by seccomp");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    handle.shutdown();
+    handle.wait().await.expect("clean daemon shutdown");
+}
+
+#[tokio::test]
+async fn v1_pillar3_protocol_versioning_and_clock_rollback() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Seed future last_seen_ms to trigger clock rollback detection on boot.
+    let future_ms = aetherd::now_ms() + 60_000;
+    {
+        let store = aetherd::state::StateStore::open(state_dir.join("state.db")).unwrap();
+        store.save_last_seen_ms(future_ms).unwrap();
+    }
+
+    let handle = boot_daemon(state_dir).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    // 1. Legacy v0.1 envelope without protocol_version field is accepted.
+    {
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        let req_id = uuid::Uuid::new_v4();
+        let raw = serde_json::json!({
+            "request_id": req_id,
+            "syscall": "Ping"
+        });
+        write_frame(&mut stream, &raw).await.unwrap();
+        let resp: ResponseEnvelope = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(resp.request_id, req_id);
+        assert!(matches!(
+            resp.result,
+            SyscallResponse::Ok(ResponsePayload::Pong(_))
+        ));
+    }
+
+    // 2. Future protocol_version=99 with unknown future syscall returns UnsupportedProtocolVersion.
+    {
+        let mut stream = UnixStream::connect(&sock).await.unwrap();
+        let req_id = uuid::Uuid::new_v4();
+        let raw = serde_json::json!({
+            "protocol_version": 99,
+            "request_id": req_id,
+            "syscall": { "WarpDrive": { "speed": 9 } }
+        });
+        write_frame(&mut stream, &raw).await.unwrap();
+        let resp: ResponseEnvelope = read_frame(&mut stream).await.unwrap().unwrap();
+        assert_eq!(resp.request_id, req_id);
+        match resp.result {
+            SyscallResponse::Err(pe) => {
+                assert_eq!(pe.code, ErrorCode::UnsupportedProtocolVersion);
+            }
+            other => panic!("expected UnsupportedProtocolVersion, got {other:?}"),
+        }
+    }
+
+    // 3. Health warns on clock rollback without failing healthy.
+    match call_ok(&sock, SyscallRequest::DaemonHealth).await {
+        ResponsePayload::Health(h) => {
+            assert!(h.healthy);
+            assert!(h.clock_rollback_detected);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // 4. DeterministicProvider stays pinned at chars_per_token_milli == 4000.
+    let aid = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "cal-ele".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 1000,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+            }],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: aid,
+            prompt: "x".repeat(300),
+            max_steps: Some(1),
+            recall_query: None,
+            recall_k: None,
+        },
+    )
+    .await;
+    match call_ok(&sock, SyscallRequest::VcmInspect { agent_id: aid }).await {
+        ResponsePayload::VcmInspected(v) => assert_eq!(v.chars_per_token_milli, 4000),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    handle.shutdown();
+    handle.wait().await.expect("clean daemon shutdown");
+}
+
+#[tokio::test]
+async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
+    let tmp = short_tempdir();
+    let state_default = tmp.path().join("st1");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("alpha.txt"), "indexed by agent tool needle99").unwrap();
+
+    // Part A: default allow_loopback_net_for_tests = false blocks loopback & IMDS & IPv4-mapped.
+    let h_default = boot_daemon(state_default).await;
+    let sock1 = h_default.socket_path().to_path_buf();
+    let (aid1, caps1) = match call_ok(
+        &sock1,
+        SyscallRequest::SpawnAgent {
+            name: "net-blocked".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 1000,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Net {
+                allowed_hosts: vec![
+                    "127.0.0.1".into(),
+                    "169.254.169.254".into(),
+                    "::ffff:127.0.0.1".into(),
+                ],
+                allowed_ports: vec![80, 8080],
+                allow_http: true,
+                max_response_bytes: 1024,
+            }],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent.agent_id, capabilities),
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let net_cap1 = caps1[0].cap_id;
+    for url in [
+        "http://127.0.0.1:8080/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://[::ffff:127.0.0.1]:8080/",
+    ] {
+        let err = call_err(
+            &sock1,
+            SyscallRequest::HttpFetch {
+                agent_id: aid1,
+                cap_id: net_cap1,
+                method: HttpMethod::Get,
+                url: url.into(),
+                headers: vec![],
+                timeout_ms: Some(3000),
+            },
+        )
+        .await;
+        assert_eq!(err.code, ErrorCode::SandboxDenied, "url={url}");
+    }
+    h_default.shutdown();
+    h_default.wait().await.unwrap();
+
+    // Part B: test-only loopback mock + semfs_index tool + top-level & nested DelegateGoldfish with max_concurrent_turns=1.
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a2 = l2.local_addr().unwrap();
+    let mock1 = tokio::spawn(async move {
+        let (mut s, _) = l1.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let _ = s.read(&mut buf).await.unwrap();
+        let resp = format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://{a2}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        s.write_all(resp.as_bytes()).await.unwrap();
+    });
+    let mock2 = tokio::spawn(async move {
+        let (mut s, _) = l2.accept().await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = s.read(&mut buf).await.unwrap();
+        let raw = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+        let body = "loopback-ok";
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s.write_all(resp.as_bytes()).await.unwrap();
+        (raw.contains("authorization:"), raw.contains("cookie:"))
+    });
+
+    let state_loop = tmp.path().join("st2");
+    let h_loop = start_daemon(DaemonConfig {
+        state_dir: state_loop.clone(),
+        socket_path: state_loop.join("aetherd.sock"),
+        max_concurrent_turns: 1,
+        allow_loopback_net_for_tests: true,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let sock = h_loop.socket_path().to_path_buf();
+
+    let (ele_id, caps) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "ele-full".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 2000,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 512,
+                },
+                CapabilityScope::FsRead { root: ws.clone() },
+                CapabilityScope::SemFsQuery {
+                    path_prefix: ws.clone(),
+                },
+                CapabilityScope::SemFsWrite { root: ws.clone() },
+                CapabilityScope::Net {
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    allowed_ports: vec![a1.port(), a2.port()],
+                    allow_http: true,
+                    max_response_bytes: 4096,
+                },
+                CapabilityScope::Delegate {
+                    max_children: 1,
+                    max_child_budget: 200,
+                    allow_roles: vec![AgentRole::Goldfish],
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent.agent_id, capabilities),
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let net_cap = caps
+        .iter()
+        .find(|c| matches!(c.scope, CapabilityScope::Net { .. }))
+        .unwrap()
+        .cap_id;
+
+    match call_ok(
+        &sock,
+        SyscallRequest::HttpFetch {
+            agent_id: ele_id,
+            cap_id: net_cap,
+            method: HttpMethod::Get,
+            url: format!("http://{a1}/start"),
+            headers: vec![
+                ("Authorization".into(), "Bearer tok".into()),
+                ("Cookie".into(), "s=1".into()),
+            ],
+            timeout_ms: Some(5000),
+        },
+    )
+    .await
+    {
+        ResponsePayload::HttpFetchResult {
+            status, body_utf8, ..
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(body_utf8, "loopback-ok");
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    mock1.await.unwrap();
+    let (saw_auth, saw_cookie) = mock2.await.unwrap();
+    assert!(
+        !saw_auth && !saw_cookie,
+        "cross-origin redirect must strip auth/cookie"
+    );
+
+    // semfs_index via Ask tool succeeds with FsRead + SemFsWrite.
+    let idx_prompt = format!(
+        r#"index [[tool:semfs_index:{{"root_path":"{}"}}]]"#,
+        ws.display()
+    );
+    match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: ele_id,
+            prompt: idx_prompt,
+            max_steps: Some(4),
+            recall_query: None,
+            recall_k: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult {
+            outcome, answer, ..
+        } => {
+            assert_eq!(outcome, AskOutcome::Completed);
+            assert!(answer.unwrap_or_default().contains("files_updated"));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Top-level DelegateGoldfish.
+    let (child_id, refunded) = match call_ok(
+        &sock,
+        SyscallRequest::DelegateGoldfish {
+            parent_agent_id: ele_id,
+            cap_id: None,
+            name: Some("gf-top".into()),
+            system_prompt: "read-only".into(),
+            prompt: "hello child [[tokens:20]]".into(),
+            token_budget: 150,
+            max_steps: Some(2),
+            path_bounds: Some(vec![ws.clone()]),
+            recall_query: None,
+            recall_k: None,
+            ttl_secs: Some(120),
+        },
+    )
+    .await
+    {
+        ResponsePayload::DelegatedGoldfishResult {
+            child_agent_id,
+            outcome,
+            tokens_used,
+            budget_refunded,
+            ..
+        } => {
+            assert_eq!(outcome, AskOutcome::Completed);
+            assert!(tokens_used > 0);
+            assert!(budget_refunded > 0);
+            (child_agent_id, budget_refunded)
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert!(refunded < 150);
+    match call_ok(&sock, SyscallRequest::InspectAgent { agent_id: child_id }).await {
+        ResponsePayload::AgentInspected {
+            agent,
+            capabilities,
+            ..
+        } => {
+            assert_eq!(agent.state, AgentState::Terminated);
+            assert!(capabilities.iter().all(|c| c.revoked));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // Nested delegate_goldfish inside Ask with max_concurrent_turns = 1 must NOT deadlock!
+    let nested_prompt = r#"del [[tool:delegate_goldfish:{"prompt":"subtask [[tokens:10]]","token_budget":100,"max_steps":2}]]"#;
+    match tokio::time::timeout(
+        Duration::from_secs(5),
+        call_ok(
+            &sock,
+            SyscallRequest::Ask {
+                agent_id: ele_id,
+                prompt: nested_prompt.into(),
+                max_steps: Some(4),
+                recall_query: None,
+                recall_k: None,
+            },
+        ),
+    )
+    .await
+    .expect("nested delegation deadlocked TurnGate")
+    {
+        ResponsePayload::AskResult {
+            outcome, answer, ..
+        } => {
+            assert_eq!(outcome, AskOutcome::Completed);
+            assert!(answer.unwrap_or_default().contains("budget_refunded"));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    h_loop.shutdown();
+    h_loop.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_pillar5_subscribe_events_long_poll_and_lifecycle() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("note.txt"), "event test").unwrap();
+
+    let handle = boot_daemon(state_dir).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    let aid = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "ev-ele".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 1000,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                },
+                CapabilityScope::FsRead { root: ws.clone() },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+
+    let base_seq = match call_ok(
+        &sock,
+        SyscallRequest::SubscribeEvents {
+            after_seq: 0,
+            limit: Some(100),
+            wait_ms: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::Events { events, .. } => events.last().map(|e| e.seq).unwrap_or(0),
+        other => panic!("unexpected payload: {other:?}"),
+    };
+
+    // Long-poll wakes promptly via Notify when Ask emits TurnStarted.
+    let sock_sub = sock.clone();
+    let sub_task = tokio::spawn(async move {
+        call_ok(
+            &sock_sub,
+            SyscallRequest::SubscribeEvents {
+                after_seq: base_seq,
+                limit: Some(50),
+                wait_ms: Some(3000),
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let t0 = Instant::now();
+    call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: aid,
+            prompt: r#"read [[tool:fs_read:{"rel_path":"note.txt"}]]"#.into(),
+            max_steps: Some(4),
+            recall_query: None,
+            recall_k: None,
+        },
+    )
+    .await;
+    let first_batch = match sub_task.await.unwrap() {
+        ResponsePayload::Events { events, .. } => events,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert!(!first_batch.is_empty());
+    assert!(t0.elapsed() < Duration::from_secs(2));
+
+    let all_events = match call_ok(
+        &sock,
+        SyscallRequest::SubscribeEvents {
+            after_seq: base_seq,
+            limit: Some(100),
+            wait_ms: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::Events { events, .. } => events,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let kinds: Vec<&str> = all_events.iter().map(|e| e.kind.as_str()).collect();
+    for expected in [
+        "TurnStarted",
+        "StepCompleted",
+        "ToolStarted",
+        "ToolCompleted",
+        "TurnCompleted",
+    ] {
+        assert!(
+            kinds.contains(&expected),
+            "missing lifecycle event {expected} in {kinds:?}"
+        );
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v1_pillar6_migration_backup_checkpoint_metrics_and_config_cli() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Create a minimal v0.1 state_dir (user_version = 0).
+    let aid_str = uuid::Uuid::new_v4().to_string();
+    {
+        let sconn = Connection::open(state_dir.join("state.db")).unwrap();
+        sconn
+            .execute_batch(&format!(
+                "CREATE TABLE agents (
+                    agent_id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                    role TEXT NOT NULL, parent_id TEXT, state TEXT NOT NULL,
+                    priority INTEGER NOT NULL, token_budget_total INTEGER NOT NULL,
+                    token_budget_used INTEGER NOT NULL, max_context_tokens INTEGER NOT NULL,
+                    current_turn INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL
+                );
+                INSERT INTO agents VALUES ('{aid_str}', 'legacy-ele', 'Elephant', NULL, 'Ready', 100, 500, 0, 1024, 0, 1000, 1000);
+                CREATE TABLE capabilities (
+                    cap_id TEXT PRIMARY KEY, owner_agent_id TEXT NOT NULL,
+                    parent_cap_id TEXT, scope_json TEXT NOT NULL,
+                    expires_at_ms INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0,
+                    created_at_ms INTEGER NOT NULL
+                );
+                CREATE TABLE vcm_pages (
+                    page_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
+                    zone TEXT NOT NULL, seq INTEGER NOT NULL, role TEXT NOT NULL,
+                    content TEXT NOT NULL, tool_calls_json TEXT, tool_call_id TEXT,
+                    tool_group_id TEXT, token_count INTEGER NOT NULL,
+                    priority INTEGER NOT NULL, last_accessed_turn INTEGER NOT NULL,
+                    evicted INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL
+                );
+                PRAGMA user_version = 0;"
+            ))
+            .unwrap();
+    }
+
+    let handle = boot_daemon(state_dir.clone()).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    // Verify migration to user_version = 1 preserved existing agent.
+    let sver: i32 =
+        Connection::open_with_flags(state_dir.join("state.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(sver, 1);
+    let agents = match call_ok(&sock, SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(a) => a,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert!(agents.iter().any(|a| a.name == "legacy-ele"));
+
+    // Checkpoint, AuditVerifyTip, AuditExport.
+    let cp = match call_ok(&sock, SyscallRequest::AuditCheckpoint).await {
+        ResponsePayload::AuditCheckpointed(c) => c,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    match call_ok(
+        &sock,
+        SyscallRequest::AuditVerifyTip {
+            expected_seq: cp.last_seq,
+            expected_hash: cp.tip_hash.clone(),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AuditVerified(v) => assert!(v.valid),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    match call_ok(
+        &sock,
+        SyscallRequest::AuditVerifyTip {
+            expected_seq: cp.last_seq,
+            expected_hash: "0000".into(),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AuditVerified(v) => assert!(!v.valid),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    match call_ok(
+        &sock,
+        SyscallRequest::AuditExport {
+            after_seq: Some(0),
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AuditExported {
+            jsonl,
+            count,
+            last_seq,
+            ..
+        } => {
+            assert!(count >= 1);
+            assert!(last_seq.is_some());
+            for line in jsonl.lines() {
+                let _: AuditEntryView = serde_json::from_str(line).unwrap();
+            }
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // DaemonHealth & DaemonMetrics.
+    match call_ok(&sock, SyscallRequest::DaemonHealth).await {
+        ResponsePayload::Health(h) => {
+            assert!(h.healthy && h.state_db_ok && h.audit_db_ok && h.semfs_db_ok);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    match call_ok(&sock, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => {
+            assert!(m.syscalls_total >= 4);
+            assert!(m.state_db_bytes > 0 && m.audit_db_bytes > 0);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // DaemonBackup rejects protected overlap, non-empty dir, and dangling symlink.
+    let err_prot = call_err(
+        &sock,
+        SyscallRequest::DaemonBackup {
+            target_dir: state_dir.join("bk_inside"),
+        },
+    )
+    .await;
+    assert_eq!(err_prot.code, ErrorCode::SandboxDenied);
+
+    let nonempty = tmp.path().join("nonempty");
+    fs::create_dir_all(&nonempty).unwrap();
+    fs::write(nonempty.join("existing"), "x").unwrap();
+    assert_eq!(
+        call_err(
+            &sock,
+            SyscallRequest::DaemonBackup {
+                target_dir: nonempty
+            }
+        )
+        .await
+        .code,
+        ErrorCode::SandboxDenied
+    );
+
+    let dangling_dir = tmp.path().join("dangling");
+    fs::create_dir_all(&dangling_dir).unwrap();
+    symlink(tmp.path().join("does_not_exist"), dangling_dir.join("d")).unwrap();
+    assert_eq!(
+        call_err(
+            &sock,
+            SyscallRequest::DaemonBackup {
+                target_dir: dangling_dir
+            }
+        )
+        .await
+        .code,
+        ErrorCode::SandboxDenied
+    );
+
+    // Valid backup creates 0o700 dir + 0o600 DBs + SHA-256 manifest.json.
+    let backup_dir = tmp.path().join("backup_ok");
+    let manifest: BackupManifest = match call_ok(
+        &sock,
+        SyscallRequest::DaemonBackup {
+            target_dir: backup_dir.clone(),
+        },
+    )
+    .await
+    {
+        ResponsePayload::BackupCompleted(m) => m,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    assert_eq!(manifest.files.len(), 3);
+    assert_eq!(fs::metadata(&backup_dir).unwrap().mode() & 0o777, 0o700);
+    for entry in &manifest.files {
+        let p = backup_dir.join(&entry.name);
+        assert_eq!(fs::metadata(&p).unwrap().mode() & 0o777, 0o600);
+        let bytes = fs::read(&p).unwrap();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        assert_eq!(digest, entry.sha256);
+    }
+    assert_eq!(
+        fs::metadata(backup_dir.join("manifest.json"))
+            .unwrap()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // N3 via UDS: dynamic type tamper returns AuditVerified { valid: false } instead of Err.
+    {
+        let conn = Connection::open(state_dir.join("audit.db")).unwrap();
+        conn.execute(
+            "UPDATE audit_events SET event_type = X'deadbeef' WHERE seq = 1",
+            [],
+        )
+        .unwrap();
+    }
+    match call_ok(&sock, SyscallRequest::AuditVerify).await {
+        ResponsePayload::AuditVerified(v) => {
+            assert!(!v.valid);
+            assert_eq!(v.first_corrupt_seq, Some(1));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    // Binary CLI checks: 0o644 config rejected; 0o600 config + --log-format json emits valid JSON.
+    let bin = env!("CARGO_BIN_EXE_aetherd");
+    let cfg_path = tmp.path().join("daemon.json");
+    let bin_st = tmp.path().join("binst");
+    fs::write(
+        &cfg_path,
+        serde_json::json!({
+            "state_dir": bin_st,
+            "socket_path": bin_st.join("aetherd.sock"),
+            "log_format": "json"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let bad_out = Command::new(bin)
+        .arg("--config")
+        .arg(&cfg_path)
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success(), "0o644 config must be rejected");
+
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let child = Command::new(bin)
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--log-format",
+            "json",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let bin_sock = bin_st.join("aetherd.sock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if bin_sock.exists() {
+            if let Ok(mut s) = UnixStream::connect(&bin_sock).await {
+                let req = RequestEnvelope::new(SyscallRequest::DaemonShutdown);
+                if write_frame(&mut s, &req).await.is_ok() {
+                    let _ = read_frame::<_, ResponseEnvelope>(&mut s).await;
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let json_lines: Vec<&str> = stdout_str
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert!(!json_lines.is_empty(), "expected JSON log lines on stdout");
+    for line in json_lines {
+        let v: serde_json::Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON log '{line}': {e}"));
+        assert!(v.get("level").is_some() && v.get("target").is_some());
+    }
 }

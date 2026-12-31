@@ -1,9 +1,14 @@
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
-use aether_proto::{AgentRole, AgentState, ErrorCode, ProtocolError, ResponsePayload};
+use aether_proto::{
+    AgentRole, AgentState, AskOutcome, CapabilityScope, ErrorCode, KernelEvent, ProtocolError,
+    ResponsePayload,
+};
 use aetherd::{start_daemon, DaemonConfig, ProviderConfig};
 use tempfile::Builder;
 
@@ -52,6 +57,7 @@ async fn cuj5_cli_end_to_end_tables_json_and_exit_codes() {
         provider: ProviderConfig::Deterministic,
         max_concurrent_turns: 4,
         bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
+        ..DaemonConfig::default()
     })
     .await
     .expect("start_daemon failed");
@@ -313,6 +319,268 @@ async fn cuj5_cli_end_to_end_tables_json_and_exit_codes() {
         }
         other => panic!("unexpected AgentList JSON: {other:?}"),
     }
+
+    handle.shutdown();
+    handle.wait().await.expect("clean daemon shutdown");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v1_cli_ops_doctor_metrics_backup_audit_events_net_and_delegate() {
+    let tmp = Builder::new()
+        .prefix("av1")
+        .tempdir_in("/tmp")
+        .expect("create short tempdir in /tmp");
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let ws = tmp.path().join("ws");
+    let backup_dir = tmp.path().join("bak");
+    fs::create_dir_all(&ws).unwrap();
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start_daemon failed");
+
+    let ws_str = ws.to_str().unwrap();
+    let backup_str = backup_dir.to_str().unwrap();
+
+    // 1. `doctor --json`
+    let out = run_aether(&socket_path, &["doctor", "--json"]).await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).expect("valid doctor JSON");
+    assert_eq!(doc["daemon_reachable"], serde_json::json!(true));
+    assert_eq!(doc["daemon_healthy"], serde_json::json!(true));
+    assert_eq!(doc["audit_valid"], serde_json::json!(true));
+    assert_eq!(doc["ok"], serde_json::json!(true));
+
+    // 2. `daemon health` and `daemon metrics --prometheus`
+    let out = run_aether(&socket_path, &["daemon", "health", "--json"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::Health(h) => {
+            assert!(h.healthy);
+            assert!(h.state_db_ok);
+            assert!(h.audit_db_ok);
+            assert!(h.semfs_db_ok);
+        }
+        other => panic!("unexpected Health JSON: {other:?}"),
+    }
+
+    let out = run_aether(&socket_path, &["daemon", "metrics", "--prometheus"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let prom = String::from_utf8(out.stdout).unwrap();
+    assert!(prom.contains("# TYPE aether_uptime_ms gauge"));
+    assert!(prom.contains("# TYPE aether_syscalls_total counter"));
+    assert!(prom.contains("# TYPE aether_inference_latency_count counter"));
+    assert!(prom.contains("# TYPE aether_inference_latency_max_ms gauge"));
+
+    // 3. `agent spawn` with v1.0 capability flags (`--semfs-write`, `--net-host`, `--delegate-*`)
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "v1-ele",
+            "--role",
+            "elephant",
+            "--token-budget",
+            "2000",
+            "--fs-read",
+            ws_str,
+            "--semfs-write",
+            ws_str,
+            "--infer-max-tokens",
+            "512",
+            "--net-host",
+            "127.0.0.1",
+            "--net-port",
+            "9",
+            "--net-allow-http",
+            "--delegate-max-children",
+            "2",
+            "--delegate-max-budget",
+            "300",
+        ],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (ele_id, net_cap_id) = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap()
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => {
+            let net_cap = capabilities
+                .iter()
+                .find(|c| matches!(c.scope, CapabilityScope::Net { .. }))
+                .expect("Net cap granted")
+                .cap_id;
+            (agent.agent_id, net_cap)
+        }
+        other => panic!("unexpected AgentSpawned JSON: {other:?}"),
+    };
+    let ele_id_s = ele_id.to_string();
+    let net_cap_s = net_cap_id.to_string();
+
+    // 4. `net fetch` to loopback fails closed with SandboxDenied (exit code 3) by default.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "net",
+            "fetch",
+            &ele_id_s,
+            "--cap",
+            &net_cap_s,
+            "--method",
+            "get",
+            "http://127.0.0.1:9/",
+        ],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let net_err: ProtocolError = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(net_err.code, ErrorCode::SandboxDenied);
+
+    // 5. `agent delegate` runs an ephemeral Goldfish child and returns refunded budget.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "delegate",
+            &ele_id_s,
+            "--name",
+            "cli-sub-gf",
+            "--token-budget",
+            "200",
+            "hello [[tokens:20]]",
+        ],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::DelegatedGoldfishResult {
+            outcome,
+            tokens_used,
+            budget_refunded,
+            ..
+        } => {
+            assert_eq!(outcome, AskOutcome::Completed);
+            assert!(tokens_used > 0);
+            assert!(budget_refunded > 0);
+        }
+        other => panic!("unexpected DelegatedGoldfishResult JSON: {other:?}"),
+    }
+
+    // 6. `audit checkpoint`, `audit verify --expected-tip`, and `audit export` (raw JSONL).
+    let out = run_aether(&socket_path, &["--json", "audit", "checkpoint"]).await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (tip_seq, tip_hash) = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap()
+    {
+        ResponsePayload::AuditCheckpointed(cp) => (cp.last_seq, cp.tip_hash),
+        other => panic!("unexpected AuditCheckpointed JSON: {other:?}"),
+    };
+    let good_tip = format!("{tip_seq}:{tip_hash}");
+    let out = run_aether(
+        &socket_path,
+        &["--json", "audit", "verify", "--expected-tip", &good_tip],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+
+    let bad_tip = format!("{tip_seq}:{}", "0".repeat(64));
+    let out = run_aether(
+        &socket_path,
+        &["--json", "audit", "verify", "--expected-tip", &bad_tip],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(1));
+
+    let out = run_aether(&socket_path, &["audit", "export", "--limit", "5"]).await;
+    assert_eq!(out.status.code(), Some(0));
+    let jsonl = String::from_utf8(out.stdout).unwrap();
+    assert!(!jsonl.is_empty());
+    assert!(!jsonl.ends_with("\n\n"), "must not emit extra blank line");
+    for line in jsonl.lines() {
+        let _: serde_json::Value = serde_json::from_str(line).expect("valid JSONL line");
+    }
+
+    // 7. `daemon backup <DIR>`
+    let out = run_aether(&socket_path, &["--json", "daemon", "backup", backup_str]).await;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::BackupCompleted(m) => {
+            assert_eq!(m.files.len(), 3);
+            assert!(backup_dir.join("manifest.json").exists());
+        }
+        other => panic!("unexpected BackupCompleted JSON: {other:?}"),
+    }
+
+    // 8. `events --follow --json` streams an event line cleanly.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .arg("--socket")
+        .arg(&socket_path)
+        .args(["--json", "events", "--follow", "--after-seq", "0"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn aether events --follow");
+
+    let stdout_pipe = child.stdout.take().expect("piped stdout");
+    let first_line = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut reader = BufReader::new(stdout_pipe);
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("read event line");
+            line
+        }),
+    )
+    .await
+    .expect("timed out waiting for event line")
+    .expect("join reader");
+    let _ = child.kill();
+    let _ = child.wait();
+    let ev: KernelEvent = serde_json::from_str(first_line.trim()).expect("valid KernelEvent JSON");
+    assert!(ev.seq >= 1);
 
     handle.shutdown();
     handle.wait().await.expect("clean daemon shutdown");
