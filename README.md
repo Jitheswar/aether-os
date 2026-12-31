@@ -1,43 +1,44 @@
-# AetherOS v1.0
+# AetherOS v2.0
 
 ## System Overview
 
-AetherOS v1.0 is a user-space AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities, `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, brokered SSRF-proof HTTP(S) egress, native Elephant-to-Goldfish delegation, 3-zone Virtual Context Memory (VCM) paging with adaptive live token calibration, cooperative token-budgeted scheduling, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
+AetherOS v2.0 is a user-space cooperative multi-agent AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities, `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, capability-gated Swarm Board IPC (`Notify`-driven), parallel `DelegateSwarm` Goldfish fan-out (`JoinSet` inside a drop-safe supervisor), priority-weighted starvation-free `TurnGate` scheduling, bounded Elephant-to-Elephant delegation (`MAX_DELEGATION_DEPTH = 4`), SSRF-proof brokered HTTP(S) egress (with opt-in mutating methods), 3-zone Virtual Context Memory (VCM) paging with adaptive live token calibration, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, FD-pinned backup verification and two-phase atomic restore, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
 
-The workspace stays at version `1.0.0`, adds a hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1 wire and SQLite compatibility, and introduces zero new external Cargo dependencies.
+The workspace is bumped to version `2.0.0`, keeps the hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1/v1.0 wire (`protocol_version = 1..=3`) and SQLite (`user_version = 0 -> 1 -> 2` and `1 -> 2`) compatibility, and introduces **zero new external Cargo dependencies**.
 
 ### Architecture
 
 ```text
                        +-----------------------+
                        |      aether-cli       |
-                       | (table/--json/Prom    |
-                       |  + doctor via sandbox)|
+                       | (table/--json/Prom 29 |
+                       |  + swarm + doctor)    |
                        +-----+-----------+-----+
                              |           |
            UDS 0600 + SO_PEERCRED        | host probe
-         proto v2 (v1 compat), <=1 MiB   |
+         proto v3 (v1/v2 compat), <=1MiB |
                              |           v
 +----------------------------|-----------------------+
 |                            v    aetherd            |
 |  config.rs (0600 JSON + JSON logs) | lock.rs       |
-|  metrics.rs | migrations.rs | net.rs (SSRF-safe)   |
-|  openai.rs (retry + breaker) | MonotonicClock      |
+|  metrics.rs | migrations.rs (v2) | backup.rs       |
+|  net.rs (SSRF + opt-in mutations) | openai.rs      |
 |                                                    |
 |  +-----------------+ +----------------+ +--------+ |
 |  |  aether-kernel  | | aether-sandbox | | SQLite | |
 |  | Kernel facade:  | | openat2 +      | |  WAL   | |
 |  |  cap / vcm /    | | bwrap +        | | audit  | |
-|  |  sched / ipc /  | | 53-insn cBPF   | | state  | |
-|  |  infer (pure)   | | + cgroup v2    | | semfs  | |
+|  |  sched (prio) / | | 53-insn cBPF   | | state  | |
+|  |  swarm / ipc /  | | + cgroup v2    | | semfs  | |
+|  |  infer (pure)   | |                | |        | |
 |  +--------+--------+ +----------------+ +--------+ |
 +-----------|----------------------------------------+
             |
             v
    +-----------------+
-   |  aether-proto   |   (Leaf crate: IDs, 8 CapabilityScopes,
-   |  (no workspace  |    proto v2 RawRequestHeader, 31 syscalls,
-   |   dependencies) |    4-byte length-prefixed JSON codec)
+   |  aether-proto   |   (Leaf crate: IDs incl. SwarmId,
+   |  (no workspace  |    9 CapabilityScopes, proto v3,
+   |   dependencies) |    4-byte length-prefixed JSON)
    +-----------------+
 ```
 
@@ -48,6 +49,24 @@ Workspace dependency DAG (strictly acyclic):
 - `aether-kernel` -> `aether-proto`
 - `aetherd` -> `aether-proto`, `aether-sandbox`, `aether-kernel`
 - `aether-cli` -> `aether-proto`, `aether-sandbox` *(dev-dep only: `aetherd` for `tests/e2e_cli.rs`)*
+
+## Key v2.0 Capabilities (on top of v1.0)
+
+- **Native Multi-Agent Swarm Board IPC (`aether-kernel::swarm`, `aetherd`)**:
+  - `SwarmId`, `SwarmState::{Active, Closed}`, `CapabilityScope::BoardAccess { swarm_id, can_read, can_post }`.
+  - Metadata-only in-memory `SwarmManager` (`state.db` v2 `swarms`, `swarm_members`, `swarm_posts` indexed by `(swarm_id, seq)` is the single source of truth for posts), per-swarm `Arc<Notify>` (`notify_waiters()`), `KillAgent` auto-leave, and `board_post` / `board_read` LLM tools.
+- **Parallel `DelegateSwarm` Fan-Out**:
+  - Spawns `1..=8` fresh-context read-only `Goldfish` workers concurrently inside a detached `tokio::spawn` supervisor `JoinSet`, sharing `delegate_cap_token`, `board_cap_token`, and `parent_turn_token`.
+  - Atomic `persist_spawn_with_swarm_join` attaches `BoardAccess` (write-only by default: `workers_can_read: false`) separately from `initial_scopes: Vec::new()`. Collect-all partial failure semantics; unconditional abort/drain/cleanup/refund on completion, cancellation, or dropped RPC future.
+- **Priority Starvation-Free `TurnGate` & Bounded Delegation Depth**:
+  - Cancel-safe `TurnGate` (`Arc<Mutex<TurnGateState>>`, `WaiterGuard` + `granted: Arc<AtomicBool>`) with per-waiter `skipped` starvation ceiling (`AGING_THRESHOLD = 4` promotes waited turns ahead of un-promoted higher-priority arrivals).
+  - `MAX_DELEGATION_DEPTH = 4` with cycle-safe traversal and `Delegate.allow_roles` supporting `[Goldfish, Elephant]` (`MAX_DELEGATE_CHILDREN = 32`).
+- **Protocol v3, Opt-In HTTP Mutations & Backup Verify/Restore**:
+  - `PROTOCOL_VERSION = 3` (`1..=3` accepted via two-phase `RawRequestHeader`).
+  - `CapabilityScope::Net.allowed_methods` (default `[Get, Head]`); opt-in `POST`/`PUT`/`PATCH`/`DELETE` for Elephants (`<= 256 KiB` UTF-8 body, case-insensitive forbidden/hop-by-hop header stripping, fail-closed `3xx` rejection on mutating methods, body SHA-256 audit redaction).
+  - Online `aether daemon verify-backup <DIR>` and offline `aetherd --verify-backup <DIR>` / `aetherd --restore-from <DIR> --state-dir <TARGET> [--force] [--audit-hmac-key <FILE>]` with `O_NOFOLLOW | O_NONBLOCK`, `fdopendir`/`fstatat`, `immutable=1` `quick_check` + HMAC chain verification, `InstanceLock`, `restore.in_progress` marker, and reversible `.bak.<uuid>` swaps.
+- **29 Prometheus Metrics & Transactional `state.db` v2**:
+  - Adds `aether_swarms_active`, `aether_swarm_posts_total`, `aether_parallel_delegations_total`, and `aether_turn_queue_depth`; `migrate_state_db` runs `0 -> 1 -> 2` and `1 -> 2` inside `BEGIN IMMEDIATE ... COMMIT`.
 
 ## Key v1.0 Capabilities
 
