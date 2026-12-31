@@ -2,7 +2,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-pub const STATE_SCHEMA_VERSION: i32 = 1;
+pub const STATE_SCHEMA_VERSION: i32 = 2;
 pub const AUDIT_SCHEMA_VERSION: i32 = 1;
 pub const SEMFS_SCHEMA_VERSION: i32 = 1;
 
@@ -55,6 +55,41 @@ CREATE TABLE IF NOT EXISTS daemon_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+";
+
+pub const STATE_SCHEMA_V2: &str = "
+CREATE TABLE IF NOT EXISTS swarms (
+    swarm_id       TEXT PRIMARY KEY,
+    name           TEXT NOT NULL,
+    coordinator_id TEXT NOT NULL REFERENCES agents(agent_id),
+    state          TEXT NOT NULL CHECK(state IN ('Active', 'Closed')),
+    max_members    INTEGER NOT NULL,
+    max_posts      INTEGER NOT NULL,
+    post_count     INTEGER NOT NULL DEFAULT 0,
+    created_at_ms  INTEGER NOT NULL,
+    updated_at_ms  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS swarm_members (
+    swarm_id     TEXT NOT NULL REFERENCES swarms(swarm_id),
+    agent_id     TEXT NOT NULL REFERENCES agents(agent_id),
+    role_label   TEXT NOT NULL,
+    active       INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0, 1)),
+    joined_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (swarm_id, agent_id)
+);
+
+CREATE TABLE IF NOT EXISTS swarm_posts (
+    swarm_id      TEXT NOT NULL REFERENCES swarms(swarm_id),
+    seq           INTEGER NOT NULL,
+    agent_id      TEXT NOT NULL REFERENCES agents(agent_id),
+    body          TEXT NOT NULL,
+    mentions_json TEXT NOT NULL DEFAULT '[]',
+    created_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (swarm_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_swarm_posts_swarm_seq
+    ON swarm_posts(swarm_id, seq);
 ";
 
 pub const AUDIT_SCHEMA: &str = "
@@ -202,7 +237,7 @@ fn set_user_version(conn: &Connection, version: i32) -> Result<(), MigrationErro
     Ok(())
 }
 
-/// Migrates `state.db` from v0 (`user_version = 0`) to `STATE_SCHEMA_VERSION = 1`.
+/// Migrates `state.db` losslessly (`0 -> 1 -> 2` or `1 -> 2`) inside `BEGIN IMMEDIATE ... COMMIT`.
 pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
     let version = read_user_version(conn)?;
     if !(0..=STATE_SCHEMA_VERSION).contains(&version) {
@@ -212,9 +247,27 @@ pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
             max_supported: STATE_SCHEMA_VERSION,
         });
     }
-    if version == 0 {
-        conn.execute_batch(STATE_SCHEMA)?;
-        set_user_version(conn, STATE_SCHEMA_VERSION)?;
+    if version < STATE_SCHEMA_VERSION {
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), MigrationError> {
+            if version == 0 {
+                conn.execute_batch(STATE_SCHEMA)?;
+            }
+            if version <= 1 {
+                conn.execute_batch(STATE_SCHEMA_V2)?;
+            }
+            set_user_version(conn, STATE_SCHEMA_VERSION)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT;")?;
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -330,5 +383,21 @@ mod tests {
         migrate_semfs_db(&sconn).unwrap();
         assert_eq!(read_user_version(&sconn).unwrap(), SEMFS_SCHEMA_VERSION);
         verify_quick_check(&sconn, "semfs.db").unwrap();
+    }
+
+    #[test]
+    fn migrates_v1_state_to_v2_cleanly() {
+        let dir = TempDir::new().unwrap();
+        let state_db = dir.path().join("state.db");
+        let conn = Connection::open(&state_db).unwrap();
+        conn.execute_batch(STATE_SCHEMA).unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        migrate_state_db(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
+        verify_quick_check(&conn, "state.db").unwrap();
+        let count: i64 = conn
+            .query_row("SELECT count(*) FROM swarms", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 }

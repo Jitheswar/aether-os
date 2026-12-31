@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use aether_kernel::infer::CassetteMode;
 use aether_sandbox::{CgroupMode, ResourceLimits, SeccompMode};
-use aetherd::config::{init_logging, load_config_file, FileConfig, LogFormat};
+use aetherd::backup::{restore_backup_dir, verify_backup_dir};
+use aetherd::config::{
+    init_logging, load_config_file, read_private_file_0600, FileConfig, LogFormat,
+};
 use aetherd::{start_daemon, DaemonConfig, ProviderConfig};
 use clap::{Parser, ValueEnum};
 
@@ -40,7 +43,7 @@ enum CgroupModeArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "aetherd", version, about = "AetherOS v1.0 kernel daemon")]
+#[command(name = "aetherd", version, about = "AetherOS v2.0 kernel daemon")]
 struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
@@ -89,6 +92,18 @@ struct Cli {
 
     #[arg(long, value_enum)]
     log_format: Option<LogFormatArg>,
+
+    /// Offline backup verification mode (exits without starting daemon).
+    #[arg(long, conflicts_with = "restore_from")]
+    verify_backup: Option<PathBuf>,
+
+    /// Offline atomic backup restore mode (exits without starting daemon).
+    #[arg(long, conflicts_with = "verify_backup")]
+    restore_from: Option<PathBuf>,
+
+    /// Allow --restore-from to overwrite existing databases in --state-dir.
+    #[arg(long)]
+    force: bool,
 }
 
 fn env_nonempty(name: &str) -> Option<String> {
@@ -285,6 +300,56 @@ async fn main() {
         .or_else(|| env_nonempty("AETHER_STATE_DIR").map(PathBuf::from))
         .or_else(|| file_cfg.state_dir.clone())
         .unwrap_or_else(default_state_dir);
+
+    if cli.force && cli.restore_from.is_none() {
+        eprintln!("--force requires --restore-from");
+        std::process::exit(2);
+    }
+
+    // Handle offline backup verify / restore modes BEFORE provider/socket initialization.
+    if cli.verify_backup.is_some() || cli.restore_from.is_some() {
+        let key_path = cli
+            .audit_hmac_key
+            .clone()
+            .or_else(|| env_nonempty("AETHER_AUDIT_HMAC_KEY").map(PathBuf::from))
+            .or_else(|| file_cfg.audit_hmac_key_path.clone());
+        let hmac_key = match key_path {
+            Some(ref p) => {
+                match read_private_file_0600(
+                    p,
+                    aetherd::audit::MAX_HMAC_KEY_BYTES,
+                    "audit HMAC key",
+                ) {
+                    Ok(b) if b.is_empty() => {
+                        eprintln!("audit HMAC key {} must not be empty", p.display());
+                        std::process::exit(1);
+                    }
+                    Ok(b) => Some(b),
+                    Err(err) => {
+                        eprintln!("failed to read audit HMAC key {}: {err}", p.display());
+                        std::process::exit(1);
+                    }
+                }
+            }
+            None => None,
+        };
+        let res = if let Some(ref bdir) = cli.verify_backup {
+            verify_backup_dir(bdir, hmac_key.as_deref())
+        } else {
+            let bdir = cli.restore_from.as_ref().unwrap();
+            restore_backup_dir(bdir, &state_dir, hmac_key.as_deref(), cli.force)
+        };
+        match res {
+            Ok(report) => {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                std::process::exit(0);
+            }
+            Err(pe) => {
+                eprintln!("{:?}: {}", pe.code, pe.message);
+                std::process::exit(1);
+            }
+        }
+    }
     let socket_path = cli
         .socket
         .clone()

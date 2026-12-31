@@ -41,6 +41,8 @@ pub struct Metrics {
     pub net_requests_total: AtomicU64,
     pub net_denials_total: AtomicU64,
     pub delegations_total: AtomicU64,
+    pub swarm_posts_total: AtomicU64,
+    pub parallel_delegations_total: AtomicU64,
     pub inference_retries_total: Arc<AtomicU64>,
     pub inference_latency: LatencyRecorder,
     pub exec_latency: LatencyRecorder,
@@ -67,17 +69,22 @@ impl Metrics {
             net_requests_total: AtomicU64::new(0),
             net_denials_total: AtomicU64::new(0),
             delegations_total: AtomicU64::new(0),
+            swarm_posts_total: AtomicU64::new(0),
+            parallel_delegations_total: AtomicU64::new(0),
             inference_retries_total: Arc::new(AtomicU64::new(0)),
             inference_latency: LatencyRecorder::default(),
             exec_latency: LatencyRecorder::default(),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn snapshot(
         &self,
         start_instant: Instant,
         agent_count: u64,
         active_agent_count: u64,
+        swarms_active: u64,
+        turn_queue_depth: u64,
         state_db_path: &Path,
         audit_db_path: &Path,
         semfs_db_path: &Path,
@@ -104,6 +111,10 @@ impl Metrics {
             state_db_bytes: db_file_size_bytes(state_db_path),
             audit_db_bytes: db_file_size_bytes(audit_db_path),
             semfs_db_bytes: db_file_size_bytes(semfs_db_path),
+            swarms_active,
+            swarm_posts_total: self.swarm_posts_total.load(Ordering::Relaxed),
+            parallel_delegations_total: self.parallel_delegations_total.load(Ordering::Relaxed),
+            turn_queue_depth,
         }
     }
 }

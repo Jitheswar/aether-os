@@ -7,7 +7,7 @@ use aether_kernel::vcm::{ContextSwapStore, VcmPage};
 use aether_kernel::{KernelError, KillAgentResult, PreparedSpawn};
 use aether_proto::{
     AgentId, AgentInfo, AgentRole, AgentState, CapId, CapabilityRecord, CapabilityScope,
-    MessageRole, PageId, VcmZone,
+    MessageRole, PageId, SwarmId, SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmState, VcmZone,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
@@ -390,15 +390,20 @@ impl StateStore {
     }
 
     /// Atomically persists a validated spawn bundle (optional parent escrow update,
-    /// new agent row, Zone 0 page, and initial capabilities).
-    pub fn persist_spawn(&self, prepared: &PreparedSpawn) -> Result<(), KernelError> {
-        self.with_tx(prepared.agent.updated_at_ms, |conn| {
+    /// new agent row, Zone 0 page, initial capabilities, and optional swarm membership).
+    pub fn persist_spawn_with_swarm_join(
+        &self,
+        prepared: &PreparedSpawn,
+        swarm_member: Option<&SwarmMemberInfo>,
+    ) -> Result<(), KernelError> {
+        let now_ms = prepared.agent.updated_at_ms;
+        self.with_tx(now_ms, |conn| {
             if let Some(parent) = &prepared.updated_parent {
                 conn.execute(
                     "UPDATE agents SET token_budget_total = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
                     params![
                         parent.token_budget_total as i64,
-                        prepared.agent.updated_at_ms,
+                        now_ms,
                         parent.agent_id.to_string(),
                     ],
                 )
@@ -409,8 +414,34 @@ impl StateStore {
             for cap in &prepared.capabilities {
                 insert_cap_row(conn, cap)?;
             }
+            if let Some(member) = swarm_member {
+                conn.execute(
+                    "INSERT INTO swarm_members (swarm_id, agent_id, role_label, active, joined_at_ms)
+                     VALUES (?1, ?2, ?3, 1, ?4)
+                     ON CONFLICT(swarm_id, agent_id) DO UPDATE SET
+                        active = 1,
+                        role_label = excluded.role_label,
+                        joined_at_ms = excluded.joined_at_ms",
+                    params![
+                        member.swarm_id.to_string(),
+                        member.agent_id.to_string(),
+                        member.role_label,
+                        member.joined_at_ms,
+                    ],
+                )
+                .map_err(db_err)?;
+                conn.execute(
+                    "UPDATE swarms SET updated_at_ms = ?1 WHERE swarm_id = ?2",
+                    params![now_ms, member.swarm_id.to_string()],
+                )
+                .map_err(db_err)?;
+            }
             Ok(())
         })
+    }
+
+    pub fn persist_spawn(&self, prepared: &PreparedSpawn) -> Result<(), KernelError> {
+        self.persist_spawn_with_swarm_join(prepared, None)
     }
 
     pub fn save_agent(&self, agent: &AgentInfo) -> Result<(), KernelError> {
@@ -424,8 +455,10 @@ impl StateStore {
         now_ms: i64,
     ) -> Result<(), KernelError> {
         self.with_tx(now_ms, |conn| {
+            // Never allow detached TurnGuard/lifecycle writes to resurrect Terminated/Preempted agents.
             conn.execute(
-                "UPDATE agents SET state = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
+                "UPDATE agents SET state = ?1, updated_at_ms = ?2
+                 WHERE agent_id = ?3 AND state NOT IN ('Terminated', 'Preempted')",
                 params![state_to_str(state), now_ms, agent_id.to_string()],
             )
             .map_err(db_err)?;
@@ -442,7 +475,8 @@ impl StateStore {
     ) -> Result<(), KernelError> {
         self.with_tx(now_ms, |conn| {
             conn.execute(
-                "UPDATE agents SET token_budget_used = ?1, state = ?2, updated_at_ms = ?3 WHERE agent_id = ?4",
+                "UPDATE agents SET token_budget_used = ?1, state = ?2, updated_at_ms = ?3
+                 WHERE agent_id = ?4 AND state NOT IN ('Terminated', 'Preempted')",
                 params![
                     budget_used as i64,
                     state_to_str(state),
@@ -527,6 +561,13 @@ impl StateStore {
                 conn.execute(
                     "UPDATE capabilities SET revoked = 1 WHERE cap_id = ?1",
                     params![cid.to_string()],
+                )
+                .map_err(db_err)?;
+            }
+            for aid in &kill.terminated_agents {
+                conn.execute(
+                    "UPDATE swarm_members SET active = 0 WHERE agent_id = ?1 AND active = 1",
+                    params![aid.to_string()],
                 )
                 .map_err(db_err)?;
             }
@@ -672,6 +713,416 @@ impl StateStore {
         let _ = conn.execute_batch("COMMIT");
         res
     }
+
+    // ---- Swarm Board Persistence & Queries ----
+
+    pub fn persist_swarm_create_with_cap(
+        &self,
+        swarm: &SwarmInfo,
+        member: &SwarmMemberInfo,
+        coord_cap: &CapabilityRecord,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        let scope_json = serde_json::to_string(&coord_cap.scope)
+            .map_err(|e| KernelError::Storage(format!("serialize BoardAccess cap: {e}")))?;
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "INSERT INTO swarms (
+                    swarm_id, name, coordinator_id, state, max_members, max_posts,
+                    post_count, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    swarm.swarm_id.to_string(),
+                    swarm.name,
+                    swarm.coordinator_id.to_string(),
+                    swarm_state_to_str(swarm.state),
+                    swarm.max_members as i64,
+                    swarm.max_posts as i64,
+                    swarm.post_count as i64,
+                    swarm.created_at_ms,
+                    swarm.updated_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "INSERT INTO swarm_members (swarm_id, agent_id, role_label, active, joined_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    member.swarm_id.to_string(),
+                    member.agent_id.to_string(),
+                    member.role_label,
+                    if member.active { 1i64 } else { 0i64 },
+                    member.joined_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "INSERT INTO capabilities (
+                    cap_id, owner_agent_id, parent_cap_id, scope_json,
+                    expires_at_ms, revoked, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    coord_cap.cap_id.to_string(),
+                    coord_cap.owner_agent_id.to_string(),
+                    coord_cap.parent_cap_id.map(|id| id.to_string()),
+                    scope_json,
+                    coord_cap.expires_at_ms,
+                    if coord_cap.revoked { 1i64 } else { 0i64 },
+                    coord_cap.created_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn persist_swarm_join(
+        &self,
+        member: &SwarmMemberInfo,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "INSERT INTO swarm_members (swarm_id, agent_id, role_label, active, joined_at_ms)
+                 VALUES (?1, ?2, ?3, 1, ?4)
+                 ON CONFLICT(swarm_id, agent_id) DO UPDATE SET
+                    active = 1,
+                    role_label = excluded.role_label,
+                    joined_at_ms = excluded.joined_at_ms",
+                params![
+                    member.swarm_id.to_string(),
+                    member.agent_id.to_string(),
+                    member.role_label,
+                    member.joined_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "UPDATE swarms SET updated_at_ms = ?1 WHERE swarm_id = ?2",
+                params![now_ms, member.swarm_id.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn persist_swarm_leave(
+        &self,
+        swarm_id: SwarmId,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "UPDATE swarm_members SET active = 0 WHERE swarm_id = ?1 AND agent_id = ?2",
+                params![swarm_id.to_string(), agent_id.to_string()],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "UPDATE swarms SET updated_at_ms = ?1 WHERE swarm_id = ?2",
+                params![now_ms, swarm_id.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn persist_swarm_post(&self, post: &SwarmPostView, now_ms: i64) -> Result<(), KernelError> {
+        let mentions_json = serde_json::to_string(&post.mentions)
+            .map_err(|e| KernelError::Storage(format!("serialize mentions: {e}")))?;
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "INSERT INTO swarm_posts (swarm_id, seq, agent_id, body, mentions_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    post.swarm_id.to_string(),
+                    post.seq as i64,
+                    post.agent_id.to_string(),
+                    post.body,
+                    mentions_json,
+                    post.created_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "UPDATE swarms SET post_count = ?1, updated_at_ms = ?2 WHERE swarm_id = ?3",
+                params![post.seq as i64, now_ms, post.swarm_id.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn persist_swarm_close(&self, swarm_id: SwarmId, now_ms: i64) -> Result<(), KernelError> {
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "UPDATE swarms SET state = 'Closed', updated_at_ms = ?1 WHERE swarm_id = ?2",
+                params![now_ms, swarm_id.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn load_active_swarms(
+        &self,
+    ) -> Result<Vec<(SwarmInfo, Vec<SwarmMemberInfo>)>, KernelError> {
+        self.load_swarms_inner(true)
+    }
+
+    pub fn load_all_swarms(&self) -> Result<Vec<SwarmInfo>, KernelError> {
+        let rows = self.load_swarms_inner(false)?;
+        Ok(rows.into_iter().map(|(info, _)| info).collect())
+    }
+
+    pub fn load_swarm_by_id(
+        &self,
+        swarm_id: SwarmId,
+    ) -> Result<Option<(SwarmInfo, Vec<SwarmMemberInfo>)>, KernelError> {
+        let conn = self.lock_conn()?;
+        let row = conn
+            .query_row(
+                "SELECT swarm_id, name, coordinator_id, state, max_members, max_posts,
+                        post_count, created_at_ms, updated_at_ms
+                 FROM swarms WHERE swarm_id = ?1",
+                params![swarm_id.to_string()],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, i64>(7)?,
+                        r.get::<_, i64>(8)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(db_err)?;
+        let Some((sid_s, name, cid_s, st_s, mm, mp, pc, created, updated)) = row else {
+            return Ok(None);
+        };
+        let sid = SwarmId(parse_uuid(&sid_s, "swarm_id")?);
+        let members = load_swarm_members_on_conn(&conn, sid)?;
+        let active_count = members.iter().filter(|m| m.active).count() as u32;
+        Ok(Some((
+            SwarmInfo {
+                swarm_id: sid,
+                name,
+                coordinator_id: AgentId(parse_uuid(&cid_s, "coordinator_id")?),
+                state: str_to_swarm_state(&st_s)?,
+                max_members: mm.max(0) as u32,
+                max_posts: mp.max(0) as u32,
+                post_count: pc.max(0) as u64,
+                member_count: active_count,
+                created_at_ms: created,
+                updated_at_ms: updated,
+            },
+            members,
+        )))
+    }
+
+    pub fn load_swarm_posts(
+        &self,
+        swarm_id: SwarmId,
+        after_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<SwarmPostView>, KernelError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, swarm_id, agent_id, body, mentions_json, created_at_ms
+                 FROM swarm_posts
+                 WHERE swarm_id = ?1 AND seq > ?2
+                 ORDER BY seq ASC
+                 LIMIT ?3",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt
+            .query(params![
+                swarm_id.to_string(),
+                after_seq as i64,
+                limit as i64
+            ])
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            out.push(row_to_swarm_post(row)?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_recent_swarm_posts(
+        &self,
+        swarm_id: SwarmId,
+        limit: usize,
+    ) -> Result<Vec<SwarmPostView>, KernelError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT seq, swarm_id, agent_id, body, mentions_json, created_at_ms
+                 FROM (
+                     SELECT seq, swarm_id, agent_id, body, mentions_json, created_at_ms
+                     FROM swarm_posts
+                     WHERE swarm_id = ?1
+                     ORDER BY seq DESC
+                     LIMIT ?2
+                 )
+                 ORDER BY seq ASC",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt
+            .query(params![swarm_id.to_string(), limit as i64])
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            out.push(row_to_swarm_post(row)?);
+        }
+        Ok(out)
+    }
+
+    fn load_swarms_inner(
+        &self,
+        active_only: bool,
+    ) -> Result<Vec<(SwarmInfo, Vec<SwarmMemberInfo>)>, KernelError> {
+        let conn = self.lock_conn()?;
+        let sql = if active_only {
+            "SELECT swarm_id, name, coordinator_id, state, max_members, max_posts,
+                    post_count, created_at_ms, updated_at_ms
+             FROM swarms WHERE state = 'Active'
+             ORDER BY created_at_ms ASC, swarm_id ASC"
+        } else {
+            "SELECT swarm_id, name, coordinator_id, state, max_members, max_posts,
+                    post_count, created_at_ms, updated_at_ms
+             FROM swarms
+             ORDER BY created_at_ms ASC, swarm_id ASC"
+        };
+        let mut stmt = conn.prepare(sql).map_err(db_err)?;
+        let raw_rows: Vec<_> = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, i64>(8)?,
+                ))
+            })
+            .map_err(db_err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_err)?;
+        drop(stmt);
+
+        let mut out = Vec::with_capacity(raw_rows.len());
+        for (sid_s, name, cid_s, st_s, mm, mp, pc, created, updated) in raw_rows {
+            let sid = SwarmId(parse_uuid(&sid_s, "swarm_id")?);
+            let members = load_swarm_members_on_conn(&conn, sid)?;
+            let active_count = members.iter().filter(|m| m.active).count() as u32;
+            out.push((
+                SwarmInfo {
+                    swarm_id: sid,
+                    name,
+                    coordinator_id: AgentId(parse_uuid(&cid_s, "coordinator_id")?),
+                    state: str_to_swarm_state(&st_s)?,
+                    max_members: mm.max(0) as u32,
+                    max_posts: mp.max(0) as u32,
+                    post_count: pc.max(0) as u64,
+                    member_count: active_count,
+                    created_at_ms: created,
+                    updated_at_ms: updated,
+                },
+                members,
+            ));
+        }
+        Ok(out)
+    }
+}
+
+fn swarm_state_to_str(state: SwarmState) -> &'static str {
+    match state {
+        SwarmState::Active => "Active",
+        SwarmState::Closed => "Closed",
+    }
+}
+
+fn str_to_swarm_state(s: &str) -> Result<SwarmState, KernelError> {
+    match s {
+        "Active" => Ok(SwarmState::Active),
+        "Closed" => Ok(SwarmState::Closed),
+        other => Err(KernelError::Storage(format!(
+            "invalid swarm state: {other}"
+        ))),
+    }
+}
+
+fn load_swarm_members_on_conn(
+    conn: &Connection,
+    swarm_id: SwarmId,
+) -> Result<Vec<SwarmMemberInfo>, KernelError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT swarm_id, agent_id, role_label, active, joined_at_ms
+             FROM swarm_members
+             WHERE swarm_id = ?1
+             ORDER BY joined_at_ms ASC, agent_id ASC",
+        )
+        .map_err(db_err)?;
+    let raw: Vec<_> = stmt
+        .query_map(params![swarm_id.to_string()], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .map_err(db_err)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(db_err)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for (sid_s, aid_s, role_label, active_i, joined_at_ms) in raw {
+        out.push(SwarmMemberInfo {
+            swarm_id: SwarmId(parse_uuid(&sid_s, "swarm_id")?),
+            agent_id: AgentId(parse_uuid(&aid_s, "agent_id")?),
+            role_label,
+            active: active_i != 0,
+            joined_at_ms,
+        });
+    }
+    Ok(out)
+}
+
+fn row_to_swarm_post(row: &rusqlite::Row<'_>) -> Result<SwarmPostView, KernelError> {
+    let seq: i64 = row.get(0).map_err(db_err)?;
+    let sid_s: String = row.get(1).map_err(db_err)?;
+    let aid_s: String = row.get(2).map_err(db_err)?;
+    let body: String = row.get(3).map_err(db_err)?;
+    let mentions_json: String = row.get(4).map_err(db_err)?;
+    let created_at_ms: i64 = row.get(5).map_err(db_err)?;
+    let mentions: Vec<String> = serde_json::from_str(&mentions_json)
+        .map_err(|e| KernelError::Storage(format!("invalid mentions_json: {e}")))?;
+    Ok(SwarmPostView {
+        seq: seq.max(0) as u64,
+        swarm_id: SwarmId(parse_uuid(&sid_s, "swarm_id")?),
+        agent_id: AgentId(parse_uuid(&aid_s, "agent_id")?),
+        body,
+        mentions,
+        created_at_ms,
+    })
 }
 
 impl ContextSwapStore for StateStore {
@@ -975,5 +1426,44 @@ mod tests {
             .update_agent_state(aid, AgentState::Paused, 5000)
             .unwrap();
         assert_eq!(store.load_last_seen_ms().unwrap(), Some(5000));
+    }
+
+    #[test]
+    fn terminal_state_guard_prevents_resurrection() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let kernel = Kernel::new(vec![]);
+        let prepared = kernel
+            .prepare_spawn_agent(
+                SpawnAgentParams {
+                    name: "ephemeral".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: None,
+                    system_prompt: "sys".into(),
+                    token_budget: 500,
+                    max_context_tokens: 1024,
+                    priority: 100,
+                    initial_scopes: vec![],
+                    path_bounds: None,
+                    ttl_secs: Some(3600),
+                },
+                1000,
+            )
+            .unwrap();
+        let aid = prepared.agent.agent_id;
+        store.persist_spawn(&prepared).unwrap();
+        store
+            .update_agent_state(aid, AgentState::Terminated, 1001)
+            .unwrap();
+        store
+            .update_agent_state(aid, AgentState::Ready, 1002)
+            .unwrap();
+        store
+            .update_agent_budget_and_state(aid, 50, AgentState::Ready, 1003)
+            .unwrap();
+        let (agents, _, _) = store.load_all().unwrap();
+        let a = agents.iter().find(|a| a.agent_id == aid).unwrap();
+        assert_eq!(a.state, AgentState::Terminated);
+        assert_eq!(a.token_budget_used, 0);
     }
 }

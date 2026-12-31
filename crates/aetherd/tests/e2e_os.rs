@@ -2522,6 +2522,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                 allowed_ports: vec![80, 8080],
                 allow_http: true,
                 max_response_bytes: 1024,
+                allowed_methods: aether_proto::default_net_allowed_methods(),
             }],
             path_bounds: None,
             ttl_secs: Some(600),
@@ -2550,6 +2551,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                 method: HttpMethod::Get,
                 url: url.into(),
                 headers: vec![],
+                body_utf8: None,
                 timeout_ms: Some(3000),
             },
         )
@@ -2645,6 +2647,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                     allowed_ports: vec![a1.port(), a2.port()],
                     allow_http: true,
                     max_response_bytes: 4096,
+                    allowed_methods: aether_proto::default_net_allowed_methods(),
                 },
                 CapabilityScope::Delegate {
                     max_children: 1,
@@ -2681,6 +2684,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                 ("Authorization".into(), "Bearer tok".into()),
                 ("Cookie".into(), "s=1".into()),
             ],
+            body_utf8: None,
             timeout_ms: Some(5000),
         },
     )
@@ -2969,7 +2973,7 @@ async fn v1_pillar6_migration_backup_checkpoint_metrics_and_config_cli() {
             .unwrap()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-    assert_eq!(sver, 1);
+    assert_eq!(sver, 2);
     let agents = match call_ok(&sock, SyscallRequest::ListAgents).await {
         ResponsePayload::AgentList(a) => a,
         other => panic!("unexpected payload: {other:?}"),
@@ -3199,4 +3203,772 @@ async fn v1_pillar6_migration_backup_checkpoint_metrics_and_config_cli() {
             serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON log '{line}': {e}"));
         assert!(v.get("level").is_some() && v.get("target").is_some());
     }
+}
+
+use aether_sandbox::{CgroupMode, SeccompMode};
+
+#[tokio::test]
+async fn v2_cuj11_swarm_board_notify_auth_kill_and_restart() {
+    let dir = TempDir::new().unwrap();
+    let st = dir.path().join("state");
+    fs::create_dir_all(&st).unwrap();
+    fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = st.join("aetherd.sock");
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir: st.clone(),
+        socket_path: sock.clone(),
+        provider: ProviderConfig::Deterministic,
+        max_concurrent_turns: 2,
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // Spawn coordinator, worker, and observer.
+    let spawn_ele = |name: &str| SyscallRequest::SpawnAgent {
+        name: name.into(),
+        role: AgentRole::Elephant,
+        parent_id: None,
+        system_prompt: "sys".into(),
+        token_budget: 2000,
+        max_context_tokens: None,
+        priority: None,
+        initial_scopes: vec![CapabilityScope::Infer {
+            max_tokens_per_turn: 256,
+        }],
+        path_bounds: None,
+        ttl_secs: Some(600),
+    };
+    let coord_id = match call_ok(&sock, spawn_ele("coord")).await {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let worker_id = match call_ok(&sock, spawn_ele("worker")).await {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let obs_id = match call_ok(&sock, spawn_ele("observer")).await {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // SwarmCreate auto-grants coordinator BoardAccess.
+    let swarm_id = match call_ok(
+        &sock,
+        SyscallRequest::SwarmCreate {
+            name: "alpha".into(),
+            coordinator_id: coord_id,
+            max_members: Some(4),
+            max_posts: Some(10),
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmCreated { swarm, .. } => swarm.swarm_id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Join worker (rw) and observer (ro).
+    call_ok(
+        &sock,
+        SyscallRequest::SwarmJoin {
+            swarm_id,
+            agent_id: worker_id,
+            role_label: Some("worker".into()),
+        },
+    )
+    .await;
+    call_ok(
+        &sock,
+        SyscallRequest::SwarmJoin {
+            swarm_id,
+            agent_id: obs_id,
+            role_label: Some("observer".into()),
+        },
+    )
+    .await;
+    let worker_cap = match call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: worker_id,
+            scope: CapabilityScope::BoardAccess {
+                swarm_id,
+                can_read: true,
+                can_post: true,
+            },
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapGranted(c) => c.cap_id,
+        other => panic!("unexpected {other:?}"),
+    };
+    let obs_cap = match call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: obs_id,
+            scope: CapabilityScope::BoardAccess {
+                swarm_id,
+                can_read: true,
+                can_post: false,
+            },
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapGranted(c) => c.cap_id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Observer cannot post (read-only BoardAccess).
+    let err = call_err(
+        &sock,
+        SyscallRequest::SwarmPost {
+            swarm_id,
+            agent_id: obs_id,
+            cap_id: Some(obs_cap),
+            body: "unauthorized post".into(),
+            mentions: None,
+        },
+    )
+    .await;
+    assert_eq!(err.code, ErrorCode::CapabilityDenied);
+
+    // Observer blocks on SwarmRead with wait_ms while worker posts -> immediate Notify wakeup.
+    let sock_read = sock.clone();
+    let reader = tokio::spawn(async move {
+        call_ok(
+            &sock_read,
+            SyscallRequest::SwarmRead {
+                swarm_id,
+                agent_id: Some(obs_id),
+                cap_id: Some(obs_cap),
+                after_seq: 0,
+                limit: Some(10),
+                wait_ms: Some(5000),
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let posted = match call_ok(
+        &sock,
+        SyscallRequest::SwarmPost {
+            swarm_id,
+            agent_id: worker_id,
+            cap_id: Some(worker_cap),
+            body: "hello @observer from worker".into(),
+            mentions: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmPosted(p) => p,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(posted.seq, 1);
+    assert_eq!(posted.mentions, vec!["observer"]);
+
+    match reader.await.unwrap() {
+        ResponsePayload::SwarmPosts { posts, closed } => {
+            assert!(!closed);
+            assert_eq!(posts.len(), 1);
+            assert_eq!(posts[0].body, "hello @observer from worker");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // KillAgent automatically marks worker inactive in swarm_members.
+    call_ok(
+        &sock,
+        SyscallRequest::KillAgent {
+            agent_id: worker_id,
+        },
+    )
+    .await;
+    match call_ok(&sock, SyscallRequest::SwarmInspect { swarm_id }).await {
+        ResponsePayload::SwarmInspected { members, .. } => {
+            let wm = members.iter().find(|m| m.agent_id == worker_id).unwrap();
+            assert!(!wm.active, "killed worker must be marked inactive");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Restart daemon and confirm active swarm + posts survived.
+    handle.shutdown();
+    handle.wait().await.unwrap();
+    let handle2 = start_daemon(DaemonConfig {
+        state_dir: st.clone(),
+        socket_path: sock.clone(),
+        provider: ProviderConfig::Deterministic,
+        max_concurrent_turns: 2,
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    match call_ok(
+        &sock,
+        SyscallRequest::SwarmRead {
+            swarm_id,
+            agent_id: None,
+            cap_id: None,
+            after_seq: 0,
+            limit: Some(10),
+            wait_ms: Some(0),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmPosts { posts, closed } => {
+            assert!(!closed);
+            assert_eq!(posts.len(), 1);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Close swarm -> unread read returns closed=true.
+    call_ok(
+        &sock,
+        SyscallRequest::SwarmClose {
+            swarm_id,
+            agent_id: Some(coord_id),
+        },
+    )
+    .await;
+    match call_ok(
+        &sock,
+        SyscallRequest::SwarmRead {
+            swarm_id,
+            agent_id: None,
+            cap_id: None,
+            after_seq: 0,
+            limit: Some(10),
+            wait_ms: Some(0),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmPosts { posts, closed } => {
+            assert!(closed);
+            assert_eq!(posts.len(), 1);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    handle2.shutdown();
+    handle2.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
+    let dir = TempDir::new().unwrap();
+    let st = dir.path().join("state");
+    fs::create_dir_all(&st).unwrap();
+    fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = st.join("aetherd.sock");
+
+    // max_concurrent_turns = 1 verifies DelegateSwarm never deadlocks.
+    let handle = start_daemon(DaemonConfig {
+        state_dir: st,
+        socket_path: sock.clone(),
+        provider: ProviderConfig::Deterministic,
+        max_concurrent_turns: 1,
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let (parent_id, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "coordinator".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "coord".into(),
+            token_budget: 2000,
+            max_context_tokens: None,
+            priority: Some(200),
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                },
+                CapabilityScope::Delegate {
+                    max_children: 4,
+                    max_child_budget: 250,
+                    allow_roles: vec![AgentRole::Goldfish, AgentRole::Elephant],
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent.agent_id, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let swarm_id = match call_ok(
+        &sock,
+        SyscallRequest::SwarmCreate {
+            name: "fanout".into(),
+            coordinator_id: parent_id,
+            max_members: Some(8),
+            max_posts: Some(50),
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmCreated { swarm, .. } => swarm.swarm_id,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let tasks: Vec<aether_proto::SwarmTaskSpec> = (0..3)
+        .map(|i| aether_proto::SwarmTaskSpec {
+            name: Some(format!("w{i}")),
+            system_prompt: "worker".into(),
+            prompt: format!(
+                "[[tool:board_post:{{\"swarm_id\":\"{swarm_id}\",\"body\":\"report-{i}\"}}]] [[tokens:10]] done-{i}"
+            ),
+            token_budget: 250,
+            max_steps: Some(4),
+            path_bounds: None,
+            recall_query: None,
+            recall_k: None,
+        })
+        .collect();
+
+    match call_ok(
+        &sock,
+        SyscallRequest::DelegateSwarm {
+            parent_agent_id: parent_id,
+            cap_id: None,
+            swarm_id: Some(swarm_id),
+            workers_can_read: false,
+            tasks,
+            ttl_secs: Some(300),
+        },
+    )
+    .await
+    {
+        ResponsePayload::DelegatedSwarmResult { results } => {
+            assert_eq!(results.len(), 3);
+            for (i, r) in results.iter().enumerate() {
+                assert_eq!(r.task_index, i);
+                assert_eq!(r.outcome, Some(AskOutcome::Completed));
+                assert!(r.child_agent_id.is_some());
+                assert!(r.budget_refunded > 0);
+            }
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // All 3 workers posted to the shared swarm board and were cleaned up.
+    match call_ok(
+        &sock,
+        SyscallRequest::SwarmRead {
+            swarm_id,
+            agent_id: None,
+            cap_id: None,
+            after_seq: 0,
+            limit: Some(20),
+            wait_ms: Some(0),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmPosts { posts, .. } => {
+            assert_eq!(posts.len(), 3);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Metrics reflect 1 parallel delegation and 3 child delegations + 3 swarm posts.
+    match call_ok(&sock, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => {
+            assert_eq!(m.parallel_delegations_total, 1);
+            assert_eq!(m.delegations_total, 3);
+            assert_eq!(m.swarm_posts_total, 3);
+            assert_eq!(m.swarms_active, 1);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Verify MAX_DELEGATION_DEPTH = 4 enforcement over UDS SpawnAgent.
+    let mut cur = parent_id;
+    for _depth in 1..=4 {
+        cur = match call_ok(
+            &sock,
+            SyscallRequest::SpawnAgent {
+                name: "sub".into(),
+                role: AgentRole::Elephant,
+                parent_id: Some(cur),
+                system_prompt: "s".into(),
+                token_budget: 100,
+                max_context_tokens: None,
+                priority: None,
+                initial_scopes: vec![],
+                path_bounds: None,
+                ttl_secs: Some(60),
+            },
+        )
+        .await
+        {
+            ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+            other => panic!("unexpected {other:?}"),
+        };
+    }
+    let err = call_err(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "too-deep".into(),
+            role: AgentRole::Elephant,
+            parent_id: Some(cur),
+            system_prompt: "s".into(),
+            token_budget: 10,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(60),
+        },
+    )
+    .await;
+    assert_eq!(err.code, ErrorCode::AttenuationViolation);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Local HTTP server accepting POST and returning 302 on /redir.
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let resp = if req.starts_with("POST /hook ") {
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+            } else {
+                "HTTP/1.1 302 Found\r\nLocation: /hook\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            };
+            s.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let st = dir.path().join("state");
+    fs::create_dir_all(&st).unwrap();
+    fs::set_permissions(&st, fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = st.join("aetherd.sock");
+    let key_path = dir.path().join("audit.key");
+    fs::write(&key_path, b"super-secret-hmac-key-for-v2-test").unwrap();
+    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir: st.clone(),
+        socket_path: sock.clone(),
+        provider: ProviderConfig::Deterministic,
+        max_concurrent_turns: 2,
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        audit_hmac_key_path: Some(key_path.clone()),
+        allow_loopback_net_for_tests: true,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let (ele_id, caps) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "poster".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "p".into(),
+            token_budget: 1000,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Net {
+                allowed_hosts: vec!["127.0.0.1".into()],
+                allowed_ports: vec![addr.port()],
+                allow_http: true,
+                max_response_bytes: 1024,
+                allowed_methods: vec![HttpMethod::Get, HttpMethod::Post],
+            }],
+            path_bounds: None,
+            ttl_secs: Some(600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent.agent_id, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+    let net_cap = caps[0].cap_id;
+
+    // Goldfish cannot be granted mutating Net scope.
+    let gf_err = call_err(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "gf-mut".into(),
+            role: AgentRole::Goldfish,
+            parent_id: Some(ele_id),
+            system_prompt: "g".into(),
+            token_budget: 100,
+            max_context_tokens: None,
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Net {
+                allowed_hosts: vec!["127.0.0.1".into()],
+                allowed_ports: vec![addr.port()],
+                allow_http: true,
+                max_response_bytes: 1024,
+                allowed_methods: vec![HttpMethod::Post],
+            }],
+            path_bounds: None,
+            ttl_secs: Some(60),
+        },
+    )
+    .await;
+    assert_eq!(gf_err.code, ErrorCode::AttenuationViolation);
+
+    // POST succeeds and raw secret body is NOT stored in audit.db.
+    let secret_body = "{\"secret\":\"do-not-log-raw\"}";
+    match call_ok(
+        &sock,
+        SyscallRequest::HttpFetch {
+            agent_id: ele_id,
+            cap_id: net_cap,
+            method: HttpMethod::Post,
+            url: format!("http://{addr}/hook"),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body_utf8: Some(secret_body.into()),
+            timeout_ms: Some(5000),
+        },
+    )
+    .await
+    {
+        ResponsePayload::HttpFetchResult {
+            status, body_utf8, ..
+        } => {
+            assert_eq!(status, 200);
+            assert_eq!(body_utf8, "ok");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Mutating 302 redirect fails closed with SandboxDenied.
+    let redir_err = call_err(
+        &sock,
+        SyscallRequest::HttpFetch {
+            agent_id: ele_id,
+            cap_id: net_cap,
+            method: HttpMethod::Post,
+            url: format!("http://{addr}/redir"),
+            headers: vec![],
+            body_utf8: Some("{}".into()),
+            timeout_ms: Some(5000),
+        },
+    )
+    .await;
+    assert_eq!(redir_err.code, ErrorCode::SandboxDenied);
+    srv.await.unwrap();
+
+    // Verify audit.db does not contain raw secret body.
+    match call_ok(&sock, SyscallRequest::AuditTail { limit: Some(20) }).await {
+        ResponsePayload::AuditEntries(entries) => {
+            let net_ev = entries
+                .iter()
+                .find(|e| e.event_type == "NetRequest")
+                .expect("NetRequest audit entry");
+            let payload_str = net_ev.payload.to_string();
+            assert!(!payload_str.contains("do-not-log-raw"));
+            assert!(net_ev.payload.get("req_body_sha256").is_some());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Create HMAC checkpoint & online backup, then verify online + tamper detect + offline restore.
+    call_ok(&sock, SyscallRequest::AuditCheckpoint).await;
+    let bdir = dir.path().join("backup");
+    call_ok(
+        &sock,
+        SyscallRequest::DaemonBackup {
+            target_dir: bdir.clone(),
+        },
+    )
+    .await;
+    match call_ok(
+        &sock,
+        SyscallRequest::DaemonVerifyBackup {
+            target_dir: bdir.clone(),
+        },
+    )
+    .await
+    {
+        ResponsePayload::BackupVerified(v) => {
+            assert!(v.valid);
+            assert_eq!(v.files_verified, 3);
+            assert_eq!(v.schema_version, 2);
+            assert!(v.audit_checkpoints_verified >= 1);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    // Offline `aetherd --verify-backup` succeeds with key and fails without key (HMAC required).
+    let bin = env!("CARGO_BIN_EXE_aetherd");
+    let ok_out = std::process::Command::new(bin)
+        .args([
+            "--verify-backup",
+            bdir.to_str().unwrap(),
+            "--audit-hmac-key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let no_key_out = std::process::Command::new(bin)
+        .args(["--verify-backup", bdir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!no_key_out.status.success());
+
+    // Restore into a fresh state dir via offline `aetherd --restore-from`.
+    let restored_st = dir.path().join("restored-state");
+    let rest_out = std::process::Command::new(bin)
+        .args([
+            "--restore-from",
+            bdir.to_str().unwrap(),
+            "--state-dir",
+            restored_st.to_str().unwrap(),
+            "--audit-hmac-key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rest_out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&rest_out.stderr)
+    );
+    // Refuses overwrite without --force.
+    let no_force = std::process::Command::new(bin)
+        .args([
+            "--restore-from",
+            bdir.to_str().unwrap(),
+            "--state-dir",
+            restored_st.to_str().unwrap(),
+            "--audit-hmac-key",
+            key_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!no_force.status.success());
+
+    // Boot daemon on restored_st and confirm agent survived.
+    let restored_sock = restored_st.join("restored.sock");
+    let h_rest = start_daemon(DaemonConfig {
+        state_dir: restored_st,
+        socket_path: restored_sock.clone(),
+        provider: ProviderConfig::Deterministic,
+        max_concurrent_turns: 2,
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        audit_hmac_key_path: Some(key_path),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    match call_ok(&restored_sock, SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(list) => assert!(list.iter().any(|a| a.agent_id == ele_id)),
+        other => panic!("unexpected {other:?}"),
+    }
+    h_rest.shutdown();
+    h_rest.wait().await.unwrap();
+
+    // Stray -wal file in backup dir fails verification closed.
+    fs::write(bdir.join("state.db-wal"), b"stray").unwrap();
+    let stray_out = std::process::Command::new(bin)
+        .args([
+            "--verify-backup",
+            bdir.to_str().unwrap(),
+            "--audit-hmac-key",
+            dir.path().join("audit.key").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!stray_out.status.success());
+
+    // --force without --restore-from exits with code 2.
+    let bad_force = std::process::Command::new(bin)
+        .args(["--force"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_force.status.code(), Some(2));
+
+    // backup_dir == state_dir is rejected on restore.
+    let clean_bk = dir.path().join("clean-bk");
+    fs::create_dir_all(&clean_bk).unwrap();
+    fs::set_permissions(&clean_bk, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(bdir.join("manifest.json"), clean_bk.join("manifest.json")).unwrap();
+    for f in ["state.db", "audit.db", "semfs.db"] {
+        fs::copy(bdir.join(f), clean_bk.join(f)).unwrap();
+    }
+    let same_err = aetherd::backup::restore_backup_dir(&clean_bk, &clean_bk, None, true)
+        .expect_err("restore into backup_dir itself must fail");
+    assert_eq!(same_err.code, ErrorCode::InvalidRequest);
+
+    // restore.in_progress marker refuses start_daemon boot.
+    let marker_st = dir.path().join("marker-state");
+    fs::create_dir_all(&marker_st).unwrap();
+    fs::set_permissions(&marker_st, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        marker_st.join(aetherd::backup::RESTORE_MARKER_FILE),
+        b"incomplete",
+    )
+    .unwrap();
+    let marker_err = start_daemon(DaemonConfig {
+        state_dir: marker_st.clone(),
+        socket_path: marker_st.join("aetherd.sock"),
+        provider: ProviderConfig::Deterministic,
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await;
+    assert!(
+        marker_err.is_err(),
+        "start_daemon must refuse boot when restore.in_progress exists"
+    );
 }

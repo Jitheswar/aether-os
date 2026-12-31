@@ -13,6 +13,7 @@ use aether_kernel::infer::{
     ToolDefinition,
 };
 use aether_kernel::sched::TurnGate;
+use aether_kernel::swarm::{DEFAULT_RECENT_POSTS, DEFAULT_SWARM_READ_LIMIT, MAX_SWARM_READ_LIMIT};
 use aether_kernel::vcm::{
     truncate_to_tokens_with_milli, HistoryPageOptions, PreparedVcmAppend, PRIORITY_SEMFS_RECALL,
 };
@@ -21,7 +22,8 @@ use aether_proto::{
     read_frame, write_frame, AgentId, AgentRole, AgentState, AskOutcome, BackupFileEntry,
     BackupManifest, CapId, CapabilityRecord, CapabilityScope, DaemonStatus, ErrorCode,
     HealthReport, HttpMethod, MessageRole, ProtocolError, RawRequestHeader, ResponseEnvelope,
-    ResponsePayload, SandboxCapabilities, SyscallRequest, SyscallResponse,
+    ResponsePayload, SandboxCapabilities, SwarmId, SwarmState, SwarmTaskSpec, SwarmWorkerResult,
+    SyscallRequest, SyscallResponse,
 };
 use aether_sandbox::bwrap::{run_sandboxed, BwrapSpec};
 use aether_sandbox::openat2::{
@@ -40,6 +42,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::audit::{AuditActor, AuditEntry, AuditError};
+use crate::backup::{verify_backup_dir, RESTORE_MARKER_FILE};
 use crate::lock::{InstanceLock, LockError};
 use crate::metrics::Metrics;
 use crate::migrations::STATE_SCHEMA_VERSION;
@@ -65,6 +68,8 @@ pub const DEFAULT_MAX_CONTEXT_TOKENS: u32 = 8192;
 pub const DEFAULT_PRIORITY: u8 = 100;
 pub const DEFAULT_TTL_SECS: u64 = 3600;
 pub const MAX_SUBSCRIBE_WAIT_MS: u64 = 25_000;
+pub const MAX_TOOL_BOARD_WAIT_MS: u64 = 5_000;
+pub const MAX_DELEGATE_SWARM_TASKS: usize = 8;
 const CLOCK_ROLLBACK_THRESHOLD_MS: i64 = 1000;
 const MIN_CALIBRATION_PROMPT_CHARS: usize = 200;
 
@@ -296,7 +301,7 @@ impl Drop for TurnGuard {
 
 /// N2: Validates directory ownership/mode strictly without following symlinks
 /// via `symlink_metadata` + `open_dir_path_nosymlink` + `fstat`.
-fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError> {
+pub(crate) fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -471,6 +476,15 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             && probe.cgroup_v2_available,
     };
 
+    // Refuse boot if a previous atomic backup restore did not finish cleanly.
+    if state_dir.join(RESTORE_MARKER_FILE).exists() {
+        return Err(DaemonError::InvalidConfig(format!(
+            "incomplete backup restore detected ({} present in {}); re-run `aetherd --restore-from`",
+            RESTORE_MARKER_FILE,
+            state_dir.display()
+        )));
+    }
+
     // Open all 3 decoupled SQLite WAL databases on blocking threads.
     let audit_path = state_dir.join("audit.db");
     let state_path = state_dir.join("state.db");
@@ -534,9 +548,16 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             .await
             .map_err(|e| DaemonError::Join(e.to_string()))??
     };
+    let active_swarms = {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || st.load_active_swarms())
+            .await
+            .map_err(|e| DaemonError::Join(e.to_string()))??
+    };
 
     let mut kernel = Kernel::new(protected_paths);
     kernel.restore_state(agents, caps, pages);
+    kernel.restore_swarms(active_swarms);
     for aid in &reconciled {
         kernel.record_event(
             "CrashRecovered",
@@ -661,6 +682,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         }
 
         cancel_all_agents(&task_ctx.kernel);
+        task_ctx.turn_gate.close();
         let drain_deadline = tokio::time::sleep(Duration::from_secs(2));
         tokio::pin!(drain_deadline);
         for handle in conn_tasks {
@@ -795,6 +817,9 @@ async fn handle_connection(mut stream: UnixStream, ctx: Arc<DaemonCtx>, actor_ui
 
         let write_timeout = match &env.syscall {
             SyscallRequest::SubscribeEvents {
+                wait_ms: Some(w), ..
+            }
+            | SyscallRequest::SwarmRead {
                 wait_ms: Some(w), ..
             } => FRAME_IO_TIMEOUT + Duration::from_millis((*w).min(MAX_SUBSCRIBE_WAIT_MS)),
             _ => FRAME_IO_TIMEOUT,
@@ -1038,9 +1063,26 @@ fn canonicalize_scope(scope: CapabilityScope) -> Result<CapabilityScope, Sandbox
                 rw_binds: rw,
             })
         }
+        CapabilityScope::Delegate {
+            max_children,
+            max_child_budget,
+            allow_roles,
+        } => {
+            let mut dedup = Vec::with_capacity(allow_roles.len());
+            for r in allow_roles {
+                if !dedup.contains(&r) {
+                    dedup.push(r);
+                }
+            }
+            Ok(CapabilityScope::Delegate {
+                max_children,
+                max_child_budget,
+                allow_roles: dedup,
+            })
+        }
         other @ (CapabilityScope::Infer { .. }
         | CapabilityScope::Net { .. }
-        | CapabilityScope::Delegate { .. }) => Ok(other),
+        | CapabilityScope::BoardAccess { .. }) => Ok(other),
     }
 }
 
@@ -1084,7 +1126,7 @@ fn combine_cancel(tokens: &[CancellationToken]) -> CancelOnDrop {
     CancelOnDrop(combined)
 }
 
-/// Returns the 7 JSON parameter schemas exposed to `InferenceProvider.tools` (never contains `CapId`).
+/// Returns the 10 JSON parameter schemas exposed to `InferenceProvider.tools` (never contains `CapId`).
 fn ask_tool_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition {
@@ -1153,18 +1195,18 @@ fn ask_tool_definitions() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "http_fetch".to_string(),
-            description: "Perform a read-only GET or HEAD HTTP request to an authorized host."
-                .to_string(),
+            description: "Perform an HTTP request to an authorized host and method.".to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "required": ["url"],
                 "properties": {
                     "url": { "type": "string" },
-                    "method": { "type": "string", "enum": ["GET", "HEAD"] },
+                    "method": { "type": "string", "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"] },
                     "headers": {
                         "type": "array",
                         "items": { "type": "array", "items": { "type": "string" } }
                     },
+                    "body_utf8": { "type": "string" },
                     "timeout_ms": { "type": "integer" }
                 }
             }),
@@ -1186,6 +1228,60 @@ fn ask_tool_definitions() -> Vec<ToolDefinition> {
                     "recall_query": { "type": "string" },
                     "recall_k": { "type": "integer" },
                     "ttl_secs": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "board_post".to_string(),
+            description: "Post a message to an authorized Swarm Board.".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["swarm_id", "body"],
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "body": { "type": "string" },
+                    "mentions": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "board_read".to_string(),
+            description: "Read messages from an authorized Swarm Board.".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["swarm_id"],
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "after_seq": { "type": "integer" },
+                    "limit": { "type": "integer" },
+                    "wait_ms": { "type": "integer" }
+                }
+            }),
+        },
+        ToolDefinition {
+            name: "delegate_swarm".to_string(),
+            description: "Fan out 1..=8 concurrent read-only Goldfish workers.".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "required": ["tasks"],
+                "properties": {
+                    "swarm_id": { "type": "string" },
+                    "workers_can_read": { "type": "boolean" },
+                    "ttl_secs": { "type": "integer" },
+                    "tasks": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "required": ["prompt", "token_budget"],
+                            "properties": {
+                                "name": { "type": "string" },
+                                "system_prompt": { "type": "string" },
+                                "prompt": { "type": "string" },
+                                "token_budget": { "type": "integer" },
+                                "max_steps": { "type": "integer" }
+                            }
+                        }
+                    }
                 }
             }),
         },
@@ -1543,6 +1639,7 @@ async fn execute_http_fetch_audited(
     method: HttpMethod,
     url: &str,
     headers: &[(String, String)],
+    body_utf8: Option<&str>,
     timeout_ms: u64,
 ) -> Result<crate::net::NetFetchOutput, ProtocolError> {
     let mut tokens = Vec::with_capacity(2 + extra_cancel.len());
@@ -1558,12 +1655,24 @@ async fn execute_http_fetch_audited(
         method,
         url,
         headers,
+        body_utf8,
         timeout_ms.clamp(1, MAX_NET_TIMEOUT_MS),
         ctx.allow_loopback_net_for_tests,
         &combined.0,
     )
     .await;
     drop(combined);
+
+    let effective_body = match (method, body_utf8) {
+        (HttpMethod::Get | HttpMethod::Head, Some("")) => None,
+        (_, other) => other,
+    };
+    let body_len = effective_body.map(|b| b.len()).unwrap_or(0);
+    let body_sha256 = effective_body.map(|b| {
+        let mut h = Sha256::new();
+        h.update(b.as_bytes());
+        hex::encode(h.finalize())
+    });
 
     match res {
         Ok(out) => {
@@ -1582,15 +1691,24 @@ async fn execute_http_fetch_audited(
                     "status": out.status,
                     "bytes": out.bytes,
                     "truncated": out.truncated,
+                    "req_body_bytes": body_len,
+                    "req_body_sha256": body_sha256,
                 }),
             )
             .await?;
             Ok(out)
         }
         Err(pe) => {
-            ctx.metrics
-                .net_denials_total
-                .fetch_add(1, Ordering::Relaxed);
+            if matches!(
+                pe.code,
+                ErrorCode::CapabilityDenied
+                    | ErrorCode::CapabilityRevoked
+                    | ErrorCode::SandboxDenied
+            ) {
+                ctx.metrics
+                    .net_denials_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
             audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "http_fetch", &pe).await;
             Err(pe)
         }
@@ -1944,7 +2062,7 @@ struct DelegateRequest {
 }
 
 async fn handle_delegate_goldfish(
-    ctx: &DaemonCtx,
+    ctx: &Arc<DaemonCtx>,
     actor_uid: u32,
     req: DelegateRequest,
 ) -> Result<ResponsePayload, ProtocolError> {
@@ -2249,7 +2367,7 @@ async fn handle_delegate_goldfish(
 }
 
 async fn dispatch_syscall(
-    ctx: &DaemonCtx,
+    ctx: &Arc<DaemonCtx>,
     actor_uid: u32,
     syscall: SyscallRequest,
 ) -> Result<ResponsePayload, ProtocolError> {
@@ -2305,19 +2423,21 @@ async fn dispatch_syscall(
         }
 
         SyscallRequest::DaemonMetrics => {
-            let (agent_count, active_agent_count) = {
+            let (agent_count, active_agent_count, swarms_active) = {
                 let k = lock_kernel(&ctx.kernel)?;
                 let list = k.list_agents();
                 let active = list
                     .iter()
                     .filter(|a| !matches!(a.state, AgentState::Terminated | AgentState::Preempted))
                     .count() as u64;
-                (list.len() as u64, active)
+                (list.len() as u64, active, k.active_swarm_count() as u64)
             };
             let snap = ctx.metrics.snapshot(
                 ctx.start_instant,
                 agent_count,
                 active_agent_count,
+                swarms_active,
+                ctx.turn_gate.queue_depth() as u64,
                 &ctx.state_dir.join("state.db"),
                 &ctx.state_dir.join("audit.db"),
                 &ctx.state_dir.join("semfs.db"),
@@ -2867,6 +2987,7 @@ async fn dispatch_syscall(
             method,
             url,
             headers,
+            body_utf8,
             timeout_ms,
         } => {
             let cap = {
@@ -2894,6 +3015,7 @@ async fn dispatch_syscall(
                 method,
                 &url,
                 &headers,
+                body_utf8.as_deref(),
                 timeout_ms.unwrap_or(DEFAULT_NET_TIMEOUT_MS),
             )
             .await?;
@@ -3135,7 +3257,1124 @@ async fn dispatch_syscall(
                 truncated,
             })
         }
+
+        SyscallRequest::SwarmCreate {
+            name,
+            coordinator_id,
+            max_members,
+            max_posts,
+            ttl_secs,
+        } => {
+            let _mutation = ctx.mutation_lock.lock().await;
+            let now = read_now_ms(ctx, actor_uid);
+            let (swarm, member, coord_cap) = lock_kernel(&ctx.kernel)?
+                .prepare_swarm_create(
+                    &name,
+                    coordinator_id,
+                    max_members,
+                    max_posts,
+                    ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
+                    now,
+                )
+                .map_err(map_kernel_err)?;
+            let st = ctx.state.clone();
+            let s_db = swarm.clone();
+            let m_db = member.clone();
+            let c_db = coord_cap.clone();
+            tokio::task::spawn_blocking(move || {
+                st.persist_swarm_create_with_cap(&s_db, &m_db, &c_db, now)
+            })
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_kernel_err)?;
+
+            // Commit in-memory state immediately after DB tx succeeds so RAM and state.db never diverge.
+            lock_kernel(&ctx.kernel)?.commit_swarm_create(
+                swarm.clone(),
+                member,
+                coord_cap.clone(),
+                now,
+            );
+            audit_critical(
+                ctx,
+                actor_uid,
+                Some(coordinator_id),
+                "SwarmCreated",
+                json!({ "swarm_id": swarm.swarm_id, "name": swarm.name }),
+            )
+            .await?;
+            Ok(ResponsePayload::SwarmCreated {
+                swarm,
+                coordinator_cap: coord_cap,
+            })
+        }
+
+        SyscallRequest::SwarmJoin {
+            swarm_id,
+            agent_id,
+            role_label,
+        } => {
+            let _mutation = ctx.mutation_lock.lock().await;
+            let now = read_now_ms(ctx, actor_uid);
+            let member = lock_kernel(&ctx.kernel)?
+                .prepare_swarm_join(swarm_id, agent_id, role_label.as_deref(), now)
+                .map_err(map_kernel_err)?;
+            let st = ctx.state.clone();
+            let m_db = member.clone();
+            tokio::task::spawn_blocking(move || st.persist_swarm_join(&m_db, now))
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                .map_err(map_kernel_err)?;
+            audit_normal(
+                ctx,
+                actor_uid,
+                Some(agent_id),
+                "SwarmJoined",
+                json!({ "swarm_id": swarm_id, "role_label": member.role_label }),
+            )
+            .await;
+            lock_kernel(&ctx.kernel)?.commit_swarm_join(member.clone(), now);
+            Ok(ResponsePayload::SwarmJoined(member))
+        }
+
+        SyscallRequest::SwarmLeave { swarm_id, agent_id } => {
+            let _mutation = ctx.mutation_lock.lock().await;
+            let now = read_now_ms(ctx, actor_uid);
+            let exists_active = lock_kernel(&ctx.kernel)?.get_swarm(swarm_id).cloned();
+            let swarm_info = if let Some(s) = exists_active {
+                let st = ctx.state.clone();
+                tokio::task::spawn_blocking(move || {
+                    st.persist_swarm_leave(swarm_id, agent_id, now)
+                })
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                .map_err(map_kernel_err)?;
+                audit_normal(
+                    ctx,
+                    actor_uid,
+                    Some(agent_id),
+                    "SwarmLeft",
+                    json!({ "swarm_id": swarm_id }),
+                )
+                .await;
+                lock_kernel(&ctx.kernel)?
+                    .commit_swarm_leave(swarm_id, agent_id, now)
+                    .unwrap_or(s)
+            } else {
+                let st = ctx.state.clone();
+                let loaded = tokio::task::spawn_blocking(move || st.load_swarm_by_id(swarm_id))
+                    .await
+                    .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                    .map_err(map_kernel_err)?;
+                let Some((s, _)) = loaded else {
+                    return Err(map_kernel_err(KernelError::SwarmNotFound(swarm_id)));
+                };
+                s
+            };
+            Ok(ResponsePayload::SwarmUpdated(swarm_info))
+        }
+
+        SyscallRequest::SwarmPost {
+            swarm_id,
+            agent_id,
+            cap_id,
+            body,
+            mentions,
+        } => {
+            let post = execute_swarm_post(
+                ctx,
+                actor_uid,
+                swarm_id,
+                agent_id,
+                cap_id,
+                &body,
+                mentions.as_deref(),
+            )
+            .await?;
+            Ok(ResponsePayload::SwarmPosted(post))
+        }
+
+        SyscallRequest::SwarmRead {
+            swarm_id,
+            agent_id,
+            cap_id,
+            after_seq,
+            limit,
+            wait_ms,
+        } => {
+            let (posts, closed) = execute_swarm_read(
+                ctx,
+                actor_uid,
+                swarm_id,
+                agent_id,
+                cap_id,
+                after_seq,
+                limit.unwrap_or(DEFAULT_SWARM_READ_LIMIT),
+                wait_ms.unwrap_or(0).min(MAX_SUBSCRIBE_WAIT_MS),
+                None,
+            )
+            .await?;
+            Ok(ResponsePayload::SwarmPosts { posts, closed })
+        }
+
+        SyscallRequest::SwarmList => {
+            let st = ctx.state.clone();
+            let list = tokio::task::spawn_blocking(move || st.load_all_swarms())
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                .map_err(map_kernel_err)?;
+            Ok(ResponsePayload::SwarmList(list))
+        }
+
+        SyscallRequest::SwarmInspect { swarm_id } => {
+            let st = ctx.state.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                let Some((swarm, members)) = st.load_swarm_by_id(swarm_id)? else {
+                    return Ok(None);
+                };
+                let recent = st.load_recent_swarm_posts(swarm_id, DEFAULT_RECENT_POSTS)?;
+                Ok::<_, KernelError>(Some((swarm, members, recent)))
+            })
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_kernel_err)?;
+            let Some((swarm, members, recent_posts)) = loaded else {
+                return Err(map_kernel_err(KernelError::SwarmNotFound(swarm_id)));
+            };
+            Ok(ResponsePayload::SwarmInspected {
+                swarm,
+                members,
+                recent_posts,
+            })
+        }
+
+        SyscallRequest::SwarmClose { swarm_id, agent_id } => {
+            let _mutation = ctx.mutation_lock.lock().await;
+            let now = read_now_ms(ctx, actor_uid);
+            let existing = lock_kernel(&ctx.kernel)?.get_swarm(swarm_id).cloned();
+            let closed_info = match existing {
+                Some(s) => {
+                    if let Some(aid) = agent_id {
+                        if aid != s.coordinator_id {
+                            return Err(proto_err(
+                                ErrorCode::PermissionDenied,
+                                "only the swarm coordinator or operator may close a swarm",
+                            ));
+                        }
+                    }
+                    let st = ctx.state.clone();
+                    tokio::task::spawn_blocking(move || st.persist_swarm_close(swarm_id, now))
+                        .await
+                        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                        .map_err(map_kernel_err)?;
+                    let committed = lock_kernel(&ctx.kernel)?
+                        .commit_swarm_close(swarm_id, now)
+                        .unwrap_or(s);
+                    audit_critical(
+                        ctx,
+                        actor_uid,
+                        agent_id,
+                        "SwarmClosed",
+                        json!({ "swarm_id": swarm_id }),
+                    )
+                    .await?;
+                    committed
+                }
+                None => {
+                    let st = ctx.state.clone();
+                    let loaded = tokio::task::spawn_blocking(move || st.load_swarm_by_id(swarm_id))
+                        .await
+                        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                        .map_err(map_kernel_err)?;
+                    let Some((s, _)) = loaded else {
+                        return Err(map_kernel_err(KernelError::SwarmNotFound(swarm_id)));
+                    };
+                    if let Some(aid) = agent_id {
+                        if aid != s.coordinator_id {
+                            return Err(proto_err(
+                                ErrorCode::PermissionDenied,
+                                "only the swarm coordinator or operator may close a swarm",
+                            ));
+                        }
+                    }
+                    s
+                }
+            };
+            Ok(ResponsePayload::SwarmUpdated(closed_info))
+        }
+
+        SyscallRequest::DelegateSwarm {
+            parent_agent_id,
+            cap_id,
+            swarm_id,
+            workers_can_read,
+            tasks,
+            ttl_secs,
+        } => {
+            handle_delegate_swarm(
+                ctx,
+                actor_uid,
+                DelegateSwarmRequest {
+                    parent_agent_id,
+                    cap_id,
+                    swarm_id,
+                    workers_can_read,
+                    tasks,
+                    ttl_secs: ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
+                    nested: false,
+                    parent_turn_token: None,
+                },
+            )
+            .await
+        }
+
+        SyscallRequest::DaemonVerifyBackup { target_dir } => {
+            if !target_dir.is_absolute()
+                || target_dir
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "backup target_dir must be an absolute path without '..'",
+                ));
+            }
+            let prot_res = lock_kernel(&ctx.kernel)?.validate_protected_path(&target_dir);
+            if let Err(e) = prot_res {
+                let pe = map_kernel_err(e);
+                audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonVerifyBackup", &pe).await;
+                return Err(pe);
+            }
+            let _heavy = ctx
+                .heavy_ops
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| proto_err(ErrorCode::Internal, "heavy op semaphore closed"))?;
+            let audit = ctx.audit.clone();
+            let res = match tokio::task::spawn_blocking(move || {
+                verify_backup_dir(&target_dir, audit.hmac_key())
+            })
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            {
+                Ok(r) => r,
+                Err(pe) => {
+                    audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonVerifyBackup", &pe).await;
+                    return Err(pe);
+                }
+            };
+            audit_normal(
+                ctx,
+                actor_uid,
+                None,
+                "BackupVerified",
+                json!({ "schema_version": res.schema_version, "files": res.files_verified }),
+            )
+            .await;
+            Ok(ResponsePayload::BackupVerified(res))
+        }
     }
+}
+
+struct DelegateSwarmRequest {
+    parent_agent_id: AgentId,
+    cap_id: Option<CapId>,
+    swarm_id: Option<SwarmId>,
+    workers_can_read: bool,
+    tasks: Vec<SwarmTaskSpec>,
+    ttl_secs: u64,
+    nested: bool,
+    parent_turn_token: Option<CancellationToken>,
+}
+
+async fn execute_swarm_post(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    swarm_id: SwarmId,
+    agent_id: AgentId,
+    cap_id: Option<CapId>,
+    body: &str,
+    mentions: Option<&[String]>,
+) -> Result<aether_proto::SwarmPostView, ProtocolError> {
+    let _mutation = ctx.mutation_lock.lock().await;
+    let now = read_now_ms(ctx, actor_uid);
+    let post = match (|| -> Result<aether_proto::SwarmPostView, ProtocolError> {
+        let k = lock_kernel(&ctx.kernel)?;
+        if let Some(cid) = cap_id {
+            let (cap, _) = k
+                .verify_agent_cap(agent_id, cid, now)
+                .map_err(map_kernel_err)?;
+            match cap.scope {
+                CapabilityScope::BoardAccess {
+                    swarm_id: cs,
+                    can_post: true,
+                    ..
+                } if cs == swarm_id => {}
+                _ => {
+                    return Err(proto_err(
+                        ErrorCode::CapabilityDenied,
+                        format!("capability {cid} does not grant board_post on swarm {swarm_id}"),
+                    ));
+                }
+            }
+        } else {
+            k.resolve_tool_cap(
+                agent_id,
+                "board_post",
+                &json!({ "swarm_id": swarm_id.to_string() }),
+                now,
+            )
+            .map_err(map_kernel_err)?;
+        }
+        k.prepare_swarm_post(swarm_id, agent_id, body, mentions, now)
+            .map_err(map_kernel_err)
+    })() {
+        Ok(p) => p,
+        Err(pe) => {
+            audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "SwarmPost", &pe).await;
+            return Err(pe);
+        }
+    };
+
+    let st = ctx.state.clone();
+    let p_db = post.clone();
+    tokio::task::spawn_blocking(move || st.persist_swarm_post(&p_db, now))
+        .await
+        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+        .map_err(map_kernel_err)?;
+
+    audit_normal(
+        ctx,
+        actor_uid,
+        Some(agent_id),
+        "SwarmPosted",
+        json!({ "swarm_id": swarm_id, "seq": post.seq, "bytes": post.body.len() }),
+    )
+    .await;
+    ctx.metrics
+        .swarm_posts_total
+        .fetch_add(1, Ordering::Relaxed);
+    lock_kernel(&ctx.kernel)?.commit_swarm_post(&post, now);
+    Ok(post)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_swarm_read(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    swarm_id: SwarmId,
+    agent_id: Option<AgentId>,
+    cap_id: Option<CapId>,
+    after_seq: u64,
+    limit: usize,
+    wait_ms: u64,
+    extra_cancel: Option<CancellationToken>,
+) -> Result<(Vec<aether_proto::SwarmPostView>, bool), ProtocolError> {
+    if agent_id.is_none() && cap_id.is_some() {
+        return Err(proto_err(
+            ErrorCode::InvalidRequest,
+            "cap_id requires agent_id on SwarmRead",
+        ));
+    }
+    let clamped_limit = limit.min(MAX_SWARM_READ_LIMIT);
+    let clamped_wait = wait_ms.min(MAX_SUBSCRIBE_WAIT_MS);
+
+    let check_cap = |now: i64| -> Result<Option<CancellationToken>, ProtocolError> {
+        let Some(aid) = agent_id else {
+            return Ok(None);
+        };
+        let k = lock_kernel(&ctx.kernel)?;
+        if let Some(cid) = cap_id {
+            let (cap, tok) = k.verify_agent_cap(aid, cid, now).map_err(map_kernel_err)?;
+            match cap.scope {
+                CapabilityScope::BoardAccess {
+                    swarm_id: cs,
+                    can_read: true,
+                    ..
+                } if cs == swarm_id => Ok(Some(tok)),
+                _ => Err(proto_err(
+                    ErrorCode::CapabilityDenied,
+                    format!("capability {cid} does not grant board_read on swarm {swarm_id}"),
+                )),
+            }
+        } else {
+            let (_, tok) = k
+                .resolve_tool_cap(
+                    aid,
+                    "board_read",
+                    &json!({ "swarm_id": swarm_id.to_string() }),
+                    now,
+                )
+                .map_err(map_kernel_err)?;
+            Ok(Some(tok))
+        }
+    };
+
+    let cap_tok = match check_cap(read_now_ms(ctx, actor_uid)) {
+        Ok(t) => t,
+        Err(pe) => {
+            audit_if_sandbox_denied(ctx, actor_uid, agent_id, "SwarmRead", &pe).await;
+            return Err(pe);
+        }
+    };
+
+    let notify_opt = {
+        let k = lock_kernel(&ctx.kernel)?;
+        k.swarm_notify(swarm_id)
+    };
+    let is_closed = notify_opt.is_none();
+
+    if let Some(notify) = notify_opt {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        if clamped_wait > 0 {
+            notified.as_mut().enable();
+        }
+        let st = ctx.state.clone();
+        let posts = tokio::task::spawn_blocking(move || {
+            st.load_swarm_posts(swarm_id, after_seq, clamped_limit)
+        })
+        .await
+        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+        .map_err(map_kernel_err)?;
+        if !posts.is_empty() || clamped_wait == 0 {
+            return Ok((posts, false));
+        }
+
+        let mut tokens = vec![ctx.shutdown.clone()];
+        if let Some(t) = cap_tok {
+            tokens.push(t);
+        }
+        if let Some(t) = extra_cancel {
+            tokens.push(t);
+        }
+        let combined = combine_cancel(&tokens);
+        let _ = tokio::time::timeout(Duration::from_millis(clamped_wait), async {
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = combined.0.cancelled() => {}
+            }
+        })
+        .await;
+        drop(combined);
+
+        // Re-verify capability on wake so revoked/expired caps never read newly posted messages.
+        let _ = check_cap(read_now_ms(ctx, actor_uid))?;
+        let closed_now = lock_kernel(&ctx.kernel)?.get_swarm(swarm_id).is_none();
+        let st = ctx.state.clone();
+        let posts = tokio::task::spawn_blocking(move || {
+            st.load_swarm_posts(swarm_id, after_seq, clamped_limit)
+        })
+        .await
+        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+        .map_err(map_kernel_err)?;
+        return Ok((posts, closed_now));
+    }
+
+    // Swarm not active: confirm it exists in state.db and return unread posts with closed=true.
+    let st = ctx.state.clone();
+    let loaded = tokio::task::spawn_blocking(move || {
+        let Some((info, _)) = st.load_swarm_by_id(swarm_id)? else {
+            return Ok(None);
+        };
+        let posts = st.load_swarm_posts(swarm_id, after_seq, clamped_limit)?;
+        Ok::<_, KernelError>(Some((info.state == SwarmState::Closed, posts)))
+    })
+    .await
+    .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+    .map_err(map_kernel_err)?;
+    let Some((closed_flag, posts)) = loaded else {
+        return Err(map_kernel_err(KernelError::SwarmNotFound(swarm_id)));
+    };
+    Ok((posts, closed_flag || is_closed))
+}
+
+async fn cleanup_spawned_child(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    parent_id: AgentId,
+    child_id: AgentId,
+) -> u64 {
+    let _mutation = ctx.mutation_lock.lock().await;
+    let now = read_now_ms(ctx, actor_uid);
+    let preview = {
+        let Ok(k) = lock_kernel(&ctx.kernel) else {
+            return 0;
+        };
+        preview_kill_cascade(&k, child_id).unwrap_or_default()
+    };
+    let mut refunded = 0u64;
+    if !preview.terminated_agents.is_empty() {
+        let st = ctx.state.clone();
+        let prev_db = preview.clone();
+        if let Err(e) = tokio::task::spawn_blocking(move || st.persist_kill_cascade(&prev_db, now))
+            .await
+            .map_err(|e| KernelError::Storage(e.to_string()))
+            .and_then(|r| r)
+        {
+            tracing::error!(error = %e, child = %child_id, "persist_kill_cascade failed during delegate cleanup");
+        }
+        let _ = audit_critical(
+            ctx,
+            actor_uid,
+            Some(child_id),
+            "AgentRevoked",
+            json!({
+                "reason": "delegate_swarm_completed",
+                "terminated_agents": preview.terminated_agents.len(),
+                "revoked_caps": preview.revoked_caps.len(),
+            }),
+        )
+        .await;
+        if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+            if let Ok(committed) = k.kill_agent(child_id, now) {
+                refunded = committed
+                    .parent_refunds
+                    .iter()
+                    .filter(|(pid, _)| *pid == parent_id)
+                    .map(|(_, r)| *r)
+                    .sum();
+            }
+        }
+        let semfs = ctx.semfs.clone();
+        let term_ids = preview.terminated_agents;
+        let _ = tokio::task::spawn_blocking(move || {
+            for aid in term_ids {
+                let _ = semfs.delete_vcm_for_agent(aid);
+            }
+        })
+        .await;
+    }
+    refunded
+}
+
+fn handle_delegate_swarm(
+    ctx: &Arc<DaemonCtx>,
+    actor_uid: u32,
+    req: DelegateSwarmRequest,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ResponsePayload, ProtocolError>> + Send + '_>,
+> {
+    let ctx = ctx.clone();
+    Box::pin(async move {
+        let ctx = &ctx;
+        let DelegateSwarmRequest {
+            parent_agent_id,
+            cap_id,
+            swarm_id,
+            workers_can_read,
+            tasks,
+            ttl_secs,
+            nested,
+            parent_turn_token,
+        } = req;
+
+        if tasks.is_empty() || tasks.len() > MAX_DELEGATE_SWARM_TASKS {
+            return Err(proto_err(
+                ErrorCode::InvalidRequest,
+                format!("DelegateSwarm requires 1..={MAX_DELEGATE_SWARM_TASKS} tasks"),
+            ));
+        }
+        let mut total_budget: u64 = 0;
+        let mut max_task_budget: u64 = 0;
+        for t in &tasks {
+            if t.token_budget == 0 {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "every DelegateSwarm task requires token_budget >= 1",
+                ));
+            }
+            total_budget = total_budget.checked_add(t.token_budget).ok_or_else(|| {
+                proto_err(ErrorCode::InvalidRequest, "task token_budget overflow")
+            })?;
+            max_task_budget = max_task_budget.max(t.token_budget);
+        }
+
+        // Acquire one TurnPermit for top-level DelegateSwarm; nested tool calls reuse parent's permit.
+        let top_permit = if !nested {
+            let priority = lock_kernel(&ctx.kernel)?
+                .get_agent(parent_agent_id)
+                .map(|a| a.priority)
+                .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(parent_agent_id)))?;
+            Some(
+                ctx.turn_gate
+                    .acquire_with_priority(priority)
+                    .await
+                    .map_err(map_kernel_err)?,
+            )
+        } else {
+            None
+        };
+
+        // Canonicalize any per-task path_bounds ahead of locking kernel.
+        let mut canon_bounds_list: Vec<Option<Vec<PathBuf>>> = Vec::with_capacity(tasks.len());
+        for t in &tasks {
+            match &t.path_bounds {
+                Some(bounds) => {
+                    let mut out = Vec::with_capacity(bounds.len());
+                    for b in bounds {
+                        let bp = b.clone();
+                        let cb =
+                            tokio::task::spawn_blocking(move || canonicalize_dir_nosymlink(&bp))
+                                .await
+                                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                                .map_err(map_sandbox_err)?;
+                        out.push(cb);
+                    }
+                    canon_bounds_list.push(Some(out));
+                }
+                None => canon_bounds_list.push(None),
+            }
+        }
+
+        // Validate and spawn all Goldfish workers under mutation_lock.
+        struct SpawnedWorker {
+            task_index: usize,
+            child_id: AgentId,
+            name: String,
+            spec: SwarmTaskSpec,
+        }
+        let mut spawned: Vec<SpawnedWorker> = Vec::with_capacity(tasks.len());
+        let (delegate_cap_token, board_cap_token) = {
+            let _mutation = ctx.mutation_lock.lock().await;
+            let now = read_now_ms(ctx, actor_uid);
+
+            let (del_tok, board_cap_opt, parent_name, parent_max_ctx, parent_prio) = {
+                let k = lock_kernel(&ctx.kernel)?;
+                let parent = k
+                    .get_agent(parent_agent_id)
+                    .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(parent_agent_id)))?;
+                if parent.role != AgentRole::Elephant {
+                    return Err(proto_err(
+                        ErrorCode::AttenuationViolation,
+                        "only Elephant agents may invoke DelegateSwarm",
+                    ));
+                }
+                let expected_state = if nested {
+                    AgentState::WaitingTool
+                } else {
+                    AgentState::Ready
+                };
+                if parent.state != expected_state {
+                    return Err(map_kernel_err(KernelError::AgentNotReady {
+                        agent_id: parent_agent_id,
+                        state: parent.state,
+                    }));
+                }
+                let (del_cap, del_tok) = if let Some(cid) = cap_id {
+                    k.verify_agent_cap(parent_agent_id, cid, now)
+                        .map_err(map_kernel_err)?
+                } else {
+                    k.resolve_tool_cap(
+                        parent_agent_id,
+                        "delegate_swarm",
+                        &json!({
+                            "task_count": tasks.len() as u64,
+                            "max_task_budget": max_task_budget,
+                        }),
+                        now,
+                    )
+                    .map_err(map_kernel_err)?
+                };
+                let (max_children, max_child_budget, allow_roles) = match &del_cap.scope {
+                    CapabilityScope::Delegate {
+                        max_children,
+                        max_child_budget,
+                        allow_roles,
+                    } => (*max_children, *max_child_budget, allow_roles),
+                    _ => {
+                        return Err(proto_err(
+                            ErrorCode::CapabilityDenied,
+                            "capability is not Delegate",
+                        ));
+                    }
+                };
+                if !allow_roles.contains(&AgentRole::Goldfish) {
+                    return Err(proto_err(
+                        ErrorCode::AttenuationViolation,
+                        "Delegate capability does not allow Goldfish role",
+                    ));
+                }
+                if max_task_budget > max_child_budget {
+                    return Err(proto_err(
+                    ErrorCode::AttenuationViolation,
+                    format!(
+                        "task token_budget {max_task_budget} exceeds max_child_budget {max_child_budget}"
+                    ),
+                ));
+                }
+                let active_children = k.active_children_count(parent_agent_id);
+                if active_children.saturating_add(tasks.len() as u32) > max_children {
+                    return Err(proto_err(
+                    ErrorCode::CapabilityDenied,
+                    format!(
+                        "parent {parent_agent_id} active_children ({active_children}) + {} exceeds max_children ({max_children})",
+                        tasks.len()
+                    ),
+                ));
+                }
+                let remaining = parent
+                    .token_budget_total
+                    .saturating_sub(parent.token_budget_used);
+                if total_budget > remaining {
+                    return Err(map_kernel_err(KernelError::BudgetPreempted {
+                        needed: total_budget,
+                        remaining,
+                    }));
+                }
+
+                let board_opt = if let Some(sid) = swarm_id {
+                    let sw = k
+                        .get_swarm(sid)
+                        .ok_or_else(|| map_kernel_err(KernelError::SwarmNotFound(sid)))?;
+                    if sw.state != SwarmState::Active {
+                        return Err(map_kernel_err(KernelError::SwarmClosed(sid)));
+                    }
+                    if sw.member_count.saturating_add(tasks.len() as u32) > sw.max_members {
+                        return Err(map_kernel_err(KernelError::MaxSwarmMembersReached {
+                            swarm_id: sid,
+                            max_members: sw.max_members,
+                        }));
+                    }
+                    let active_board_cap_id = k
+                    .active_caps_for_agent(parent_agent_id, now)
+                    .into_iter()
+                    .find_map(|cap| match &cap.scope {
+                        CapabilityScope::BoardAccess {
+                            swarm_id: cs,
+                            can_read,
+                            can_post,
+                        } if *cs == sid && *can_post && (!workers_can_read || *can_read) => {
+                            Some(cap.cap_id)
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        proto_err(
+                            ErrorCode::CapabilityDenied,
+                            format!(
+                                "parent lacks active BoardAccess (can_post=true, can_read>={workers_can_read}) on swarm {sid}"
+                            ),
+                        )
+                    })?;
+                    let (bcap, btok) = k
+                        .verify_agent_cap(parent_agent_id, active_board_cap_id, now)
+                        .map_err(map_kernel_err)?;
+                    Some((sid, bcap, btok))
+                } else {
+                    None
+                };
+
+                (
+                    del_tok,
+                    board_opt,
+                    parent.name.clone(),
+                    parent.max_context_tokens,
+                    parent.priority,
+                )
+            };
+
+            let mut spawn_err: Option<ProtocolError> = None;
+            for (idx, (task, bounds)) in tasks.into_iter().zip(canon_bounds_list).enumerate() {
+                let worker_name = task
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{parent_name}-swarm-{idx}"));
+                // Spawn with initial_scopes: Vec::new() so attenuate_goldfish_readonly derives
+                // Infer/FsRead/SemFsQuery/read-only Net; attach BoardAccess separately below.
+                let prep_res = lock_kernel(&ctx.kernel)?.prepare_spawn_agent(
+                    SpawnAgentParams {
+                        name: worker_name.clone(),
+                        role: AgentRole::Goldfish,
+                        parent_id: Some(parent_agent_id),
+                        system_prompt: task.system_prompt.clone(),
+                        token_budget: task.token_budget,
+                        max_context_tokens: parent_max_ctx,
+                        priority: parent_prio,
+                        initial_scopes: Vec::new(),
+                        path_bounds: bounds,
+                        ttl_secs: Some(ttl_secs),
+                    },
+                    now,
+                );
+                let mut prep = match prep_res {
+                    Ok(p) => p,
+                    Err(e) => {
+                        spawn_err = Some(map_kernel_err(e));
+                        break;
+                    }
+                };
+                let child_id = prep.agent.agent_id;
+                if let Some((sid, ref parent_board_cap, _)) = board_cap_opt {
+                    let ttl_deadline = now.saturating_add((ttl_secs as i64).saturating_mul(1000));
+                    prep.capabilities.push(CapabilityRecord {
+                        cap_id: CapId::new(),
+                        owner_agent_id: child_id,
+                        parent_cap_id: Some(parent_board_cap.cap_id),
+                        scope: CapabilityScope::BoardAccess {
+                            swarm_id: sid,
+                            can_read: workers_can_read,
+                            can_post: true,
+                        },
+                        expires_at_ms: parent_board_cap.expires_at_ms.min(ttl_deadline),
+                        revoked: false,
+                        created_at_ms: now,
+                    });
+                }
+
+                let join_member_opt = if let Some((sid, _, _)) = board_cap_opt {
+                    Some(aether_proto::SwarmMemberInfo {
+                        swarm_id: sid,
+                        agent_id: child_id,
+                        role_label: "worker".to_string(),
+                        active: true,
+                        joined_at_ms: now,
+                    })
+                } else {
+                    None
+                };
+
+                let st = ctx.state.clone();
+                let p_db = prep.clone();
+                let m_db = join_member_opt.clone();
+                let persist_res = tokio::task::spawn_blocking(move || {
+                    st.persist_spawn_with_swarm_join(&p_db, m_db.as_ref())
+                })
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))
+                .and_then(|r| r.map_err(map_kernel_err));
+                if let Err(pe) = persist_res {
+                    spawn_err = Some(pe);
+                    break;
+                }
+                for cap in &prep.capabilities {
+                    let _ = audit_critical(
+                        ctx,
+                        actor_uid,
+                        Some(child_id),
+                        "CapAttenuated",
+                        json!({ "cap_id": cap.cap_id, "parent_cap_id": cap.parent_cap_id }),
+                    )
+                    .await;
+                }
+                audit_normal(
+                ctx,
+                actor_uid,
+                Some(child_id),
+                "AgentSpawned",
+                json!({ "name": prep.agent.name, "role": "Goldfish", "parent_id": parent_agent_id }),
+            )
+            .await;
+                lock_kernel(&ctx.kernel)?.commit_spawn_agent(prep, now);
+                if let Some(member) = join_member_opt {
+                    lock_kernel(&ctx.kernel)?.commit_swarm_join(member, now);
+                }
+
+                ctx.metrics
+                    .delegations_total
+                    .fetch_add(1, Ordering::Relaxed);
+                spawned.push(SpawnedWorker {
+                    task_index: idx,
+                    child_id,
+                    name: worker_name,
+                    spec: task,
+                });
+            }
+
+            if let Some(pe) = spawn_err {
+                // Roll back any workers already spawned before releasing permit or returning error.
+                let to_clean: Vec<AgentId> = spawned.iter().map(|w| w.child_id).collect();
+                for cid in to_clean {
+                    let _ = cleanup_spawned_child(ctx, actor_uid, parent_agent_id, cid).await;
+                }
+                drop(top_permit);
+                audit_if_sandbox_denied(
+                    ctx,
+                    actor_uid,
+                    Some(parent_agent_id),
+                    "DelegateSwarm",
+                    &pe,
+                )
+                .await;
+                return Err(pe);
+            }
+
+            let btok = board_cap_opt.map(|(_, _, t)| t);
+            (del_tok, btok)
+        };
+
+        ctx.metrics
+            .parallel_delegations_total
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = audit_critical(
+            ctx,
+            actor_uid,
+            Some(parent_agent_id),
+            "DelegateSwarm",
+            json!({
+                "task_count": spawned.len(),
+                "swarm_id": swarm_id,
+                "workers_can_read": workers_can_read,
+                "nested": nested,
+            }),
+        )
+        .await;
+
+        // Run JoinSet + unconditional cleanup inside a detached supervisor task so dropping
+        // the RPC future cancels execution cleanly while async cleanup always finishes.
+        let sup_cancel = CancellationToken::new();
+        let cancel_guard = CancelOnDrop(sup_cancel.clone());
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let sup_ctx = ctx.clone();
+
+        tokio::spawn(async move {
+            let _hold_permit = top_permit;
+            let mut cancel_tokens = vec![delegate_cap_token, sup_cancel];
+            if let Some(bt) = board_cap_token {
+                cancel_tokens.push(bt);
+            }
+            if let Some(pt) = parent_turn_token {
+                cancel_tokens.push(pt);
+            }
+            let combined = combine_cancel(&cancel_tokens);
+            let worker_ids: Vec<(usize, AgentId, String)> = spawned
+                .iter()
+                .map(|w| (w.task_index, w.child_id, w.name.clone()))
+                .collect();
+
+            let mut join_set = tokio::task::JoinSet::new();
+            for w in spawned {
+                let w_ctx = sup_ctx.clone();
+                let w_cancel = combined.0.clone();
+                join_set.spawn(async move {
+                    let sup_res = Box::pin(handle_ask_inner(
+                        &w_ctx,
+                        actor_uid,
+                        w.child_id,
+                        w.spec.prompt,
+                        w.spec
+                            .max_steps
+                            .unwrap_or(DEFAULT_MAX_STEPS)
+                            .clamp(1, MAX_DELEGATE_STEPS),
+                        w.spec.recall_query,
+                        w.spec.recall_k.unwrap_or(DEFAULT_RECALL_K),
+                        false,
+                        vec![w_cancel],
+                    ))
+                    .await;
+                    (w.task_index, w.child_id, w.name, sup_res)
+                });
+            }
+
+            let mut raw_results: HashMap<usize, Result<ResponsePayload, ProtocolError>> =
+                HashMap::new();
+            let mut panic_msg: Option<String> = None;
+            loop {
+                tokio::select! {
+                    _ = combined.0.cancelled() => {
+                        join_set.abort_all();
+                        while let Some(joined) = join_set.join_next().await {
+                            match joined {
+                                Ok((idx, _, _, res)) => {
+                                    raw_results.insert(idx, res);
+                                }
+                                Err(e) if e.is_panic() => {
+                                    panic_msg = Some(format!("worker panicked: {e}"));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        break;
+                    }
+                    next = join_set.join_next() => {
+                        match next {
+                            Some(Ok((idx, _, _, res))) => {
+                                raw_results.insert(idx, res);
+                            }
+                            Some(Err(e)) if e.is_panic() => {
+                                panic_msg = Some(format!("worker panicked: {e}"));
+                            }
+                            Some(Err(_)) => {}
+                            None => break,
+                        }
+                    }
+                }
+            }
+            drop(combined);
+
+            let mut results = Vec::with_capacity(worker_ids.len());
+            for (idx, child_id, name) in worker_ids {
+                let refunded =
+                    cleanup_spawned_child(&sup_ctx, actor_uid, parent_agent_id, child_id).await;
+                let entry = match raw_results.remove(&idx) {
+                    Some(Ok(ResponsePayload::AskResult {
+                        outcome,
+                        answer,
+                        steps_taken,
+                        tokens_used,
+                        ..
+                    })) => SwarmWorkerResult {
+                        task_index: idx,
+                        child_agent_id: Some(child_id),
+                        name,
+                        outcome: Some(outcome),
+                        answer,
+                        error: None,
+                        steps_taken,
+                        tokens_used,
+                        budget_refunded: refunded,
+                    },
+                    Some(Ok(_)) => SwarmWorkerResult {
+                        task_index: idx,
+                        child_agent_id: Some(child_id),
+                        name,
+                        outcome: None,
+                        answer: None,
+                        error: Some("unexpected worker response".to_string()),
+                        steps_taken: 0,
+                        tokens_used: 0,
+                        budget_refunded: refunded,
+                    },
+                    Some(Err(pe)) => SwarmWorkerResult {
+                        task_index: idx,
+                        child_agent_id: Some(child_id),
+                        name,
+                        outcome: None,
+                        answer: None,
+                        error: Some(format!("{:?}: {}", pe.code, pe.message)),
+                        steps_taken: 0,
+                        tokens_used: 0,
+                        budget_refunded: refunded,
+                    },
+                    None => SwarmWorkerResult {
+                        task_index: idx,
+                        child_agent_id: Some(child_id),
+                        name,
+                        outcome: if panic_msg.is_some() {
+                            None
+                        } else {
+                            Some(AskOutcome::Cancelled)
+                        },
+                        answer: None,
+                        error: panic_msg.clone().or_else(|| Some("cancelled".to_string())),
+                        steps_taken: 0,
+                        tokens_used: 0,
+                        budget_refunded: refunded,
+                    },
+                };
+                results.push(entry);
+            }
+            results.sort_by_key(|r| r.task_index);
+            let _ = done_tx.send(results);
+        });
+
+        let results = done_rx
+            .await
+            .map_err(|_| proto_err(ErrorCode::Internal, "DelegateSwarm supervisor aborted"))?;
+        drop(cancel_guard);
+        Ok(ResponsePayload::DelegatedSwarmResult { results })
+    })
 }
 
 fn preview_revoke_cascade(
@@ -3351,7 +4590,7 @@ fn measure_prompt_chars(req: &InferenceRequest) -> usize {
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_ask_inner(
-    ctx: &DaemonCtx,
+    ctx: &Arc<DaemonCtx>,
     actor_uid: u32,
     agent_id: AgentId,
     prompt: String,
@@ -3362,7 +4601,16 @@ async fn handle_ask_inner(
     extra_cancel: Vec<CancellationToken>,
 ) -> Result<ResponsePayload, ProtocolError> {
     let _turn_permit = if acquire_turn_gate {
-        Some(ctx.turn_gate.acquire().await.map_err(map_kernel_err)?)
+        let priority = lock_kernel(&ctx.kernel)?
+            .get_agent(agent_id)
+            .map(|a| a.priority)
+            .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
+        Some(
+            ctx.turn_gate
+                .acquire_with_priority(priority)
+                .await
+                .map_err(map_kernel_err)?,
+        )
     } else {
         None
     };
@@ -4103,7 +5351,7 @@ fn normalize_ask_fs_rel_path(
 }
 
 async fn run_ask_tool(
-    ctx: &DaemonCtx,
+    ctx: &Arc<DaemonCtx>,
     actor_uid: u32,
     agent_id: AgentId,
     tool_name: &str,
@@ -4149,6 +5397,12 @@ async fn run_ask_tool(
                         obj.insert("_scheme".to_string(), serde_json::Value::String(scheme));
                         obj.insert("_host".to_string(), serde_json::Value::String(host));
                         obj.insert("_port".to_string(), serde_json::Value::from(port));
+                        let m = args
+                            .get("method")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("GET")
+                            .to_ascii_uppercase();
+                        obj.insert("_method".to_string(), serde_json::Value::String(m));
                     }
                 }
                 Err(pe) => {
@@ -4158,6 +5412,24 @@ async fn run_ask_tool(
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
                     return format_tool_error(&pe);
                 }
+            }
+        }
+        "delegate_swarm" => {
+            let tasks_arr = args.get("tasks").and_then(|v| v.as_array());
+            let Some(arr) = tasks_arr else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "delegate_swarm missing 'tasks' array",
+                ));
+            };
+            let max_budget = arr
+                .iter()
+                .filter_map(|t| t.get("token_budget").and_then(|v| v.as_u64()))
+                .max()
+                .unwrap_or(0);
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.insert("task_count".to_string(), json!(arr.len() as u64));
+                obj.insert("max_task_budget".to_string(), json!(max_budget));
             }
         }
         "semfs_index" => {
@@ -4415,6 +5687,10 @@ async fn run_ask_tool(
             {
                 None | Some("GET") => HttpMethod::Get,
                 Some("HEAD") => HttpMethod::Head,
+                Some("POST") => HttpMethod::Post,
+                Some("PUT") => HttpMethod::Put,
+                Some("PATCH") => HttpMethod::Patch,
+                Some("DELETE") => HttpMethod::Delete,
                 Some(other) => {
                     return format_tool_error(&proto_err(
                         ErrorCode::InvalidRequest,
@@ -4422,6 +5698,7 @@ async fn run_ask_tool(
                     ));
                 }
             };
+            let body_utf8 = args.get("body_utf8").and_then(|v| v.as_str());
             let headers: Vec<(String, String)> = args
                 .get("headers")
                 .and_then(|v| v.as_array())
@@ -4451,6 +5728,7 @@ async fn run_ask_tool(
                 method,
                 url,
                 &headers,
+                body_utf8,
                 timeout_ms,
             )
             .await
@@ -4553,6 +5831,172 @@ async fn run_ask_tool(
                 Ok(_) => format_tool_error(&proto_err(
                     ErrorCode::Internal,
                     "unexpected delegate_goldfish result",
+                )),
+                Err(pe) => format_tool_error(&pe),
+            }
+        }
+        "board_post" => {
+            let Some(sid_str) = args.get("swarm_id").and_then(|v| v.as_str()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "board_post missing 'swarm_id' string",
+                ));
+            };
+            let Ok(sid_uuid) = Uuid::parse_str(sid_str) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid swarm_id '{sid_str}'"),
+                ));
+            };
+            let Some(body) = args.get("body").and_then(|v| v.as_str()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "board_post missing 'body' string",
+                ));
+            };
+            let mentions: Option<Vec<String>> =
+                args.get("mentions").and_then(|v| v.as_array()).map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                });
+            match execute_swarm_post(
+                ctx,
+                actor_uid,
+                SwarmId(sid_uuid),
+                agent_id,
+                Some(cap.cap_id),
+                body,
+                mentions.as_deref(),
+            )
+            .await
+            {
+                Ok(post) => serde_json::to_string(&post).unwrap_or_else(|_| "{}".to_string()),
+                Err(pe) => format_tool_error(&pe),
+            }
+        }
+        "board_read" => {
+            let Some(sid_str) = args.get("swarm_id").and_then(|v| v.as_str()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "board_read missing 'swarm_id' string",
+                ));
+            };
+            let Ok(sid_uuid) = Uuid::parse_str(sid_str) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    format!("invalid swarm_id '{sid_str}'"),
+                ));
+            };
+            let after_seq = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(DEFAULT_SWARM_READ_LIMIT);
+            let wait_ms = args
+                .get("wait_ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0)
+                .min(MAX_TOOL_BOARD_WAIT_MS);
+            match execute_swarm_read(
+                ctx,
+                actor_uid,
+                SwarmId(sid_uuid),
+                Some(agent_id),
+                Some(cap.cap_id),
+                after_seq,
+                limit,
+                wait_ms,
+                Some(turn_cancel),
+            )
+            .await
+            {
+                Ok((posts, closed)) => json!({ "posts": posts, "closed": closed }).to_string(),
+                Err(pe) => format_tool_error(&pe),
+            }
+        }
+        "delegate_swarm" => {
+            let Some(arr) = args.get("tasks").and_then(|v| v.as_array()) else {
+                return format_tool_error(&proto_err(
+                    ErrorCode::InvalidRequest,
+                    "delegate_swarm missing 'tasks' array",
+                ));
+            };
+            let mut tasks = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(prompt) = item.get("prompt").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "delegate_swarm task missing 'prompt'",
+                    ));
+                };
+                let Some(token_budget) = item.get("token_budget").and_then(|v| v.as_u64()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "delegate_swarm task missing 'token_budget'",
+                    ));
+                };
+                tasks.push(SwarmTaskSpec {
+                    name: item.get("name").and_then(|v| v.as_str()).map(String::from),
+                    system_prompt: item
+                        .get("system_prompt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    prompt: prompt.to_string(),
+                    token_budget,
+                    max_steps: item
+                        .get("max_steps")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32),
+                    path_bounds: None,
+                    recall_query: None,
+                    recall_k: None,
+                });
+            }
+            let swarm_id = match args.get("swarm_id").and_then(|v| v.as_str()) {
+                Some(s) => match Uuid::parse_str(s) {
+                    Ok(u) => Some(SwarmId(u)),
+                    Err(_) => {
+                        return format_tool_error(&proto_err(
+                            ErrorCode::InvalidRequest,
+                            format!("invalid swarm_id '{s}'"),
+                        ));
+                    }
+                },
+                None => None,
+            };
+            let workers_can_read = args
+                .get("workers_can_read")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let ttl_secs = args
+                .get("ttl_secs")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(DEFAULT_TTL_SECS);
+            match Box::pin(handle_delegate_swarm(
+                ctx,
+                actor_uid,
+                DelegateSwarmRequest {
+                    parent_agent_id: agent_id,
+                    cap_id: Some(cap.cap_id),
+                    swarm_id,
+                    workers_can_read,
+                    tasks,
+                    ttl_secs,
+                    nested: true,
+                    parent_turn_token: Some(turn_cancel),
+                },
+            ))
+            .await
+            {
+                Ok(ResponsePayload::DelegatedSwarmResult { results }) => {
+                    serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string())
+                }
+                Ok(_) => format_tool_error(&proto_err(
+                    ErrorCode::Internal,
+                    "unexpected delegate_swarm result",
                 )),
                 Err(pe) => format_tool_error(&pe),
             }

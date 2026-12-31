@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 pub const NET_OP_PERMITS: usize = 8;
 pub const MAX_REDIRECTS: usize = 5;
 pub const MAX_NET_RESPONSE_BYTES: usize = 512 * 1024;
+pub const MAX_NET_REQUEST_BODY_BYTES: usize = 256 * 1024;
 pub const DEFAULT_NET_TIMEOUT_MS: u64 = 15_000;
 pub const MAX_NET_TIMEOUT_MS: u64 = 60_000;
 const DNS_TIMEOUT: Duration = Duration::from_secs(5);
@@ -299,7 +300,13 @@ pub fn normalize_url_for_cap(raw_url: &str) -> Result<(String, String, u16), Pro
     let host = if let Ok(ip) = stripped.parse::<IpAddr>() {
         ip.to_string()
     } else {
-        raw_host.trim_end_matches('.').to_ascii_lowercase()
+        if raw_host.ends_with('.') {
+            return Err(ProtocolError {
+                code: ErrorCode::SandboxDenied,
+                message: "trailing dot in domain name is rejected".to_string(),
+            });
+        }
+        raw_host.to_ascii_lowercase()
     };
     Ok((scheme, host, port))
 }
@@ -391,8 +398,21 @@ fn build_header_map(headers: &[(String, String)]) -> Result<HeaderMap, ProtocolE
             code: ErrorCode::InvalidRequest,
             message: format!("invalid header name '{k}': {e}"),
         })?;
-        // Never let callers override Host to confuse routing/SNI.
-        if name == reqwest::header::HOST {
+        // Never let callers override Host, framing, or hop-by-hop headers.
+        let lower = name.as_str();
+        if matches!(
+            lower,
+            "host"
+                | "content-length"
+                | "transfer-encoding"
+                | "connection"
+                | "keep-alive"
+                | "proxy-authenticate"
+                | "proxy-authorization"
+                | "te"
+                | "trailer"
+                | "upgrade"
+        ) {
             continue;
         }
         let val = HeaderValue::from_str(v.trim()).map_err(|e| ProtocolError {
@@ -417,21 +437,25 @@ pub async fn execute_http_fetch(
     method: HttpMethod,
     raw_url: &str,
     headers: &[(String, String)],
+    body_utf8: Option<&str>,
     timeout_ms: u64,
     allow_loopback: bool,
     cancel: &CancellationToken,
 ) -> Result<NetFetchOutput, ProtocolError> {
-    let (allowed_hosts, allowed_ports, allow_http, cap_max_bytes) = match cap_scope {
+    let (allowed_hosts, allowed_ports, allow_http, cap_max_bytes, allowed_methods) = match cap_scope
+    {
         CapabilityScope::Net {
             allowed_hosts,
             allowed_ports,
             allow_http,
             max_response_bytes,
+            allowed_methods,
         } => (
             allowed_hosts,
             allowed_ports,
             *allow_http,
             (*max_response_bytes).min(MAX_NET_RESPONSE_BYTES),
+            allowed_methods,
         ),
         _ => {
             return Err(ProtocolError {
@@ -439,6 +463,38 @@ pub async fn execute_http_fetch(
                 message: "capability is not Net".to_string(),
             });
         }
+    };
+
+    if !allowed_methods.contains(&method) {
+        return Err(ProtocolError {
+            code: ErrorCode::CapabilityDenied,
+            message: format!(
+                "HTTP method {} is not permitted by this Net capability",
+                method.as_str()
+            ),
+        });
+    }
+
+    let normalized_body: Option<&str> = match (method, body_utf8) {
+        (HttpMethod::Get | HttpMethod::Head, Some("")) => None,
+        (HttpMethod::Get | HttpMethod::Head, Some(_)) => {
+            return Err(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message: format!("HTTP {} must not include a request body", method.as_str()),
+            });
+        }
+        (_, Some(b)) => {
+            if b.len() > MAX_NET_REQUEST_BODY_BYTES {
+                return Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!(
+                        "HTTP request body exceeds MAX_NET_REQUEST_BODY_BYTES={MAX_NET_REQUEST_BODY_BYTES} bytes"
+                    ),
+                });
+            }
+            Some(b)
+        }
+        (_, None) => None,
     };
 
     let mut current_url = Url::parse(raw_url).map_err(|e| ProtocolError {
@@ -457,6 +513,10 @@ pub async fn execute_http_fetch(
     let req_method = match method {
         HttpMethod::Get => Method::GET,
         HttpMethod::Head => Method::HEAD,
+        HttpMethod::Post => Method::POST,
+        HttpMethod::Put => Method::PUT,
+        HttpMethod::Patch => Method::PATCH,
+        HttpMethod::Delete => Method::DELETE,
     };
     let timeout = Duration::from_millis(timeout_ms.clamp(1, MAX_NET_TIMEOUT_MS));
 
@@ -482,10 +542,13 @@ pub async fn execute_http_fetch(
         }
         let rem = deadline - now;
 
-        let req = client
+        let mut req = client
             .request(req_method.clone(), current_url.clone())
             .headers(current_headers.clone())
             .timeout(rem);
+        if let Some(body) = normalized_body {
+            req = req.body(body.to_string());
+        }
 
         let mut resp = tokio::select! {
             _ = cancel.cancelled() => {
@@ -515,6 +578,16 @@ pub async fn execute_http_fetch(
 
         let status = resp.status();
         if status.is_redirection() {
+            if method.is_mutating() {
+                return Err(ProtocolError {
+                    code: ErrorCode::SandboxDenied,
+                    message: format!(
+                        "redirect ({}) refused for mutating HTTP method {}",
+                        status.as_u16(),
+                        method.as_str()
+                    ),
+                });
+            }
             if redirects >= MAX_REDIRECTS {
                 return Err(ProtocolError {
                     code: ErrorCode::SandboxDenied,
@@ -719,6 +792,7 @@ mod tests {
             allowed_ports: vec![addr1.port(), addr2.port()],
             allow_http: true,
             max_response_bytes: 1024,
+            allowed_methods: aether_proto::default_net_allowed_methods(),
         };
 
         let out = execute_http_fetch(
@@ -731,6 +805,7 @@ mod tests {
                 ("Authorization".into(), "Bearer secret".into()),
                 ("Cookie".into(), "sid=abc".into()),
             ],
+            None,
             5000,
             true,
             &CancellationToken::new(),
@@ -760,6 +835,7 @@ mod tests {
             HttpMethod::Get,
             &format!("http://{addr1}/start"),
             &[],
+            None,
             5000,
             false,
             &CancellationToken::new(),
@@ -778,6 +854,7 @@ mod tests {
             allowed_ports: vec![8080],
             allow_http: true,
             max_response_bytes: 1024,
+            allowed_methods: aether_proto::default_net_allowed_methods(),
         };
 
         let err = execute_http_fetch(
@@ -787,6 +864,7 @@ mod tests {
             HttpMethod::Get,
             "http://localhost:8080/",
             &[],
+            None,
             5000,
             false,
             &CancellationToken::new(),
@@ -803,5 +881,118 @@ mod tests {
             "unexpected message: {}",
             err.message
         );
+    }
+
+    #[tokio::test]
+    async fn mutating_http_method_body_and_redirect_rejection() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = l.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /ok ") {
+                    let body = "accepted";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                } else {
+                    let resp = "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    sock.write_all(resp.as_bytes()).await.unwrap();
+                }
+            }
+        });
+
+        let client = build_net_client(true).unwrap();
+        let sem = Arc::new(Semaphore::new(NET_OP_PERMITS));
+        let cap_post = CapabilityScope::Net {
+            allowed_hosts: vec!["127.0.0.1".into()],
+            allowed_ports: vec![addr.port()],
+            allow_http: true,
+            max_response_bytes: 1024,
+            allowed_methods: vec![HttpMethod::Get, HttpMethod::Post],
+        };
+
+        let out = execute_http_fetch(
+            &client,
+            &sem,
+            &cap_post,
+            HttpMethod::Post,
+            &format!("http://{addr}/ok"),
+            &[
+                ("Content-Type".into(), "application/json".into()),
+                ("Connection".into(), "keep-alive".into()),
+            ],
+            Some("{\"ping\":1}"),
+            5000,
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body_utf8, "accepted");
+
+        let err = execute_http_fetch(
+            &client,
+            &sem,
+            &cap_post,
+            HttpMethod::Post,
+            &format!("http://{addr}/redir"),
+            &[],
+            Some("{}"),
+            5000,
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::SandboxDenied);
+
+        let oversized = "x".repeat(MAX_NET_REQUEST_BODY_BYTES + 1);
+        let err = execute_http_fetch(
+            &client,
+            &sem,
+            &cap_post,
+            HttpMethod::Post,
+            &format!("http://{addr}/ok"),
+            &[],
+            Some(&oversized),
+            5000,
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+
+        let cap_ro = CapabilityScope::Net {
+            allowed_hosts: vec!["127.0.0.1".into()],
+            allowed_ports: vec![addr.port()],
+            allow_http: true,
+            max_response_bytes: 1024,
+            allowed_methods: vec![HttpMethod::Get, HttpMethod::Head],
+        };
+        let err = execute_http_fetch(
+            &client,
+            &sem,
+            &cap_ro,
+            HttpMethod::Post,
+            &format!("http://{addr}/ok"),
+            &[],
+            Some("{}"),
+            5000,
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::CapabilityDenied);
+
+        srv.await.unwrap();
     }
 }

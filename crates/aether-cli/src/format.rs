@@ -101,6 +101,14 @@ pub fn format_metrics_prometheus(m: &MetricsSnapshot) -> String {
         ("state_db_bytes", "gauge", m.state_db_bytes),
         ("audit_db_bytes", "gauge", m.audit_db_bytes),
         ("semfs_db_bytes", "gauge", m.semfs_db_bytes),
+        ("swarms_active", "gauge", m.swarms_active),
+        ("swarm_posts_total", "counter", m.swarm_posts_total),
+        (
+            "parallel_delegations_total",
+            "counter",
+            m.parallel_delegations_total,
+        ),
+        ("turn_queue_depth", "gauge", m.turn_queue_depth),
     ];
 
     let mut lines = Vec::with_capacity(entries.len() * 2);
@@ -461,7 +469,7 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             h.sandbox.cgroup_v2_enforced,
         ),
         ResponsePayload::Metrics(m) => format!(
-            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
+            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nSWARMS_ACTIVE: {}\nSWARM_POSTS_TOTAL: {}\nPARALLEL_DELEGATIONS_TOTAL: {}\nTURN_QUEUE_DEPTH: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
             m.uptime_ms,
             m.agent_count,
             m.active_agent_count,
@@ -477,6 +485,10 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             m.net_requests_total,
             m.net_denials_total,
             m.delegations_total,
+            m.swarms_active,
+            m.swarm_posts_total,
+            m.parallel_delegations_total,
+            m.turn_queue_depth,
             m.inference_retries_total,
             m.inference_latency.count,
             m.inference_latency.sum_ms,
@@ -513,6 +525,147 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             cp.anchor_hex,
         ),
         ResponsePayload::AuditExported { jsonl, .. } => jsonl.clone(),
+        ResponsePayload::SwarmCreated {
+            swarm,
+            coordinator_cap,
+        } => format!(
+            "SWARM_ID: {}\nNAME: {}\nCOORDINATOR: {}\nSTATE: {:?}\nMAX_MEMBERS: {} | MAX_POSTS: {}\nCOORDINATOR_CAP: {}",
+            swarm.swarm_id,
+            swarm.name,
+            swarm.coordinator_id,
+            swarm.state,
+            swarm.max_members,
+            swarm.max_posts,
+            coordinator_cap.cap_id
+        ),
+        ResponsePayload::SwarmJoined(m) => format!(
+            "SWARM_ID: {}\nAGENT_ID: {}\nROLE_LABEL: {}\nACTIVE: {}",
+            m.swarm_id, m.agent_id, m.role_label, m.active
+        ),
+        ResponsePayload::SwarmUpdated(s) => format!(
+            "SWARM_ID: {}\nNAME: {}\nSTATE: {:?}\nMEMBERS: {}/{}\nPOSTS: {}/{}",
+            s.swarm_id,
+            s.name,
+            s.state,
+            s.member_count,
+            s.max_members,
+            s.post_count,
+            s.max_posts
+        ),
+        ResponsePayload::SwarmPosted(p) => format!(
+            "SWARM_ID: {}\nSEQ: {}\nAGENT_ID: {}\nMENTIONS: [{}]\nBODY: {}",
+            p.swarm_id,
+            p.seq,
+            p.agent_id,
+            p.mentions.join(","),
+            single_line_truncate(&p.body, 200)
+        ),
+        ResponsePayload::SwarmPosts { posts, closed } => {
+            let rows = posts
+                .iter()
+                .map(|p| {
+                    vec![
+                        p.seq.to_string(),
+                        p.agent_id.to_string(),
+                        p.mentions.join(","),
+                        single_line_truncate(&p.body, 120),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let mut out = render_table(&["SEQ", "AGENT_ID", "MENTIONS", "BODY"], &rows);
+            if *closed {
+                out.push_str("\nSTATE: Closed");
+            }
+            out
+        }
+        ResponsePayload::SwarmList(list) => {
+            let rows = list
+                .iter()
+                .map(|s| {
+                    vec![
+                        s.swarm_id.to_string(),
+                        s.name.clone(),
+                        format!("{:?}", s.state),
+                        format!("{}/{}", s.member_count, s.max_members),
+                        format!("{}/{}", s.post_count, s.max_posts),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            render_table(&["SWARM_ID", "NAME", "STATE", "MEMBERS", "POSTS"], &rows)
+        }
+        ResponsePayload::SwarmInspected {
+            swarm,
+            members,
+            recent_posts,
+        } => {
+            let mrows = members
+                .iter()
+                .map(|m| {
+                    vec![
+                        m.agent_id.to_string(),
+                        m.role_label.clone(),
+                        m.active.to_string(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let prows = recent_posts
+                .iter()
+                .map(|p| {
+                    vec![
+                        p.seq.to_string(),
+                        p.agent_id.to_string(),
+                        single_line_truncate(&p.body, 100),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            format!(
+                "SWARM_ID: {}\nNAME: {}\nCOORDINATOR: {}\nSTATE: {:?}\nMEMBERS: {}/{}\nPOSTS: {}/{}\n\n{}\n\n{}",
+                swarm.swarm_id,
+                swarm.name,
+                swarm.coordinator_id,
+                swarm.state,
+                swarm.member_count,
+                swarm.max_members,
+                swarm.post_count,
+                swarm.max_posts,
+                render_table(&["AGENT_ID", "ROLE_LABEL", "ACTIVE"], &mrows),
+                render_table(&["SEQ", "AGENT_ID", "BODY"], &prows),
+            )
+        }
+        ResponsePayload::DelegatedSwarmResult { results } => {
+            let rows = results
+                .iter()
+                .map(|r| {
+                    let status = match (&r.outcome, &r.error) {
+                        (_, Some(e)) => format!("ERR: {}", single_line_truncate(e, 40)),
+                        (Some(o), None) => format!("{o:?}"),
+                        (None, None) => "-".to_string(),
+                    };
+                    vec![
+                        r.task_index.to_string(),
+                        r.name.clone(),
+                        opt_display(&r.child_agent_id),
+                        status,
+                        r.tokens_used.to_string(),
+                        r.budget_refunded.to_string(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            render_table(
+                &["IDX", "NAME", "CHILD_ID", "STATUS", "USED", "REFUNDED"],
+                &rows,
+            )
+        }
+        ResponsePayload::BackupVerified(v) => format!(
+            "VALID: {}\nAETHER_VERSION: {}\nSCHEMA_VERSION: {}\nFILES_VERIFIED: {}\nAUDIT_EVENTS: {}\nAUDIT_CHECKPOINTS: {}\nDETAIL: {}",
+            v.valid,
+            v.aether_version,
+            v.schema_version,
+            v.files_verified,
+            v.audit_events_verified,
+            v.audit_checkpoints_verified,
+            v.detail,
+        ),
     }
 }
 
@@ -640,6 +793,7 @@ fn format_scope_short(scope: &CapabilityScope) -> String {
             allowed_ports,
             allow_http,
             max_response_bytes,
+            allowed_methods,
         } => {
             let hosts = allowed_hosts.join(",");
             let ports = allowed_ports
@@ -647,7 +801,14 @@ fn format_scope_short(scope: &CapabilityScope) -> String {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("Net(hosts=[{hosts}], ports=[{ports}], http={allow_http}, max={max_response_bytes})")
+            let methods = allowed_methods
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "Net(hosts=[{hosts}], ports=[{ports}], methods=[{methods}], http={allow_http}, max={max_response_bytes})"
+            )
         }
         CapabilityScope::SemFsWrite { root } => format!("SemFsWrite({})", root.display()),
         CapabilityScope::Delegate {
@@ -664,6 +825,11 @@ fn format_scope_short(scope: &CapabilityScope) -> String {
                 "Delegate(max_children={max_children}, max_budget={max_child_budget}, roles=[{roles}])"
             )
         }
+        CapabilityScope::BoardAccess {
+            swarm_id,
+            can_read,
+            can_post,
+        } => format!("BoardAccess(swarm={swarm_id}, read={can_read}, post={can_post})"),
     }
 }
 
@@ -847,6 +1013,10 @@ mod tests {
             state_db_bytes: 16384,
             audit_db_bytes: 32768,
             semfs_db_bytes: 65536,
+            swarms_active: 1,
+            swarm_posts_total: 4,
+            parallel_delegations_total: 2,
+            turn_queue_depth: 0,
         }
     }
 
@@ -908,6 +1078,7 @@ mod tests {
                 allowed_ports: vec![443],
                 allow_http: false,
                 max_response_bytes: 65536,
+                allowed_methods: aether_proto::default_net_allowed_methods(),
             },
             ..sample_cap()
         };
@@ -943,7 +1114,9 @@ mod tests {
             assert!(cap_header.contains(col));
         }
         assert!(cap_out.contains("FsRead(/tmp/ws)"));
-        assert!(cap_out.contains("Net(hosts=[example.com], ports=[443], http=false, max=65536)"));
+        assert!(cap_out.contains(
+            "Net(hosts=[example.com], ports=[443], methods=[GET,HEAD], http=false, max=65536)"
+        ));
         assert!(cap_out.contains("SemFsWrite(/tmp/ws/idx)"));
         assert!(cap_out.contains("Delegate(max_children=3, max_budget=500, roles=[Goldfish])"));
     }

@@ -2,8 +2,8 @@ mod format;
 
 use aether_proto::{
     read_frame, write_frame, AgentId, AgentRole, CapId, CapabilityScope, ErrorCode, HttpMethod,
-    PageId, ProtocolError, RequestEnvelope, ResponseEnvelope, ResponsePayload, SyscallRequest,
-    SyscallResponse,
+    PageId, ProtocolError, RequestEnvelope, ResponseEnvelope, ResponsePayload, SwarmId,
+    SwarmTaskSpec, SyscallRequest, SyscallResponse,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::io::{Read, Write};
@@ -76,10 +76,15 @@ enum Command {
         #[command(subcommand)]
         command: FsCommand,
     },
-    /// Brokered read-only outbound network commands
+    /// Brokered outbound network commands
     Net {
         #[command(subcommand)]
         command: NetCommand,
+    },
+    /// Cooperative multi-agent Swarm Board commands
+    Swarm {
+        #[command(subcommand)]
+        command: SwarmCommand,
     },
     /// Execute a sandboxed subprocess with a capability
     Exec {
@@ -163,6 +168,24 @@ enum AgentCommand {
         ttl_secs: Option<u64>,
         prompt: String,
     },
+    /// Fan out 1..=8 concurrent read-only Goldfish workers
+    #[command(group(ArgGroup::new("tasks_input").required(true).multiple(false)))]
+    DelegateSwarm {
+        #[arg(long)]
+        parent: Uuid,
+        #[arg(long)]
+        swarm: Option<Uuid>,
+        #[arg(long)]
+        workers_can_read: bool,
+        #[arg(long)]
+        cap: Option<Uuid>,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+        #[arg(long, group = "tasks_input")]
+        tasks_file: Option<PathBuf>,
+        #[arg(long = "task-json", group = "tasks_input")]
+        task_json: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -184,6 +207,10 @@ impl From<RoleArg> for AgentRole {
 enum HttpMethodArg {
     Get,
     Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
 }
 
 impl From<HttpMethodArg> for HttpMethod {
@@ -191,6 +218,10 @@ impl From<HttpMethodArg> for HttpMethod {
         match value {
             HttpMethodArg::Get => HttpMethod::Get,
             HttpMethodArg::Head => HttpMethod::Head,
+            HttpMethodArg::Post => HttpMethod::Post,
+            HttpMethodArg::Put => HttpMethod::Put,
+            HttpMethodArg::Patch => HttpMethod::Patch,
+            HttpMethodArg::Delete => HttpMethod::Delete,
         }
     }
 }
@@ -231,10 +262,16 @@ struct AgentSpawnArgs {
     net_allow_http: bool,
     #[arg(long = "net-max-bytes", requires = "net_host")]
     net_max_bytes: Option<usize>,
+    #[arg(long = "net-methods", requires = "net_host")]
+    net_methods: Option<String>,
     #[arg(long = "delegate-max-children", requires = "delegate_max_budget")]
     delegate_max_children: Option<u32>,
     #[arg(long = "delegate-max-budget", requires = "delegate_max_children")]
     delegate_max_budget: Option<u64>,
+    #[arg(long = "delegate-roles", requires = "delegate_max_children")]
+    delegate_roles: Option<String>,
+    #[arg(long = "board")]
+    board: Vec<String>,
     #[arg(long = "scope-json")]
     scope_json: Vec<String>,
     #[arg(long = "path-bound")]
@@ -264,6 +301,8 @@ struct SingleScopeArgs {
     net_allow_http: bool,
     #[arg(long = "net-max-bytes", requires = "net_host")]
     net_max_bytes: Option<usize>,
+    #[arg(long = "net-methods", requires = "net_host")]
+    net_methods: Option<String>,
     #[arg(
         long = "delegate-max-children",
         group = "scope",
@@ -272,6 +311,99 @@ struct SingleScopeArgs {
     delegate_max_children: Option<u32>,
     #[arg(long = "delegate-max-budget", requires = "delegate_max_children")]
     delegate_max_budget: Option<u64>,
+    #[arg(long = "delegate-roles", requires = "delegate_max_children")]
+    delegate_roles: Option<String>,
+    #[arg(long = "board", group = "scope")]
+    board: Option<String>,
+}
+
+fn parse_net_methods_csv(raw: Option<&str>) -> Result<Vec<HttpMethod>, ProtocolError> {
+    let Some(s) = raw else {
+        return Ok(aether_proto::default_net_allowed_methods());
+    };
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let m = match part.trim().to_ascii_lowercase().as_str() {
+            "get" => HttpMethod::Get,
+            "head" => HttpMethod::Head,
+            "post" => HttpMethod::Post,
+            "put" => HttpMethod::Put,
+            "patch" => HttpMethod::Patch,
+            "delete" => HttpMethod::Delete,
+            other => {
+                return Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!("invalid HTTP method '{other}' in --net-methods"),
+                });
+            }
+        };
+        if !out.contains(&m) {
+            out.push(m);
+        }
+    }
+    if out.is_empty() {
+        return Err(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            message: "--net-methods must not be empty".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_delegate_roles_csv(raw: Option<&str>) -> Result<Vec<AgentRole>, ProtocolError> {
+    let Some(s) = raw else {
+        return Ok(vec![AgentRole::Goldfish]);
+    };
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let r = match part.trim().to_ascii_lowercase().as_str() {
+            "goldfish" => AgentRole::Goldfish,
+            "elephant" => AgentRole::Elephant,
+            other => {
+                return Err(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: format!("invalid role '{other}' in --delegate-roles"),
+                });
+            }
+        };
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    if out.is_empty() {
+        return Err(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            message: "--delegate-roles must not be empty".to_string(),
+        });
+    }
+    Ok(out)
+}
+
+fn parse_board_spec(raw: &str) -> Result<CapabilityScope, ProtocolError> {
+    let (id_str, mode_str) = match raw.split_once(':') {
+        Some((a, b)) => (a, b),
+        None => (raw, "rw"),
+    };
+    let uuid = Uuid::parse_str(id_str.trim()).map_err(|e| ProtocolError {
+        code: ErrorCode::InvalidRequest,
+        message: format!("invalid swarm UUID in --board '{raw}': {e}"),
+    })?;
+    let (can_read, can_post) = match mode_str.trim().to_ascii_lowercase().as_str() {
+        "r" | "read" => (true, false),
+        "w" | "post" | "write" => (false, true),
+        "rw" | "wr" | "readwrite" => (true, true),
+        other => {
+            return Err(ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message: format!("invalid --board mode '{other}' (expected r, w, or rw)"),
+            });
+        }
+    };
+    Ok(CapabilityScope::BoardAccess {
+        swarm_id: SwarmId(uuid),
+        can_read,
+        can_post,
+    })
 }
 
 fn build_net_scope(
@@ -279,6 +411,7 @@ fn build_net_scope(
     allowed_ports: Vec<u16>,
     allow_http: bool,
     max_response_bytes: Option<usize>,
+    allowed_methods: Vec<HttpMethod>,
 ) -> CapabilityScope {
     let ports = if allowed_ports.is_empty() {
         if allow_http {
@@ -294,6 +427,7 @@ fn build_net_scope(
         allowed_ports: ports,
         allow_http,
         max_response_bytes: max_response_bytes.unwrap_or(DEFAULT_NET_MAX_BYTES),
+        allowed_methods,
     }
 }
 
@@ -314,20 +448,25 @@ impl SingleScopeArgs {
                 max_tokens_per_turn,
             })
         } else if !self.net_host.is_empty() {
+            let methods = parse_net_methods_csv(self.net_methods.as_deref())?;
             Ok(build_net_scope(
                 self.net_host,
                 self.net_port,
                 self.net_allow_http,
                 self.net_max_bytes,
+                methods,
             ))
         } else if let (Some(max_children), Some(max_child_budget)) =
             (self.delegate_max_children, self.delegate_max_budget)
         {
+            let allow_roles = parse_delegate_roles_csv(self.delegate_roles.as_deref())?;
             Ok(CapabilityScope::Delegate {
                 max_children,
                 max_child_budget,
-                allow_roles: vec![AgentRole::Goldfish],
+                allow_roles,
             })
+        } else if let Some(board) = self.board {
+            parse_board_spec(&board)
         } else {
             Err(ProtocolError {
                 code: ErrorCode::InvalidRequest,
@@ -393,8 +532,77 @@ enum NetCommand {
         #[arg(long = "header")]
         headers: Vec<String>,
         #[arg(long)]
+        body: Option<String>,
+        #[arg(long)]
         timeout_ms: Option<u64>,
         url: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SwarmCommand {
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        coordinator: Uuid,
+        #[arg(long)]
+        max_members: Option<u32>,
+        #[arg(long)]
+        max_posts: Option<u32>,
+        #[arg(long)]
+        ttl_secs: Option<u64>,
+    },
+    Join {
+        #[arg(long)]
+        swarm: Uuid,
+        #[arg(long)]
+        agent: Uuid,
+        #[arg(long)]
+        role_label: Option<String>,
+    },
+    Leave {
+        #[arg(long)]
+        swarm: Uuid,
+        #[arg(long)]
+        agent: Uuid,
+    },
+    List,
+    Inspect {
+        swarm_id: Uuid,
+    },
+    Post {
+        #[arg(long)]
+        swarm: Uuid,
+        #[arg(long)]
+        agent: Uuid,
+        #[arg(long)]
+        body: String,
+        #[arg(long)]
+        cap: Option<Uuid>,
+        #[arg(long = "mention")]
+        mentions: Vec<String>,
+    },
+    Read {
+        #[arg(long)]
+        swarm: Uuid,
+        #[arg(long)]
+        agent: Option<Uuid>,
+        #[arg(long)]
+        cap: Option<Uuid>,
+        #[arg(long, default_value_t = 0)]
+        after_seq: u64,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        wait_ms: Option<u64>,
+        #[arg(long)]
+        follow: bool,
+    },
+    Close {
+        swarm_id: Uuid,
+        #[arg(long)]
+        agent: Option<Uuid>,
     },
 }
 
@@ -454,6 +662,9 @@ enum DaemonCommand {
         prometheus: bool,
     },
     Backup {
+        target_dir: PathBuf,
+    },
+    VerifyBackup {
         target_dir: PathBuf,
     },
     Shutdown,
@@ -646,21 +857,29 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     });
                 }
                 if !args.net_host.is_empty() {
+                    let methods = parse_net_methods_csv(args.net_methods.as_deref())
+                        .map_err(CliError::Protocol)?;
                     initial_scopes.push(build_net_scope(
                         args.net_host,
                         args.net_port,
                         args.net_allow_http,
                         args.net_max_bytes,
+                        methods,
                     ));
                 }
                 if let (Some(max_children), Some(max_child_budget)) =
                     (args.delegate_max_children, args.delegate_max_budget)
                 {
+                    let allow_roles = parse_delegate_roles_csv(args.delegate_roles.as_deref())
+                        .map_err(CliError::Protocol)?;
                     initial_scopes.push(CapabilityScope::Delegate {
                         max_children,
                         max_child_budget,
-                        allow_roles: vec![AgentRole::Goldfish],
+                        allow_roles,
                     });
+                }
+                for raw in args.board {
+                    initial_scopes.push(parse_board_spec(&raw).map_err(CliError::Protocol)?);
                 }
                 for raw in args.scope_json {
                     initial_scopes.push(parse_scope_json(&raw).map_err(CliError::Protocol)?);
@@ -681,6 +900,49 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     initial_scopes,
                     path_bounds,
                     ttl_secs: Some(args.ttl_secs),
+                }
+            }
+            AgentCommand::DelegateSwarm {
+                parent,
+                swarm,
+                workers_can_read,
+                cap,
+                ttl_secs,
+                tasks_file,
+                task_json,
+            } => {
+                let mut tasks: Vec<SwarmTaskSpec> = Vec::new();
+                if let Some(tf) = tasks_file {
+                    let raw = std::fs::read_to_string(&tf).map_err(|e| {
+                        CliError::Protocol(ProtocolError {
+                            code: ErrorCode::InvalidRequest,
+                            message: format!("failed to read tasks file {}: {e}", tf.display()),
+                        })
+                    })?;
+                    let parsed: Vec<SwarmTaskSpec> = serde_json::from_str(&raw).map_err(|e| {
+                        CliError::Protocol(ProtocolError {
+                            code: ErrorCode::InvalidRequest,
+                            message: format!("invalid tasks JSON file: {e}"),
+                        })
+                    })?;
+                    tasks.extend(parsed);
+                }
+                for raw in task_json {
+                    let spec: SwarmTaskSpec = serde_json::from_str(&raw).map_err(|e| {
+                        CliError::Protocol(ProtocolError {
+                            code: ErrorCode::InvalidRequest,
+                            message: format!("invalid --task-json: {e}"),
+                        })
+                    })?;
+                    tasks.push(spec);
+                }
+                SyscallRequest::DelegateSwarm {
+                    parent_agent_id: AgentId(parent),
+                    cap_id: cap.map(CapId),
+                    swarm_id: swarm.map(SwarmId),
+                    workers_can_read,
+                    tasks,
+                    ttl_secs,
                 }
             }
             AgentCommand::List => SyscallRequest::ListAgents,
@@ -809,6 +1071,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 cap,
                 method,
                 headers,
+                body,
                 timeout_ms,
                 url,
             } => {
@@ -823,9 +1086,79 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     method: method.into(),
                     url,
                     headers: parsed_headers,
+                    body_utf8: body,
                     timeout_ms,
                 }
             }
+        },
+        Command::Swarm { command } => match command {
+            SwarmCommand::Create {
+                name,
+                coordinator,
+                max_members,
+                max_posts,
+                ttl_secs,
+            } => SyscallRequest::SwarmCreate {
+                name,
+                coordinator_id: AgentId(coordinator),
+                max_members,
+                max_posts,
+                ttl_secs,
+            },
+            SwarmCommand::Join {
+                swarm,
+                agent,
+                role_label,
+            } => SyscallRequest::SwarmJoin {
+                swarm_id: SwarmId(swarm),
+                agent_id: AgentId(agent),
+                role_label,
+            },
+            SwarmCommand::Leave { swarm, agent } => SyscallRequest::SwarmLeave {
+                swarm_id: SwarmId(swarm),
+                agent_id: AgentId(agent),
+            },
+            SwarmCommand::List => SyscallRequest::SwarmList,
+            SwarmCommand::Inspect { swarm_id } => SyscallRequest::SwarmInspect {
+                swarm_id: SwarmId(swarm_id),
+            },
+            SwarmCommand::Post {
+                swarm,
+                agent,
+                body,
+                cap,
+                mentions,
+            } => SyscallRequest::SwarmPost {
+                swarm_id: SwarmId(swarm),
+                agent_id: AgentId(agent),
+                cap_id: cap.map(CapId),
+                body,
+                mentions: if mentions.is_empty() {
+                    None
+                } else {
+                    Some(mentions)
+                },
+            },
+            SwarmCommand::Read {
+                swarm,
+                agent,
+                cap,
+                after_seq,
+                limit,
+                wait_ms,
+                follow: _,
+            } => SyscallRequest::SwarmRead {
+                swarm_id: SwarmId(swarm),
+                agent_id: agent.map(AgentId),
+                cap_id: cap.map(CapId),
+                after_seq,
+                limit,
+                wait_ms,
+            },
+            SwarmCommand::Close { swarm_id, agent } => SyscallRequest::SwarmClose {
+                swarm_id: SwarmId(swarm_id),
+                agent_id: agent.map(AgentId),
+            },
         },
         Command::Exec {
             agent_id,
@@ -902,6 +1235,9 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             DaemonCommand::Health => SyscallRequest::DaemonHealth,
             DaemonCommand::Metrics { .. } => SyscallRequest::DaemonMetrics,
             DaemonCommand::Backup { target_dir } => SyscallRequest::DaemonBackup { target_dir },
+            DaemonCommand::VerifyBackup { target_dir } => {
+                SyscallRequest::DaemonVerifyBackup { target_dir }
+            }
             DaemonCommand::Shutdown => SyscallRequest::DaemonShutdown,
         },
     };
@@ -1068,6 +1404,68 @@ async fn run_events_follow(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_swarm_follow(
+    socket_path: &PathBuf,
+    swarm_id: SwarmId,
+    agent_id: Option<AgentId>,
+    cap_id: Option<CapId>,
+    mut after_seq: u64,
+    limit: Option<usize>,
+    wait_ms: u64,
+    json: bool,
+) -> Result<u8, CliError> {
+    let mut sigterm = signal(SignalKind::terminate())
+        .map_err(|e| CliError::Connect(format!("failed to register SIGTERM handler: {e}")))?;
+    loop {
+        let req = SyscallRequest::SwarmRead {
+            swarm_id,
+            agent_id,
+            cap_id,
+            after_seq,
+            limit,
+            wait_ms: Some(wait_ms),
+        };
+        let payload = tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Ok(0),
+            _ = sigterm.recv() => return Ok(0),
+            res = send_request(socket_path, req) => res?,
+        };
+        match payload {
+            ResponsePayload::SwarmPosts { posts, closed } => {
+                let mut stdout = std::io::stdout().lock();
+                for p in &posts {
+                    if json {
+                        let _ = writeln!(stdout, "{}", serde_json::to_string(p).unwrap());
+                    } else if p.mentions.is_empty() {
+                        let _ = writeln!(stdout, "{} {} {}", p.seq, p.agent_id, p.body);
+                    } else {
+                        let _ = writeln!(
+                            stdout,
+                            "{} {} [{}] {}",
+                            p.seq,
+                            p.agent_id,
+                            p.mentions.join(","),
+                            p.body
+                        );
+                    }
+                    after_seq = after_seq.max(p.seq);
+                }
+                let _ = stdout.flush();
+                if closed && posts.is_empty() {
+                    return Ok(0);
+                }
+            }
+            other => {
+                return Err(CliError::Protocol(ProtocolError {
+                    code: ErrorCode::Internal,
+                    message: format!("unexpected response to SwarmRead: {other:?}"),
+                }));
+            }
+        }
+    }
+}
+
 async fn run(cli: Cli) -> Result<u8, CliError> {
     if let Command::Doctor {
         bwrap_bin,
@@ -1079,6 +1477,32 @@ async fn run(cli: Cli) -> Result<u8, CliError> {
 
     let socket_path = resolve_socket_path(&cli)?;
     let json = cli.json;
+
+    if let Command::Swarm {
+        command:
+            SwarmCommand::Read {
+                swarm,
+                agent,
+                cap,
+                after_seq,
+                limit,
+                wait_ms,
+                follow: true,
+            },
+    } = cli.command
+    {
+        return run_swarm_follow(
+            &socket_path,
+            SwarmId(swarm),
+            agent.map(AgentId),
+            cap.map(CapId),
+            after_seq,
+            limit,
+            wait_ms.unwrap_or(DEFAULT_FOLLOW_WAIT_MS),
+            json,
+        )
+        .await;
+    }
 
     if let Command::Events {
         after_seq,
@@ -1110,6 +1534,7 @@ async fn run(cli: Cli) -> Result<u8, CliError> {
     let exit_code = match &payload {
         ResponsePayload::AuditVerified(res) if !res.valid => 1,
         ResponsePayload::Health(h) if !h.healthy => 1,
+        ResponsePayload::BackupVerified(v) if !v.valid => 1,
         _ => 0,
     };
 
@@ -1333,6 +1758,7 @@ mod tests {
                     allowed_ports: vec![443, 8443],
                     allow_http: true,
                     max_response_bytes: 65536,
+                    allowed_methods: aether_proto::default_net_allowed_methods(),
                 }));
                 assert!(initial_scopes.contains(&CapabilityScope::Delegate {
                     max_children: 2,
@@ -1486,6 +1912,7 @@ mod tests {
                     allowed_ports: vec![80],
                     allow_http: true,
                     max_response_bytes: 4096,
+                    allowed_methods: aether_proto::default_net_allowed_methods(),
                 },
                 ttl_secs: None,
             }
@@ -1510,6 +1937,7 @@ mod tests {
                     allowed_ports: vec![443],
                     allow_http: false,
                     max_response_bytes: DEFAULT_NET_MAX_BYTES,
+                    allowed_methods: aether_proto::default_net_allowed_methods(),
                 },
                 ttl_secs: None,
             }
@@ -1651,6 +2079,7 @@ mod tests {
                     ("Accept".into(), "application/json".into()),
                     ("X-Test".into(), "a:b".into()),
                 ],
+                body_utf8: None,
                 timeout_ms: Some(3000),
             }
         );

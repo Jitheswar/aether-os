@@ -362,6 +362,10 @@ impl AuditActor {
         self.hmac_key.is_some()
     }
 
+    pub(crate) fn hmac_key(&self) -> Option<&[u8]> {
+        self.hmac_key.as_deref()
+    }
+
     pub async fn log_critical(&self, entry: AuditEntry) -> Result<i64, AuditError> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.tx
@@ -668,13 +672,13 @@ fn val_opt_text<'a>(
     }
 }
 
-fn verify_chain_sync(
-    db_path: &Path,
+pub(crate) fn verify_chain_on_conn(
+    conn: &Connection,
     hmac_key: Option<&[u8]>,
     expected_tip: Option<&(i64, String)>,
-) -> Result<AuditVerifyResult, AuditError> {
-    let conn = open_read_only(db_path)?;
+) -> Result<(AuditVerifyResult, u64), AuditError> {
     conn.execute_batch("BEGIN DEFERRED")?;
+    let mut checkpoints_checked: u64 = 0;
     let res = (|| -> Result<AuditVerifyResult, AuditError> {
         let mut stmt = conn.prepare(
             "SELECT seq, timestamp_ms, agent_id, actor_uid, event_type, payload_json, prev_hash, entry_hash
@@ -848,6 +852,16 @@ fn verify_chain_sync(
                 [],
                 |r| r.get(0),
             )?;
+        if !has_checkpoints && hmac_key.is_some() {
+            return Ok(AuditVerifyResult {
+                valid: false,
+                checked_entries: checked,
+                first_corrupt_seq: Some(tip_seq),
+                reason: Some(
+                    "audit_checkpoints table missing while HMAC key is configured".to_string(),
+                ),
+            });
+        }
         if has_checkpoints {
             let mut cp_stmt = conn.prepare(
                 "SELECT checkpoint_id, created_at_ms, last_seq, tip_hash, anchor_alg, anchor_hex
@@ -993,6 +1007,7 @@ fn verify_chain_sync(
                         });
                     }
                 }
+                checkpoints_checked += 1;
             }
         }
 
@@ -1018,7 +1033,16 @@ fn verify_chain_sync(
         })
     })();
     let _ = conn.execute_batch("COMMIT");
-    res
+    res.map(|v| (v, checkpoints_checked))
+}
+
+pub(crate) fn verify_chain_sync(
+    db_path: &Path,
+    hmac_key: Option<&[u8]>,
+    expected_tip: Option<&(i64, String)>,
+) -> Result<AuditVerifyResult, AuditError> {
+    let conn = open_read_only(db_path)?;
+    verify_chain_on_conn(&conn, hmac_key, expected_tip).map(|(r, _)| r)
 }
 
 #[cfg(test)]

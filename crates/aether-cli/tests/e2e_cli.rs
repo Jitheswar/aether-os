@@ -585,3 +585,160 @@ async fn v1_cli_ops_doctor_metrics_backup_audit_events_net_and_delegate() {
     handle.shutdown();
     handle.wait().await.expect("clean daemon shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v2_cli_swarm_delegate_backup_verify_and_prometheus() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = Builder::new().prefix("ae2").tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket_path = state_dir.join("aetherd.sock");
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        max_concurrent_turns: 1,
+        seccomp_mode: aether_sandbox::SeccompMode::Disabled,
+        cgroup_mode: aether_sandbox::CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let spawn_out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "coord",
+            "--role",
+            "elephant",
+            "--token-budget",
+            "2000",
+            "--infer-max-tokens",
+            "256",
+            "--delegate-max-children",
+            "3",
+            "--delegate-max-budget",
+            "200",
+            "--delegate-roles",
+            "goldfish,elephant",
+        ],
+    )
+    .await;
+    assert!(spawn_out.status.success(), "{:?}", spawn_out);
+    let spawn_json: serde_json::Value = serde_json::from_slice(&spawn_out.stdout).unwrap();
+    let coord_id = spawn_json["AgentSpawned"]["agent"]["agent_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let create_out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "swarm",
+            "create",
+            "--name",
+            "ops",
+            "--coordinator",
+            &coord_id,
+        ],
+    )
+    .await;
+    assert!(create_out.status.success(), "{:?}", create_out);
+    let create_json: serde_json::Value = serde_json::from_slice(&create_out.stdout).unwrap();
+    let swarm_id = create_json["SwarmCreated"]["swarm"]["swarm_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let post_out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "swarm",
+            "post",
+            "--swarm",
+            &swarm_id,
+            "--agent",
+            &coord_id,
+            "--body",
+            "kickoff @all",
+        ],
+    )
+    .await;
+    assert!(post_out.status.success(), "{:?}", post_out);
+
+    let task0 = serde_json::json!({
+        "name": "w0",
+        "system_prompt": "worker",
+        "prompt": "[[tokens:5]] ok0",
+        "token_budget": 100
+    })
+    .to_string();
+    let task1 = serde_json::json!({
+        "name": "w1",
+        "system_prompt": "worker",
+        "prompt": "[[tokens:5]] ok1",
+        "token_budget": 100
+    })
+    .to_string();
+    let del_out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "delegate-swarm",
+            "--parent",
+            &coord_id,
+            "--swarm",
+            &swarm_id,
+            "--task-json",
+            &task0,
+            "--task-json",
+            &task1,
+        ],
+    )
+    .await;
+    assert!(del_out.status.success(), "{:?}", del_out);
+    let del_json: serde_json::Value = serde_json::from_slice(&del_out.stdout).unwrap();
+    assert_eq!(
+        del_json["DelegatedSwarmResult"]["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let bdir = dir.path().join("bk");
+    let bk_out = run_aether(&socket_path, &["daemon", "backup", bdir.to_str().unwrap()]).await;
+    assert!(bk_out.status.success(), "{:?}", bk_out);
+    let vb_out = run_aether(
+        &socket_path,
+        &["--json", "daemon", "verify-backup", bdir.to_str().unwrap()],
+    )
+    .await;
+    assert!(vb_out.status.success(), "{:?}", vb_out);
+    let vb_json: serde_json::Value = serde_json::from_slice(&vb_out.stdout).unwrap();
+    assert_eq!(vb_json["BackupVerified"]["valid"], true);
+
+    let met_out = run_aether(&socket_path, &["daemon", "metrics", "--prometheus"]).await;
+    assert!(met_out.status.success(), "{:?}", met_out);
+    let prom = String::from_utf8_lossy(&met_out.stdout);
+    for metric in [
+        "aether_swarms_active 1",
+        "aether_swarm_posts_total 1",
+        "aether_parallel_delegations_total 1",
+        "aether_turn_queue_depth 0",
+    ] {
+        assert!(prom.contains(metric), "missing '{metric}' in:\n{prom}");
+    }
+
+    handle.shutdown();
+    handle.wait().await.expect("clean daemon shutdown");
+}
