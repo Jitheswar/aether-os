@@ -1,35 +1,42 @@
-# AetherOS v2.0
+# AetherOS v3.0
 
 ## System Overview
 
-AetherOS v2.0 is a user-space cooperative multi-agent AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities, `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, capability-gated Swarm Board IPC (`Notify`-driven), parallel `DelegateSwarm` Goldfish fan-out (`JoinSet` inside a drop-safe supervisor), priority-weighted starvation-free `TurnGate` scheduling, bounded Elephant-to-Elephant delegation (`MAX_DELEGATION_DEPTH = 4`), SSRF-proof brokered HTTP(S) egress (with opt-in mutating methods), 3-zone Virtual Context Memory (VCM) paging with adaptive live token calibration, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, FD-pinned backup verification and two-phase atomic restore, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
+AetherOS v3.0 is a user-space recoverable, operator-governed, event-driven multi-agent AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities with optional human-in-the-loop (HITL) approval gates, `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, reversible Elephant checkpoints/rewinds/independent root forks, operator-only `VcmCompact` summarization with persisted `chars_per_token_milli`, bounded autonomous triggers (`Interval`, `OneShot`, `SwarmMention`) driven by an in-daemon `TriggerScheduler`, capability-gated Swarm Board IPC (`Notify`-driven), parallel `DelegateSwarm` Goldfish fan-out (`JoinSet` inside a drop-safe supervisor), priority-weighted starvation-free `TurnGate` scheduling, bounded Elephant-to-Elephant delegation (`MAX_DELEGATION_DEPTH = 4`), SSRF-proof brokered HTTP(S) egress (with opt-in mutating methods), 3-zone Virtual Context Memory (VCM) paging, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, FD-pinned backup verification and two-phase atomic restore, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
 
-The workspace is bumped to version `2.0.0`, keeps the hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1/v1.0 wire (`protocol_version = 1..=3`) and SQLite (`user_version = 0 -> 1 -> 2` and `1 -> 2`) compatibility, and introduces **zero new external Cargo dependencies**.
+The workspace is at version `3.0.0`, keeps the hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1/v1.0/v2.0 wire compatibility (`protocol_version = 1..=4`) and lossless SQLite migrations (`user_version = 0/1/2 -> 3`), modularizes `aetherd` into `src/daemon/`, exposes **39 Prometheus `aether_*` series**, and introduces **zero new external Cargo dependencies**.
 
 ### Architecture
 
 ```text
                        +-----------------------+
                        |      aether-cli       |
-                       | (table/--json/Prom 29 |
+                       | (table/--json/Prom 39 |
+                       |  + checkpoint/compact |
+                       |  + approval/trigger   |
                        |  + swarm + doctor)    |
                        +-----+-----------+-----+
                              |           |
            UDS 0600 + SO_PEERCRED        | host probe
-         proto v3 (v1/v2 compat), <=1MiB |
+         proto v4 (v1-v3 compat), <=1MiB |
                              |           v
 +----------------------------|-----------------------+
 |                            v    aetherd            |
+|  src/daemon/{mod,protocol,ask,tools,delegate,      |
+|              swarm,backup_rpc,vcm_rpc,approval,    |
+|              trigger}.rs                           |
 |  config.rs (0600 JSON + JSON logs) | lock.rs       |
-|  metrics.rs | migrations.rs (v2) | backup.rs       |
-|  net.rs (SSRF + opt-in mutations) | openai.rs      |
+|  metrics.rs (39 Prom series) | migrations.rs (v3)  |
+|  backup.rs | net.rs (SSRF + opt-in) | openai.rs    |
 |                                                    |
 |  +-----------------+ +----------------+ +--------+ |
 |  |  aether-kernel  | | aether-sandbox | | SQLite | |
 |  | Kernel facade:  | | openat2 +      | |  WAL   | |
 |  |  cap / vcm /    | | bwrap +        | | audit  | |
-|  |  sched (prio) / | | 53-insn cBPF   | | state  | |
-|  |  swarm / ipc /  | | + cgroup v2    | | semfs  | |
+|  |  sched (prio +  | | 53-insn cBPF   | | state  | |
+|  |  turn_gen) /    | | + cgroup v2    | |  (v3)  | |
+|  |  swarm / ipc /  | |                | | semfs  | |
+|  |  trigger /      | |                | |        | |
 |  |  infer (pure)   | |                | |        | |
 |  +--------+--------+ +----------------+ +--------+ |
 +-----------|----------------------------------------+
@@ -37,67 +44,52 @@ The workspace is bumped to version `2.0.0`, keeps the hardened `[profile.release
             v
    +-----------------+
    |  aether-proto   |   (Leaf crate: IDs incl. SwarmId,
-   |  (no workspace  |    9 CapabilityScopes, proto v3,
-   |   dependencies) |    4-byte length-prefixed JSON)
-   +-----------------+
+   |  (no workspace  |    CheckpointId, ApprovalId,
+   |   dependencies) |    TriggerId; 9 CapabilityScopes;
+   +-----------------+    53 req / 49 resp; proto v4)
 ```
 
 Workspace dependency DAG (strictly acyclic):
 
 - `aether-proto` -> *(none)*
 - `aether-sandbox` -> *(none)*
-- `aether-kernel` -> `aether-proto`
+- `aether-kernel` -> `aether-proto` *(pure; zero filesystem/network I/O)*
 - `aetherd` -> `aether-proto`, `aether-sandbox`, `aether-kernel`
 - `aether-cli` -> `aether-proto`, `aether-sandbox` *(dev-dep only: `aetherd` for `tests/e2e_cli.rs`)*
 
-## Key v2.0 Capabilities (on top of v1.0)
+## Key v3.0 Capabilities (on top of v2.0 & v1.0)
 
-- **Native Multi-Agent Swarm Board IPC (`aether-kernel::swarm`, `aetherd`)**:
-  - `SwarmId`, `SwarmState::{Active, Closed}`, `CapabilityScope::BoardAccess { swarm_id, can_read, can_post }`.
-  - Metadata-only in-memory `SwarmManager` (`state.db` v2 `swarms`, `swarm_members`, `swarm_posts` indexed by `(swarm_id, seq)` is the single source of truth for posts), per-swarm `Arc<Notify>` (`notify_waiters()`), `KillAgent` auto-leave, and `board_post` / `board_read` LLM tools.
-- **Parallel `DelegateSwarm` Fan-Out**:
-  - Spawns `1..=8` fresh-context read-only `Goldfish` workers concurrently inside a detached `tokio::spawn` supervisor `JoinSet`, sharing `delegate_cap_token`, `board_cap_token`, and `parent_turn_token`.
-  - Atomic `persist_spawn_with_swarm_join` attaches `BoardAccess` (write-only by default: `workers_can_read: false`) separately from `initial_scopes: Vec::new()`. Collect-all partial failure semantics; unconditional abort/drain/cleanup/refund on completion, cancellation, or dropped RPC future.
-- **Priority Starvation-Free `TurnGate` & Bounded Delegation Depth**:
-  - Cancel-safe `TurnGate` (`Arc<Mutex<TurnGateState>>`, `WaiterGuard` + `granted: Arc<AtomicBool>`) with per-waiter `skipped` starvation ceiling (`AGING_THRESHOLD = 4` promotes waited turns ahead of un-promoted higher-priority arrivals).
-  - `MAX_DELEGATION_DEPTH = 4` with cycle-safe traversal and `Delegate.allow_roles` supporting `[Goldfish, Elephant]` (`MAX_DELEGATE_CHILDREN = 32`).
-- **Protocol v3, Opt-In HTTP Mutations & Backup Verify/Restore**:
-  - `PROTOCOL_VERSION = 3` (`1..=3` accepted via two-phase `RawRequestHeader`).
-  - `CapabilityScope::Net.allowed_methods` (default `[Get, Head]`); opt-in `POST`/`PUT`/`PATCH`/`DELETE` for Elephants (`<= 256 KiB` UTF-8 body, case-insensitive forbidden/hop-by-hop header stripping, fail-closed `3xx` rejection on mutating methods, body SHA-256 audit redaction).
-  - Online `aether daemon verify-backup <DIR>` and offline `aetherd --verify-backup <DIR>` / `aetherd --restore-from <DIR> --state-dir <TARGET> [--force] [--audit-hmac-key <FILE>]` with `O_NOFOLLOW | O_NONBLOCK`, `fdopendir`/`fstatat`, `immutable=1` `quick_check` + HMAC chain verification, `InstanceLock`, `restore.in_progress` marker, and reversible `.bak.<uuid>` swaps.
-- **29 Prometheus Metrics & Transactional `state.db` v2**:
-  - Adds `aether_swarms_active`, `aether_swarm_posts_total`, `aether_parallel_delegations_total`, and `aether_turn_queue_depth`; `migrate_state_db` runs `0 -> 1 -> 2` and `1 -> 2` inside `BEGIN IMMEDIATE ... COMMIT`.
+- **Modular `aetherd::daemon/` & Hardening Prerequisite**:
+  - Split the former `src/daemon.rs` monolith into focused internal modules: `src/daemon/{mod,protocol,ask,tools,delegate,swarm,backup_rpc,vcm_rpc,approval,trigger}.rs`.
+  - Symlink/TOCTOU hardening across `open_sqlite_0600` and `enforce_sqlite_sidecar_0600` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, `is_file()`, `fchmod`), `check_existing_user_version_ro` (`/proc/self/fd/<fd>`), `DaemonVerifyBackup`/`backup.rs` (`open_dir_path_nosymlink` + canonical protected-path check), and `semfs.rs` (`MAX_INDEX_FILES = 10_000`, `MAX_INDEX_DEPTH = 32`).
+  - Converted `insert_agent_row`/`insert_cap_row`/`insert_page_row` to `ON CONFLICT ... DO UPDATE` (preserving FK children), added terminal-state guards (`NOT IN ('Terminated', 'Preempted')`) while preserving `chars_per_token_milli`, and enforced persist-before-commit under `ctx.mutation_lock`.
+- **Reversible Execution & Deterministic `VcmCompact`**:
+  - Same-agent checkpoints (`AgentCheckpoint`, `AgentCheckpointList`, `AgentCheckpointDelete`, `MAX_CHECKPOINTS_PER_AGENT = 32`, `MAX_CHECKPOINT_LABEL_LEN = 128`), linear rewind (`AgentRewind`), and independent root-Elephant forks (`AgentFork` with `parent_id = None` and fresh `PageId`s so `KillAgent(source)` never kills the fork).
+  - Operator-only `VcmCompact` under `TurnGate` and `AgentState::Inferring` using uniform `VcmPage::order_key()` (`(summary_covers_until_seq.unwrap_or(seq), seq)`), `SemFsStore::delete_vcm_pages` on rewind, `COMPACTION_SYSTEM_PROMPT` sentinel-based offline compaction in `DeterministicProvider` (rejecting empty/whitespace summaries and non-shrinking results), and persisted `agents.chars_per_token_milli` (`1000..=8000`).
+- **Human-in-the-Loop (HITL) Capability Approval Gates**:
+  - `CapabilityRecord.require_approval` (`#[serde(default)]`) with monotonic attenuation (`CapAttenuate` rejects weakening), fail-closed OR aggregation across matching and dual caps (`resolve_tool_cap_with_approval`, covering `"semfs_query" | "recall_query"` and normalized `root.join(rel_path)` targets), and `resolve_infer_cap_with_approval`.
+  - Deadlock-free suspend-release-reacquire on `TurnPermit`: releases the permit while awaiting `ApprovalDecide`, re-acquires and re-verifies `turn_gen`, `!turn_token.is_cancelled()`, state, active caps (`req.resolved.cap_id` + dual caps), and canonical `args_sha256`. Nested Goldfish and `DelegateSwarm` workers with gated caps fail closed without blocking `TurnGate`.
+  - `PauseAgent` atomically cancels pending approvals and closes open `tool_group_id`s with synthetic cancelled `Tool` replies; `ApprovalWaiterDropGuard`, `watched_cap_ids` cancellation on `CapRevoke`, and `LIMIT 256` / terminal pruning (`MAX_TERMINAL_APPROVAL_ROWS = 512`) prevent leaks and unbounded growth.
+  - Strict secret redaction allowlist in `action_summary` (`<= 512` B), while hashing full post-normalization `canonical_args` in `args_sha256`.
+  - Direct `SO_PEERCRED`-authenticated operator UDS syscalls execute synchronously by design; HITL gates autonomous `Ask` turns and triggers.
+- **Bounded Autonomous Triggers (`TriggerScheduler`)**:
+  - `TriggerKind::{Interval { interval_ms }, OneShot { delay_ms }, SwarmMention { swarm_id, mention_tag }}` backed solely by `state.db` (`agent_triggers`, no RAM mirror in `aether-kernel`).
+  - Pure bounds/validation in `aether-kernel::trigger` (`MAX_TRIGGERS = 64`, `MAX_TRIGGERS_PER_AGENT = 16`, `DEFAULT_MIN_TRIGGER_INTERVAL_MS = 1_000`, `DEFAULT_MIN_TRIGGER_COOLDOWN_MS = 1_000`, `DEFAULT_TRIGGER_MAX_FIRES = 100`, `MAX_TRIGGER_MAX_FIRES = 10_000`, `DEFAULT_TRIGGER_MAX_STEPS = 4`, `MAX_TRIGGER_MAX_STEPS = 8`, `MAX_CONSECUTIVE_TRIGGER_FAILURES = 3`, `MAX_TRIGGER_PROMPT_BYTES = 4_096`).
+  - In-daemon `TriggerScheduler` with `trigger_wake: Arc<Notify>`, `in_flight_agents` deduplication, `JoinSet` panic cleanup, `SwarmMention` coalescing framed inside `SWARM_MENTION_BEGIN`/`SWARM_MENTION_END` (`trigger_prompt` first, markers/newlines escaped, stripped in `DeterministicProvider`), leading/trailing tag boundary checks, self-mention exclusion, fail-closed `BoardAccess(can_read=true, require_approval=true)` handling, 3-strike auto-pause with audit logging, lifecycle auto-disable on kill/preempt/swarm close, and dedicated shutdown drain.
+- **Protocol v4, `state.db` v3 & 39 Prometheus Series**:
+  - `PROTOCOL_VERSION = 4` (`1..=4` accepted; `0` and `>= 5` rejected with `UnsupportedProtocolVersion`).
+  - `STATE_SCHEMA_VERSION = 3` (`0/1/2 -> 3` inside `BEGIN IMMEDIATE ... COMMIT` with `PRAGMA table_info`-guarded `ALTER TABLE` statements and `agent_checkpoints`, `pending_approvals`, `agent_triggers` tables).
+  - Adds **10 new `#[serde(default)]` `MetricsSnapshot` fields / Prometheus series** (39 total): 8 monotonic counters (`aether_checkpoints_total`, `aether_vcm_compactions_total`, `aether_approvals_approved_total`, `aether_approvals_denied_total`, `aether_approvals_expired_total`, `aether_trigger_fires_total`, `aether_trigger_skips_total`, `aether_trigger_auto_pauses_total`) and 2 gauges (`aether_approvals_pending`, `aether_triggers_active`).
 
-## Key v1.0 Capabilities
+## Baseline v2.0 & v1.0 Capabilities
 
-- **Kernel-grade confinement (`aether-sandbox`)**:
-  - `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, `O_NONBLOCK` prior to `fstat`) for confined reads and atomic writes.
-  - `bwrap` with `--unshare-all --unshare-user --disable-userns --cap-drop ALL --clearenv`, preventing nested user namespaces.
-  - Pure-Rust 53-instruction (424-byte) x86_64 cBPF seccomp filter delivered over an `O_CLOEXEC` pipe (`FD_CLOEXEC` cleared on its exact FD in `pre_exec`, passed to `--seccomp <fd>`): kills non-x86_64 and x32 ABI syscalls with `SECCOMP_RET_KILL_PROCESS` and denies 45 dangerous syscalls (`ptrace`, `io_uring_*`, `bpf`, `mount*`, `keyctl`, `userfaultfd`, `unshare`, `setns`, etc.) with `EPERM`.
-  - Per-sandbox cgroup v2 quotas via `systemd-run --user --scope --quiet --collect -p TasksMax=<n> -p MemoryMax=<bytes> -p MemorySwapMax=0 [-p CPUQuota=<pct>%] -- <bwrap> ...` (`RLIMIT_NOFILE = 256` and `RLIMIT_FSIZE = 64 MiB` applied in `pre_exec`). Verified end-to-end by a composed startup probe (`probe_sandbox_capabilities`). `Exec` fails closed with `SandboxUnavailable` if a required mode failed the probe.
-- **Protocol v2 & new capability scopes (`aether-proto`, `aether-kernel`)**:
-  - `PROTOCOL_VERSION = 2` with two-phase `RawRequestHeader` version checking (`1..=2`), rejecting `0` or `> 2` with `UnsupportedProtocolVersion` before deserializing `SyscallRequest`. Omitted `protocol_version` defaults to `1` for v0.1 clients.
-  - New scopes: `Net` (canonical IP or RFC 1123 host allowlist, `GET`/`HEAD` only, Goldfish-allowed when attenuated), `SemFsWrite` (Elephant-only, required alongside `FsRead` for the `semfs_index` LLM tool), and `Delegate` (Elephant-only, v1.0 restricts `allow_roles` to `[Goldfish]`).
-- **SSRF-proof brokered egress (`aetherd/src/net.rs`)**:
-  - Single shared `reqwest::Client` configured with `.no_proxy()`, `.redirect(Policy::none())`, no compression features, and `SsrfSafeResolver` (`5s` DNS timeout, validates every returned IP, dual-stack fallback).
-  - Blocks non-global IPv4 ranges and enforces an IPv6 global-unicast (`2000::/3`) allowlist with embedded-IPv4 inspection (`::ffff:0:0/96`, `::/96`, `64:ff9b::/96`). `SsrfDeniedError` is matched across `std::error::Error::source()` so DNS blocks return `SandboxDenied` and log critical `SandboxDenied` audit entries.
-  - Manual redirects up to 5 hops: rejects URL userinfo, ignores caller `Host` overrides, denies `https -> http` downgrades, strips `Authorization`/`Cookie` on cross-origin changes, and caps bodies at `min(cap.max_response_bytes, 512 KiB)`.
-- **Native EGM delegation (`DelegateGoldfish` / `delegate_goldfish`)**:
-  - Atomically spawns a fresh-context read-only `Goldfish` child with escrowed budget, executes `handle_ask_inner` (reusing the parent's `TurnGate` permit when nested), propagates `delegate_cap_token` (+ parent `turn_token`), unconditionally terminates the child, revokes caps, purges `vcm:<child_id>/*`, and refunds unused budget.
-- **Time safety & adaptive token calibration**:
-  - Lock-free `MonotonicClock` anchored on `boot_instant` and `state.db`'s persisted `daemon_meta['last_seen_ms']` prevents wall-clock rollbacks from reviving expired caps, advances active TTLs at 1x real elapsed time, and emits critical `ClockRollbackDetected` once per rollback episode (including boot-time rollbacks).
-  - In-memory per-agent `chars_per_token_milli` EMA (default `4000`, clamped `[1000, 8000]`) adapts only on live `openai` usage with `prompt_chars >= 200` (including serialized tool schemas).
-- **Inference resilience & event streaming**:
-  - `OpenAiCompatProvider` retries `429`/`502`/`503`/`504` and connect/timeout errors up to 3x with capped `Retry-After` or UUID-jittered exponential backoff, guarded by a `CircuitBreaker` (`failure_threshold = 5`, `cooldown = 30s`, `HalfOpen` RAII `ProbeGuard`).
-  - `SubscribeEvents` uses `tokio::sync::Notify` long-polling (`wait_ms` capped at `25_000 ms`) with `TurnStarted`, `StepCompleted`, `ToolStarted`, `ToolCompleted`, and `TurnCompleted` lifecycle events.
-- **Day-2 storage, config, audit & observability**:
-  - `PRAGMA user_version` migrations (`user_version = 1`, read-only version check before opening WAL) and boot-time `PRAGMA quick_check` (`migrations.rs`).
-  - Online `VACUUM INTO ?1` backups (`daemon backup <DIR>`) into an empty `0o700` dir with `0o600` DB copies and SHA-256 `manifest.json`.
-  - Pure-Rust RFC 2104 HMAC-SHA256 audit checkpoints (`--audit-hmac-key`, `0o600`), dynamic `ValueRef` verification across `audit_events` and `audit_checkpoints`, exact-tip verification (`--expected-tip SEQ:HASH`), and bounded JSONL export (`audit export`).
-  - `config.rs` (`--config` exact `0o600`, `deny_unknown_fields`, no `llm_api_key`, precedence `CLI > env > config > default`) and zero-dep `--log-format json`.
-  - `daemon health`, `daemon metrics --prometheus` (25 `aether_*` series), and local+live `doctor` diagnostics.
-- **v0.1 drift closures (N2–N8) & follow-up hardening**:
-  - No-symlink `ensure_dir_0700` and canonical `sun_path <= 107` (N2), dynamic `ValueRef` audit verification (N3), surviving-ancestor refund walk in `kill_cascade` (N4), `turn_token` cancellation of in-flight `bwrap` subprocesses with synthetic cancelled `Tool` replies preventing orphaned tool groups (N5), `files_skipped <= files_scanned` in SemFS indexing (N6), `exec.workdir` validation (N7), and two-phase VCM Zone 1 append (`prepare_append_history` -> `state.db` -> `commit_append_history`, N8).
+- **Swarm Board IPC & `DelegateSwarm` (v2.0)**: `SwarmId`, `SwarmState::{Active, Closed}`, `CapabilityScope::BoardAccess { swarm_id, can_read, can_post }`, metadata-only `SwarmManager` (`state.db` v2 `swarms`, `swarm_members`, `swarm_posts` is authoritative), `board_post`/`board_read` tools, and concurrent `1..=8` Goldfish `DelegateSwarm` fan-out inside a drop-safe detached supervisor `JoinSet`.
+- **Priority Starvation-Free `TurnGate` & Bounded Delegation (v2.0)**: Cancel-safe `TurnGate` (`AGING_THRESHOLD = 4`, `DEFAULT_TURN_PRIORITY = 128`, `MAX_TURN_WAITERS = 128`), `MAX_DELEGATION_DEPTH = 4` with cycle-safe traversal, and `Delegate.allow_roles` (`[Goldfish, Elephant]`, `MAX_DELEGATE_CHILDREN = 32`).
+- **Opt-In HTTP Mutations & Backup Verify/Restore (v2.0)**: `CapabilityScope::Net.allowed_methods` (default `[Get, Head]`; opt-in `POST`/`PUT`/`PATCH`/`DELETE` for Elephants, `<= 256 KiB` body, `3xx` rejected on mutating methods, body SHA-256 audit redaction) plus online `daemon verify-backup` and offline `--verify-backup` / `--restore-from` with `restore.in_progress` marker and reversible `.bak.<uuid>` swaps.
+- **Confinement, SSRF-Proof Egress, Time Safety & Day-2 Ops (v1.0)**:
+  - `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`), `bwrap` (`--unshare-all --unshare-user --disable-userns --cap-drop ALL --clearenv`), 53-instruction x86_64 cBPF seccomp denylist (45 syscalls + x32/non-x86_64 kill), and `systemd-run --user --scope` cgroup v2 quotas (`RLIMIT_NOFILE = 256`, `RLIMIT_FSIZE = 64 MiB`).
+  - `reqwest::Client` with `.no_proxy()`, `.redirect(Policy::none())`, `SsrfSafeResolver`, IPv6 global-unicast allowlist, and manual redirects up to 5 hops (`<= 512 KiB` response cap).
+  - `MonotonicClock` anchored on `daemon_meta['last_seen_ms']`, adaptive `chars_per_token_milli` EMA (`[1000, 8000]`), `OpenAiCompatProvider` retries + `CircuitBreaker`, `Notify`-backed `SubscribeEvents` (`wait_ms <= 25_000`), `VACUUM INTO` backups, RFC 2104 HMAC-SHA256 audit checkpoints, `0o600` JSON config & JSON logging, `daemon health`/`metrics`, and `aether doctor`.
 
 ## Quickstart
 
@@ -123,7 +115,7 @@ chmod 0600 ~/.config/aetheros/config.json ~/.config/aetheros/audit.key
 ./target/release/aetherd --config ~/.config/aetheros/config.json --audit-hmac-key ~/.config/aetheros/audit.key
 ```
 
-### Verify Host & Daemon Health
+### Verify Host, Health & Metrics (39 Prometheus Series)
 
 ```bash
 export AETHER_STATE_DIR=/tmp/aether-state
@@ -132,31 +124,56 @@ export AETHER_STATE_DIR=/tmp/aether-state
 ./target/release/aether daemon metrics --prometheus
 ```
 
-### Spawn Elephant, Delegate Goldfish, Checkpoint & Back Up
+### Reversible VCM, HITL Approvals, Autonomous Triggers & Backup
 
 ```bash
 mkdir -p /tmp/aether-ws
-echo "AetherOS v1.0 notes" > /tmp/aether-ws/notes.txt
+echo "AetherOS v3.0 notes" > /tmp/aether-ws/notes.txt
 
+# Spawn an Elephant with gated FsWrite (--require-approval) and Infer
 ELE_ID=$(./target/release/aether --json agent spawn \
   --name ele \
   --role elephant \
-  --token-budget 2048 \
+  --token-budget 4096 \
   --fs-read /tmp/aether-ws \
+  --fs-write /tmp/aether-ws \
   --semfs-query /tmp/aether-ws \
   --semfs-write /tmp/aether-ws \
   --infer-max-tokens 512 \
   --delegate-max-children 2 \
-  --delegate-max-budget 512 | jq -r '.AgentSpawned.agent.agent_id')
+  --delegate-max-budget 512 \
+  --require-approval | jq -r '.AgentSpawned.agent.agent_id')
 
-./target/release/aether semfs index /tmp/aether-ws
-./target/release/aether agent delegate "$ELE_ID" --token-budget 256 \
-  '[[tool:fs_read:{"rel_path":"notes.txt"}]]'
+# Checkpoint, inspect, compact, and fork an independent root Elephant
+CP_ID=$(./target/release/aether --json agent checkpoint "$ELE_ID" --label baseline \
+  | jq -r '.CheckpointCreated.checkpoint_id')
+./target/release/aether agent checkpoints "$ELE_ID"
+./target/release/aether vcm inspect "$ELE_ID"
+./target/release/aether vcm compact "$ELE_ID" --preserve-recent 4
+./target/release/aether agent fork "$ELE_ID" --checkpoint "$CP_ID" \
+  --name ele-fork --token-budget 2048 --fs-read /tmp/aether-ws --infer-max-tokens 256
 
+# HITL approvals: list pending approvals and approve or deny
+./target/release/aether approval list --status pending
+# ./target/release/aether approval approve <APPROVAL_ID> --note "verified"
+# ./target/release/aether approval deny <APPROVAL_ID> --note "rejected"
+
+# Bounded autonomous triggers (interval, one-shot, or swarm mention)
+TRIG_ID=$(./target/release/aether --json trigger create \
+  --agent "$ELE_ID" --name heartbeat --interval-ms 60000 \
+  --prompt "Summarize pending workspace state" --max-fires 5 --max-steps 4 \
+  | jq -r '.TriggerCreated.trigger_id')
+./target/release/aether trigger list --agent "$ELE_ID"
+./target/release/aether trigger pause "$TRIG_ID"
+./target/release/aether trigger resume "$TRIG_ID"
+./target/release/aether trigger delete "$TRIG_ID"
+
+# Rewind, audit, backup verify, and clean shutdown
+./target/release/aether agent rewind "$ELE_ID" "$CP_ID"
 ./target/release/aether audit checkpoint
 ./target/release/aether audit verify
-./target/release/aether audit export --limit 50 > /tmp/audit.jsonl
 ./target/release/aether daemon backup /tmp/aether-backup
+./target/release/aether daemon verify-backup /tmp/aether-backup
 ./target/release/aether daemon shutdown
 ```
 
@@ -177,30 +194,47 @@ systemctl --user enable --now aetherd.service
 
 ## Subdirectories & System Boundaries
 
-- [`crates/aether-proto`](./crates/aether-proto/README.md) - Leaf wire-protocol crate: IDs, 8 `CapabilityScope` variants, protocol v2 `RawRequestHeader`, 31 `SyscallRequest` / 28 `ResponsePayload` variants, 12 `ErrorCode`s, and 4-byte length-prefixed JSON codec (`MAX_FRAME_BYTES = 1_048_576`).
+- [`crates/aether-proto`](./crates/aether-proto/README.md) - Leaf wire-protocol crate: IDs (incl. `SwarmId`, `CheckpointId`, `ApprovalId`, `TriggerId`), 9 `CapabilityScope` variants, protocol v4 `RawRequestHeader` (`1..=4`), 53 `SyscallRequest` / 49 `ResponsePayload` variants, 12 `ErrorCode`s, 35 `MetricsSnapshot` fields (39 Prometheus series), and 4-byte length-prefixed JSON codec (`MAX_FRAME_BYTES = 1_048_576`).
 - [`crates/aether-sandbox`](./crates/aether-sandbox/README.md) - Leaf Linux confinement crate: `openat2` file I/O, 53-instruction x86_64 cBPF seccomp denylist (45 syscalls + x32/non-x86_64 kill), `systemd-run --user --scope` cgroup v2 quotas, `bwrap` runner, and composed `probe_sandbox_capabilities`.
-- [`crates/aether-kernel`](./crates/aether-kernel/README.md) - Pure in-process `Kernel` facade: capability attenuation (`Net`, `SemFsWrite`, `Delegate`) and cascading revocation, Elephant vs. Goldfish isolation, two-phase 3-zone VCM with adaptive token calibration, cooperative scheduler with surviving-ancestor refunds, `Notify`-backed `KernelEventBus`, and `InferenceProvider`/`CassetteStore` traits.
-- [`crates/aetherd`](./crates/aetherd/README.md) - Daemon binary and library adapter: `0o600` config and JSON logging, `flock` locking, `0600` UDS server with `SO_PEERCRED` and protocol v2 check, `MonotonicClock`, migrated `audit.db`/`state.db`/`semfs.db` stores, `VACUUM INTO` backups, RFC 2104 HMAC-SHA256 checkpoints, SSRF-proof `net.rs`, `OpenAiCompatProvider` retry/circuit breaker, and `DelegateGoldfish`.
-- [`crates/aether-cli`](./crates/aether-cli/README.md) - Thin `aether` CLI binary reusing `aether-sandbox` for `doctor`; supports tables, `--json`, Prometheus metrics, streaming `events --follow`, and exit codes (`0`/`1`/`2`/`3`/`4`).
+- [`crates/aether-kernel`](./crates/aether-kernel/README.md) - Pure in-process `Kernel` facade: capability attenuation (with monotonic `require_approval`, `resolve_tool_cap_with_approval`, `resolve_infer_cap_with_approval`, TTL clamp on `attenuate_goldfish_readonly`), Elephant vs. Goldfish isolation, 3-zone VCM with `order_key()` / compaction / checkpoint-rewind-fork snapshots / persisted `chars_per_token_milli`, cooperative scheduler with `turn_gen` and `TurnGate`, `SwarmManager`, pure `trigger.rs` validation, `KernelEventBus`, and `InferenceProvider` (`COMPACTION_SYSTEM_PROMPT`, `SWARM_MENTION_BEGIN`/`END`).
+- [`crates/aetherd`](./crates/aetherd/README.md) - Daemon binary and library adapter (`src/daemon/` modularized into 10 files): `0o600` config and JSON logging, `flock` locking, `0600` UDS server with `SO_PEERCRED` and protocol v4 check, `MonotonicClock`, symlink/TOCTOU-hardened `audit.db`/`state.db` (v3)/`semfs.db` stores, `VACUUM INTO` backups and FD-pinned verify/restore, HITL `ApprovalWaiters`, `TriggerScheduler`, SSRF-proof `net.rs`, `OpenAiCompatProvider` retry/circuit breaker, `DelegateGoldfish`, and `DelegateSwarm`.
+- [`crates/aether-cli`](./crates/aether-cli/README.md) - Thin `aether` CLI binary reusing `aether-sandbox` for `doctor`; adds checkpoint/rewind/fork, `vcm compact`, `approval`, `trigger`, `--require-approval`, `[approval]` tags, `COVERS` column, tables, `--json`, 39 Prometheus metrics (`aether_checkpoints_total` as `counter`), streaming `events --follow` / `swarm read --follow`, and exit codes (`0`/`1`/`2`/`3`/`4`).
 
 ## Global Invariants
 
 - Control plane is UDS-only (`0600` socket inside `0700` directory) authenticated via `SO_PEERCRED` EUID equality; no TCP control listener exists.
 - Paths overlapping `state_dir`, `socket_path`, or a separate socket parent directory (equal, descendant, or ancestor) are denied with `SandboxDenied`.
-- `std::sync::Mutex<Kernel>` is never held across `.await` or `spawn_blocking`; async `mutation_lock` serializes multi-step state/audit/kernel commits.
-- `audit.db` and `state.db` run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL` and pre-filters authorized `FsRead ∩ SemFsQuery` `doc_id`s before ranking.
+- Lock hierarchy: `ctx.mutation_lock` (async) -> short `std::sync::Mutex<Kernel>` -> `spawn_blocking` SQLite / `AuditActor` -> short `std::sync::Mutex<Kernel>` commit. `std::sync::Mutex<Kernel>` is never held across `.await` or `spawn_blocking`; `ctx.mutation_lock` is never held across inference, `bwrap`, HTTP egress, `TurnGate` waits, or HITL approval waits.
+- `state.db` is authoritative for `agent_checkpoints`, `pending_approvals`, `agent_triggers`, and `swarm_posts` (no duplicate trigger RAM mirror in `aether-kernel`).
+- `audit.db` and `state.db` (`user_version = 3`) run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL` and pre-filters authorized `FsRead ∩ SemFsQuery` `doc_id`s before ranking.
 - `allow_loopback_net_for_tests` defaults to `false`, is hardcoded `false` in `aetherd`, and is never exposed via CLI flags, env vars, or `--config`.
-- Zero new external Cargo dependencies beyond `Cargo.lock`; `[workspace.package] version = "1.0.0"`.
+- Zero new external Cargo dependencies beyond `Cargo.lock`; `[workspace.package] version = "3.0.0"`.
 
 ## Global Side Effects
 
-- Sets `umask(0o077)` in `aetherd`, creating `0700` state/socket/backup directories and `0600` lock files (never unlinked), UDS socket, SQLite WAL files/sidecars, backup DBs, and `manifest.json`.
-- Spawns `aetherd-audit` OS thread and isolated `bwrap` / `systemd-run --user --scope` subprocesses.
+- Sets `umask(0o077)` in `aetherd`, creating `0700` state/socket/backup directories and `0600` lock files (never unlinked), UDS socket, SQLite WAL files/sidecars (`fchmod` after `O_NOFOLLOW` open), backup DBs, and `manifest.json`.
+- Spawns `aetherd-audit` OS thread, in-daemon `TriggerScheduler` Tokio task, drop-safe supervisor tasks for `DelegateGoldfish`/`DelegateSwarm`, and isolated `bwrap` / `systemd-run --user --scope` subprocesses.
 - Makes outbound HTTP(S) requests only via `OpenAiCompatProvider` (when configured) or capability-authorized brokered `HttpFetch`.
 
 ## Specifications & Reviews
 
 - Design sitemap: [`docs/designs/SITEMAP.md`](./docs/designs/SITEMAP.md)
+- AetherOS v3.0 specification: [`docs/designs/aether-os-v3.md`](./docs/designs/aether-os-v3.md)
+- AetherOS v3.0 concepts brief: [`docs/designs/aether-os-v3-brief.md`](./docs/designs/aether-os-v3-brief.md)
+- AetherOS v3.0 review logs:
+  - [`docs/designs/reviews/v3_01_zoom_out.md`](./docs/designs/reviews/v3_01_zoom_out.md)
+  - [`docs/designs/reviews/v3_02_critic_comprehension.md`](./docs/designs/reviews/v3_02_critic_comprehension.md)
+  - [`docs/designs/reviews/v3_03_readiness.md`](./docs/designs/reviews/v3_03_readiness.md)
+  - [`docs/designs/reviews/v3_04_resolution.md`](./docs/designs/reviews/v3_04_resolution.md)
+  - [`docs/designs/reviews/v3_05_drift_report.md`](./docs/designs/reviews/v3_05_drift_report.md)
+- AetherOS v2.0 specification: [`docs/designs/aether-os-v2.md`](./docs/designs/aether-os-v2.md)
+- AetherOS v2.0 concepts brief: [`docs/designs/aether-os-v2-brief.md`](./docs/designs/aether-os-v2-brief.md)
+- AetherOS v2.0 review logs:
+  - [`docs/designs/reviews/v2_01_zoom_out.md`](./docs/designs/reviews/v2_01_zoom_out.md)
+  - [`docs/designs/reviews/v2_02_critic_comprehension.md`](./docs/designs/reviews/v2_02_critic_comprehension.md)
+  - [`docs/designs/reviews/v2_03_readiness.md`](./docs/designs/reviews/v2_03_readiness.md)
+  - [`docs/designs/reviews/v2_04_resolution.md`](./docs/designs/reviews/v2_04_resolution.md)
+  - [`docs/designs/reviews/v2_05_drift_report.md`](./docs/designs/reviews/v2_05_drift_report.md)
 - AetherOS v1.0 specification: [`docs/designs/aether-os-v1.md`](./docs/designs/aether-os-v1.md)
 - AetherOS v1.0 concepts brief: [`docs/designs/aether-os-v1-brief.md`](./docs/designs/aether-os-v1-brief.md)
 - AetherOS v1.0 review logs:
@@ -223,6 +257,12 @@ systemctl --user enable --now aetherd.service
 Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
 - `cargo fmt --all -- --check` — passed
-- `cargo clippy --workspace --all-targets -- -D warnings` — passed
-- `cargo test --workspace` — **132 passed, 0 failed**
+- `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings)
+- `cargo test --workspace` — **171 passed, 0 failed, 0 ignored**
+  - `aether-proto`: 15 passed
+  - `aether-sandbox`: 29 passed
+  - `aether-kernel`: 47 passed
+  - `aetherd`: 63 passed (40 lib + 23 `e2e_os`)
+  - `aether-cli`: 17 passed (13 bin + 4 `e2e_cli`)
 - `cargo build --workspace --release` — passed
+- `Cargo.lock` contains only the 5 workspace crate version bumps (`2.0.0 -> 3.0.0`); zero external dependency changes.
