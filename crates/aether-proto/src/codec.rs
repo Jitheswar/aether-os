@@ -104,16 +104,14 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::syscall::{RequestEnvelope, SyscallRequest};
+    use crate::syscall::{RawRequestHeader, RequestEnvelope, SyscallRequest};
+    use crate::types::ErrorCode;
     use std::io::Cursor;
     use uuid::Uuid;
 
     #[tokio::test]
     async fn frame_roundtrip_and_clean_eof() {
-        let req = RequestEnvelope {
-            request_id: Uuid::new_v4(),
-            syscall: SyscallRequest::Ping,
-        };
+        let req = RequestEnvelope::new(SyscallRequest::Ping);
         let mut buf = Vec::new();
         write_frame(&mut buf, &req).await.unwrap();
 
@@ -123,6 +121,22 @@ mod tests {
 
         let eof: Option<RequestEnvelope> = read_frame(&mut cursor).await.unwrap();
         assert_eq!(eof, None);
+    }
+
+    #[tokio::test]
+    async fn two_phase_header_frame_rejects_future_version_cleanly() {
+        let payload = serde_json::json!({
+            "protocol_version": 99,
+            "request_id": Uuid::new_v4(),
+            "syscall": { "UnknownFutureSyscall": { "x": 1 } }
+        });
+        let mut buf = Vec::new();
+        write_frame(&mut buf, &payload).await.unwrap();
+
+        let mut cursor = Cursor::new(buf);
+        let header: RawRequestHeader = read_frame(&mut cursor).await.unwrap().unwrap();
+        let err = header.into_request_envelope().unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedProtocolVersion);
     }
 
     #[tokio::test]

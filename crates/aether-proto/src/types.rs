@@ -2,6 +2,20 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
+pub const PROTOCOL_VERSION: u16 = 2;
+
+pub fn default_legacy_protocol_version() -> u16 {
+    1
+}
+
+pub fn default_chars_per_token_milli() -> u32 {
+    4000
+}
+
+pub fn is_supported_protocol_version(version: u16) -> bool {
+    (1..=PROTOCOL_VERSION).contains(&version)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AgentId(pub Uuid);
 
@@ -108,6 +122,7 @@ pub enum AskOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ErrorCode {
     InvalidRequest,
+    UnsupportedProtocolVersion,
     NotFound,
     PermissionDenied,
     CapabilityDenied,
@@ -118,6 +133,12 @@ pub enum ErrorCode {
     BudgetPreempted,
     AgentNotReady,
     Internal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HttpMethod {
+    Get,
+    Head,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +161,102 @@ pub enum CapabilityScope {
     Infer {
         max_tokens_per_turn: u32,
     },
+    Net {
+        allowed_hosts: Vec<String>,
+        allowed_ports: Vec<u16>,
+        allow_http: bool,
+        max_response_bytes: usize,
+    },
+    SemFsWrite {
+        root: PathBuf,
+    },
+    Delegate {
+        max_children: u32,
+        max_child_budget: u64,
+        allow_roles: Vec<AgentRole>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SandboxCapabilities {
+    pub openat2_available: bool,
+    pub bwrap_available: bool,
+    pub bwrap_version: Option<String>,
+    pub seccomp_available: bool,
+    pub seccomp_enforced: bool,
+    pub cgroup_v2_available: bool,
+    pub cgroup_v2_enforced: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupFileEntry {
+    pub name: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupManifest {
+    pub aether_version: String,
+    pub schema_version: i32,
+    pub created_at_ms: i64,
+    pub target_dir: PathBuf,
+    pub files: Vec<BackupFileEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditCheckpointRecord {
+    pub checkpoint_id: i64,
+    pub created_at_ms: i64,
+    pub last_seq: i64,
+    pub tip_hash: String,
+    pub anchor_alg: String,
+    pub anchor_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthReport {
+    pub healthy: bool,
+    pub version: String,
+    pub uptime_ms: u64,
+    pub state_db_ok: bool,
+    pub audit_db_ok: bool,
+    pub semfs_db_ok: bool,
+    pub clock_rollback_detected: bool,
+    pub inference_circuit_open: bool,
+    pub sandbox: SandboxCapabilities,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LatencyStats {
+    pub count: u64,
+    pub sum_ms: u64,
+    pub max_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MetricsSnapshot {
+    pub uptime_ms: u64,
+    pub agent_count: u64,
+    pub active_agent_count: u64,
+    pub syscalls_total: u64,
+    pub syscall_errors_total: u64,
+    pub active_connections: u64,
+    pub active_turns: u64,
+    pub turns_completed: u64,
+    pub turns_preempted: u64,
+    pub turns_cancelled: u64,
+    pub tools_executed: u64,
+    pub sandbox_denials: u64,
+    pub net_requests_total: u64,
+    pub net_denials_total: u64,
+    pub delegations_total: u64,
+    pub inference_retries_total: u64,
+    pub inference_latency: LatencyStats,
+    pub exec_latency: LatencyStats,
+    pub state_db_bytes: u64,
+    pub audit_db_bytes: u64,
+    pub semfs_db_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -192,6 +309,8 @@ pub struct VcmInspectInfo {
     pub zone1_tokens: u32,
     pub zone2_tokens: u32,
     pub evicted_count: u64,
+    #[serde(default = "default_chars_per_token_milli")]
+    pub chars_per_token_milli: u32,
     pub resident_pages: Vec<VcmPageInfo>,
     pub evicted_pages: Vec<VcmPageInfo>,
 }
@@ -243,6 +362,8 @@ pub struct DaemonStatus {
     pub provider: String,
     pub uptime_ms: u64,
     pub agent_count: u64,
+    #[serde(default)]
+    pub sandbox: SandboxCapabilities,
 }
 
 #[cfg(test)]
@@ -269,6 +390,20 @@ mod tests {
             },
             CapabilityScope::Infer {
                 max_tokens_per_turn: 512,
+            },
+            CapabilityScope::Net {
+                allowed_hosts: vec!["api.example.com".into()],
+                allowed_ports: vec![443],
+                allow_http: false,
+                max_response_bytes: 65_536,
+            },
+            CapabilityScope::SemFsWrite {
+                root: PathBuf::from("/tmp/ws"),
+            },
+            CapabilityScope::Delegate {
+                max_children: 2,
+                max_child_budget: 500,
+                allow_roles: vec![AgentRole::Goldfish],
             },
         ];
 
@@ -327,5 +462,136 @@ mod tests {
         let back_ev: KernelEvent =
             serde_json::from_str(&serde_json::to_string(&event).unwrap()).unwrap();
         assert_eq!(event, back_ev);
+    }
+
+    #[test]
+    fn roundtrip_v1_structs_and_legacy_defaults() {
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert!(is_supported_protocol_version(1));
+        assert!(is_supported_protocol_version(2));
+        assert!(!is_supported_protocol_version(0));
+        assert!(!is_supported_protocol_version(3));
+
+        // Legacy v0.1 DaemonStatus without `sandbox` defaults cleanly.
+        let legacy_status = r#"{
+            "version": "0.1.0",
+            "pid": 42,
+            "provider": "deterministic",
+            "uptime_ms": 100,
+            "agent_count": 1
+        }"#;
+        let status: DaemonStatus = serde_json::from_str(legacy_status).unwrap();
+        assert_eq!(status.sandbox, SandboxCapabilities::default());
+
+        // Legacy v0.1 VcmInspectInfo without `chars_per_token_milli` defaults to 4000.
+        let legacy_vcm = serde_json::json!({
+            "agent_id": AgentId::new(),
+            "max_context_tokens": 4096,
+            "effective_limit": 3072,
+            "current_turn": 1,
+            "zone0_tokens": 10,
+            "zone1_tokens": 20,
+            "zone2_tokens": 0,
+            "evicted_count": 0,
+            "resident_pages": [],
+            "evicted_pages": []
+        });
+        let vcm: VcmInspectInfo = serde_json::from_value(legacy_vcm).unwrap();
+        assert_eq!(vcm.chars_per_token_milli, 4000);
+
+        let health = HealthReport {
+            healthy: true,
+            version: "1.0.0".into(),
+            uptime_ms: 500,
+            state_db_ok: true,
+            audit_db_ok: true,
+            semfs_db_ok: true,
+            clock_rollback_detected: false,
+            inference_circuit_open: false,
+            sandbox: SandboxCapabilities {
+                openat2_available: true,
+                bwrap_available: true,
+                bwrap_version: Some("0.13.1".into()),
+                seccomp_available: true,
+                seccomp_enforced: true,
+                cgroup_v2_available: true,
+                cgroup_v2_enforced: true,
+            },
+        };
+        assert_eq!(
+            health,
+            serde_json::from_str(&serde_json::to_string(&health).unwrap()).unwrap()
+        );
+
+        let metrics = MetricsSnapshot {
+            uptime_ms: 500,
+            agent_count: 2,
+            active_agent_count: 1,
+            syscalls_total: 10,
+            syscall_errors_total: 1,
+            active_connections: 1,
+            active_turns: 0,
+            turns_completed: 3,
+            turns_preempted: 0,
+            turns_cancelled: 0,
+            tools_executed: 2,
+            sandbox_denials: 1,
+            net_requests_total: 1,
+            net_denials_total: 0,
+            delegations_total: 1,
+            inference_retries_total: 0,
+            inference_latency: LatencyStats {
+                count: 3,
+                sum_ms: 120,
+                max_ms: 60,
+            },
+            exec_latency: LatencyStats::default(),
+            state_db_bytes: 4096,
+            audit_db_bytes: 8192,
+            semfs_db_bytes: 4096,
+        };
+        assert_eq!(
+            metrics,
+            serde_json::from_str(&serde_json::to_string(&metrics).unwrap()).unwrap()
+        );
+
+        let manifest = BackupManifest {
+            aether_version: "1.0.0".into(),
+            schema_version: 1,
+            created_at_ms: 123456,
+            target_dir: PathBuf::from("/tmp/backup"),
+            files: vec![BackupFileEntry {
+                name: "state.db".into(),
+                bytes: 4096,
+                sha256: "abc".into(),
+            }],
+        };
+        assert_eq!(
+            manifest,
+            serde_json::from_str(&serde_json::to_string(&manifest).unwrap()).unwrap()
+        );
+
+        let cp = AuditCheckpointRecord {
+            checkpoint_id: 1,
+            created_at_ms: 123456,
+            last_seq: 9,
+            tip_hash: "deadbeef".into(),
+            anchor_alg: "sha256".into(),
+            anchor_hex: "cafebabe".into(),
+        };
+        assert_eq!(
+            cp,
+            serde_json::from_str(&serde_json::to_string(&cp).unwrap()).unwrap()
+        );
+
+        assert_eq!(serde_json::to_string(&HttpMethod::Get).unwrap(), "\"Get\"");
+        assert_eq!(
+            serde_json::to_string(&HttpMethod::Head).unwrap(),
+            "\"Head\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ErrorCode::UnsupportedProtocolVersion).unwrap(),
+            "\"UnsupportedProtocolVersion\""
+        );
     }
 }

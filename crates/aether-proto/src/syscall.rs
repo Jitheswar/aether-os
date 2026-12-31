@@ -1,7 +1,8 @@
 use crate::types::{
-    AgentId, AgentInfo, AgentRole, AskOutcome, AuditEntryView, AuditVerifyResult, CapId,
-    CapabilityRecord, CapabilityScope, DaemonStatus, ErrorCode, KernelEvent, PageId, SemFsHit,
-    VcmInspectInfo, VcmPageInfo,
+    default_legacy_protocol_version, is_supported_protocol_version, AgentId, AgentInfo, AgentRole,
+    AskOutcome, AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupManifest, CapId,
+    CapabilityRecord, CapabilityScope, DaemonStatus, ErrorCode, HealthReport, HttpMethod,
+    KernelEvent, MetricsSnapshot, PageId, SemFsHit, VcmInspectInfo, VcmPageInfo, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -9,14 +10,91 @@ use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RequestEnvelope {
+    #[serde(default = "default_legacy_protocol_version")]
+    pub protocol_version: u16,
     pub request_id: Uuid,
     pub syscall: SyscallRequest,
 }
 
+impl RequestEnvelope {
+    pub fn new(syscall: SyscallRequest) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: Uuid::new_v4(),
+            syscall,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResponseEnvelope {
+    #[serde(default = "default_legacy_protocol_version")]
+    pub protocol_version: u16,
     pub request_id: Uuid,
     pub result: SyscallResponse,
+}
+
+impl ResponseEnvelope {
+    pub fn new(request_id: Uuid, result: SyscallResponse) -> Self {
+        Self {
+            protocol_version: PROTOCOL_VERSION,
+            request_id,
+            result,
+        }
+    }
+
+    pub fn ok(request_id: Uuid, payload: ResponsePayload) -> Self {
+        Self::new(request_id, SyscallResponse::Ok(payload))
+    }
+
+    pub fn err(request_id: Uuid, code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::new(
+            request_id,
+            SyscallResponse::Err(ProtocolError {
+                code,
+                message: message.into(),
+            }),
+        )
+    }
+}
+
+/// Two-phase server decode header so unknown future syscalls still return UnsupportedProtocolVersion.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RawRequestHeader {
+    #[serde(default = "default_legacy_protocol_version")]
+    pub protocol_version: u16,
+    pub request_id: Uuid,
+    pub syscall: serde_json::Value,
+}
+
+impl RawRequestHeader {
+    pub fn check_version(&self) -> Result<u16, ProtocolError> {
+        if is_supported_protocol_version(self.protocol_version) {
+            Ok(self.protocol_version)
+        } else {
+            Err(ProtocolError {
+                code: ErrorCode::UnsupportedProtocolVersion,
+                message: format!(
+                    "unsupported protocol version {} (supported: 1..={PROTOCOL_VERSION})",
+                    self.protocol_version
+                ),
+            })
+        }
+    }
+
+    pub fn into_request_envelope(self) -> Result<RequestEnvelope, ProtocolError> {
+        let protocol_version = self.check_version()?;
+        let syscall: SyscallRequest =
+            serde_json::from_value(self.syscall).map_err(|e| ProtocolError {
+                code: ErrorCode::InvalidRequest,
+                message: format!("invalid syscall payload: {e}"),
+            })?;
+        Ok(RequestEnvelope {
+            protocol_version,
+            request_id: self.request_id,
+            syscall,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,11 +198,49 @@ pub enum SyscallRequest {
     SubscribeEvents {
         after_seq: u64,
         limit: Option<usize>,
+        #[serde(default)]
+        wait_ms: Option<u64>,
     },
     AuditTail {
         limit: Option<usize>,
     },
     AuditVerify,
+    AuditVerifyTip {
+        expected_seq: i64,
+        expected_hash: String,
+    },
+    HttpFetch {
+        agent_id: AgentId,
+        cap_id: CapId,
+        method: HttpMethod,
+        url: String,
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        timeout_ms: Option<u64>,
+    },
+    DelegateGoldfish {
+        parent_agent_id: AgentId,
+        cap_id: Option<CapId>,
+        name: Option<String>,
+        system_prompt: String,
+        prompt: String,
+        token_budget: u64,
+        max_steps: Option<u32>,
+        path_bounds: Option<Vec<PathBuf>>,
+        recall_query: Option<String>,
+        recall_k: Option<usize>,
+        ttl_secs: Option<u64>,
+    },
+    DaemonHealth,
+    DaemonMetrics,
+    DaemonBackup {
+        target_dir: PathBuf,
+    },
+    AuditCheckpoint,
+    AuditExport {
+        after_seq: Option<i64>,
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -192,6 +308,32 @@ pub enum ResponsePayload {
     },
     AuditEntries(Vec<AuditEntryView>),
     AuditVerified(AuditVerifyResult),
+    HttpFetchResult {
+        status: u16,
+        final_url: String,
+        headers: Vec<(String, String)>,
+        body_utf8: String,
+        bytes: usize,
+        truncated: bool,
+    },
+    DelegatedGoldfishResult {
+        child_agent_id: AgentId,
+        outcome: AskOutcome,
+        answer: Option<String>,
+        steps_taken: u32,
+        tokens_used: u64,
+        budget_refunded: u64,
+    },
+    Health(HealthReport),
+    Metrics(MetricsSnapshot),
+    BackupCompleted(BackupManifest),
+    AuditCheckpointed(AuditCheckpointRecord),
+    AuditExported {
+        jsonl: String,
+        count: u64,
+        last_seq: Option<i64>,
+        truncated: bool,
+    },
 }
 
 #[cfg(test)]
@@ -286,27 +428,62 @@ mod tests {
             SyscallRequest::SubscribeEvents {
                 after_seq: 0,
                 limit: Some(10),
+                wait_ms: Some(500),
             },
             SyscallRequest::AuditTail { limit: Some(10) },
             SyscallRequest::AuditVerify,
+            SyscallRequest::AuditVerifyTip {
+                expected_seq: 4,
+                expected_hash: "deadbeef".into(),
+            },
+            SyscallRequest::HttpFetch {
+                agent_id: aid,
+                cap_id: cid,
+                method: HttpMethod::Get,
+                url: "https://example.com/data".into(),
+                headers: vec![("Accept".into(), "application/json".into())],
+                timeout_ms: Some(5000),
+            },
+            SyscallRequest::DelegateGoldfish {
+                parent_agent_id: aid,
+                cap_id: Some(cid),
+                name: Some("reviewer".into()),
+                system_prompt: "review".into(),
+                prompt: "check".into(),
+                token_budget: 200,
+                max_steps: Some(4),
+                path_bounds: Some(vec![PathBuf::from("/tmp/ws")]),
+                recall_query: Some("notes".into()),
+                recall_k: Some(3),
+                ttl_secs: Some(60),
+            },
+            SyscallRequest::DaemonHealth,
+            SyscallRequest::DaemonMetrics,
+            SyscallRequest::DaemonBackup {
+                target_dir: PathBuf::from("/tmp/backup"),
+            },
+            SyscallRequest::AuditCheckpoint,
+            SyscallRequest::AuditExport {
+                after_seq: Some(0),
+                limit: Some(100),
+            },
         ];
 
         for syscall in requests {
-            let env = RequestEnvelope {
-                request_id: Uuid::new_v4(),
-                syscall,
-            };
+            let env = RequestEnvelope::new(syscall);
             let json = serde_json::to_string(&env).unwrap();
             let back: RequestEnvelope = serde_json::from_str(&json).unwrap();
             assert_eq!(env, back);
+            assert_eq!(back.protocol_version, PROTOCOL_VERSION);
         }
     }
 
     #[test]
     fn roundtrip_response_envelope() {
-        let env = ResponseEnvelope {
-            request_id: Uuid::new_v4(),
-            result: SyscallResponse::Ok(ResponsePayload::VcmFaultedIn {
+        let req_id = Uuid::new_v4();
+        let env = ResponseEnvelope::ok(
+            req_id,
+            ResponsePayload::VcmFaultedIn {
                 page: VcmPageInfo {
                     page_id: PageId::new(),
                     zone: VcmZone::EphemeralRecall,
@@ -318,19 +495,18 @@ mod tests {
                     evicted: false,
                     content_preview: "preview".into(),
                 },
-            }),
-        };
+            },
+        );
+        assert_eq!(env.protocol_version, PROTOCOL_VERSION);
         let back: ResponseEnvelope =
             serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
         assert_eq!(env, back);
 
-        let err = ResponseEnvelope {
-            request_id: Uuid::new_v4(),
-            result: SyscallResponse::Err(ProtocolError {
-                code: ErrorCode::AttenuationViolation,
-                message: "goldfish cannot hold FsWrite".into(),
-            }),
-        };
+        let err = ResponseEnvelope::err(
+            Uuid::new_v4(),
+            ErrorCode::AttenuationViolation,
+            "goldfish cannot hold FsWrite",
+        );
         let back_err: ResponseEnvelope =
             serde_json::from_str(&serde_json::to_string(&err).unwrap()).unwrap();
         assert_eq!(err, back_err);
@@ -353,5 +529,162 @@ mod tests {
         let back_ok: ResponsePayload =
             serde_json::from_str(&serde_json::to_string(&ok).unwrap()).unwrap();
         assert_eq!(ok, back_ok);
+    }
+
+    #[test]
+    fn roundtrip_v1_response_payloads() {
+        let payloads = vec![
+            ResponsePayload::HttpFetchResult {
+                status: 200,
+                final_url: "https://example.com/".into(),
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body_utf8: "ok".into(),
+                bytes: 2,
+                truncated: false,
+            },
+            ResponsePayload::DelegatedGoldfishResult {
+                child_agent_id: AgentId::new(),
+                outcome: AskOutcome::Completed,
+                answer: Some("done".into()),
+                steps_taken: 2,
+                tokens_used: 40,
+                budget_refunded: 60,
+            },
+            ResponsePayload::Health(HealthReport {
+                healthy: true,
+                version: "1.0.0".into(),
+                uptime_ms: 10,
+                state_db_ok: true,
+                audit_db_ok: true,
+                semfs_db_ok: true,
+                clock_rollback_detected: false,
+                inference_circuit_open: false,
+                sandbox: crate::types::SandboxCapabilities::default(),
+            }),
+            ResponsePayload::Metrics(MetricsSnapshot {
+                uptime_ms: 10,
+                agent_count: 0,
+                active_agent_count: 0,
+                syscalls_total: 0,
+                syscall_errors_total: 0,
+                active_connections: 0,
+                active_turns: 0,
+                turns_completed: 0,
+                turns_preempted: 0,
+                turns_cancelled: 0,
+                tools_executed: 0,
+                sandbox_denials: 0,
+                net_requests_total: 0,
+                net_denials_total: 0,
+                delegations_total: 0,
+                inference_retries_total: 0,
+                inference_latency: crate::types::LatencyStats::default(),
+                exec_latency: crate::types::LatencyStats::default(),
+                state_db_bytes: 0,
+                audit_db_bytes: 0,
+                semfs_db_bytes: 0,
+            }),
+            ResponsePayload::BackupCompleted(BackupManifest {
+                aether_version: "1.0.0".into(),
+                schema_version: 1,
+                created_at_ms: 1,
+                target_dir: PathBuf::from("/tmp/b"),
+                files: vec![],
+            }),
+            ResponsePayload::AuditCheckpointed(AuditCheckpointRecord {
+                checkpoint_id: 1,
+                created_at_ms: 1,
+                last_seq: 1,
+                tip_hash: "aa".into(),
+                anchor_alg: "sha256".into(),
+                anchor_hex: "bb".into(),
+            }),
+            ResponsePayload::AuditExported {
+                jsonl: "{\"seq\":1}\n".into(),
+                count: 1,
+                last_seq: Some(1),
+                truncated: false,
+            },
+        ];
+
+        for payload in payloads {
+            let env = ResponseEnvelope::ok(Uuid::new_v4(), payload);
+            let back: ResponseEnvelope =
+                serde_json::from_str(&serde_json::to_string(&env).unwrap()).unwrap();
+            assert_eq!(env, back);
+        }
+    }
+
+    #[test]
+    fn legacy_v1_envelopes_and_two_phase_version_check() {
+        let req_id = Uuid::new_v4();
+
+        // v0.1 request omitting protocol_version and wait_ms defaults cleanly to version 1.
+        let legacy_req = serde_json::json!({
+            "request_id": req_id,
+            "syscall": { "SubscribeEvents": { "after_seq": 3, "limit": 5 } }
+        });
+        let header: RawRequestHeader = serde_json::from_value(legacy_req.clone()).unwrap();
+        assert_eq!(header.protocol_version, 1);
+        let env = header.into_request_envelope().unwrap();
+        assert_eq!(env.protocol_version, 1);
+        assert_eq!(
+            env.syscall,
+            SyscallRequest::SubscribeEvents {
+                after_seq: 3,
+                limit: Some(5),
+                wait_ms: None,
+            }
+        );
+
+        let direct: RequestEnvelope = serde_json::from_value(legacy_req).unwrap();
+        assert_eq!(direct.protocol_version, 1);
+
+        // v0.1 unit AuditVerify and response omitting protocol_version remain compatible.
+        let legacy_verify = serde_json::json!({
+            "request_id": req_id,
+            "syscall": "AuditVerify"
+        });
+        let verify_env: RequestEnvelope = serde_json::from_value(legacy_verify).unwrap();
+        assert_eq!(verify_env.protocol_version, 1);
+        assert_eq!(verify_env.syscall, SyscallRequest::AuditVerify);
+
+        let legacy_resp = serde_json::json!({
+            "request_id": req_id,
+            "result": { "Ok": "Ack" }
+        });
+        let resp_env: ResponseEnvelope = serde_json::from_value(legacy_resp).unwrap();
+        assert_eq!(resp_env.protocol_version, 1);
+        assert_eq!(resp_env.result, SyscallResponse::Ok(ResponsePayload::Ack));
+
+        // Unknown future syscall with version 99 fails with UnsupportedProtocolVersion before decode.
+        let future_req = serde_json::json!({
+            "protocol_version": 99,
+            "request_id": req_id,
+            "syscall": { "FutureSyscallV99": { "foo": "bar" } }
+        });
+        let future_header: RawRequestHeader = serde_json::from_value(future_req).unwrap();
+        let err = future_header.into_request_envelope().unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedProtocolVersion);
+
+        // Version 0 also fails with UnsupportedProtocolVersion.
+        let zero_req = serde_json::json!({
+            "protocol_version": 0,
+            "request_id": req_id,
+            "syscall": "Ping"
+        });
+        let zero_header: RawRequestHeader = serde_json::from_value(zero_req).unwrap();
+        let err = zero_header.into_request_envelope().unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnsupportedProtocolVersion);
+
+        // Supported version with unknown syscall returns InvalidRequest.
+        let bad_syscall = serde_json::json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": req_id,
+            "syscall": { "NoSuchSyscall": {} }
+        });
+        let bad_header: RawRequestHeader = serde_json::from_value(bad_syscall).unwrap();
+        let err = bad_header.into_request_envelope().unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
     }
 }
