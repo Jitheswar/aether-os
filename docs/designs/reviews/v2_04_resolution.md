@@ -1,0 +1,21 @@
+# AetherOS v2.0 Spec Review Resolution Ledger (`v2_04`)
+
+*   **Date:** 2026-12-31
+*   **Resolved Spec:** [aether-os-v2.md](../aether-os-v2.md)
+*   **Inputs:** [v2_01_zoom_out.md](./v2_01_zoom_out.md), [v2_02_critic_comprehension.md](./v2_02_critic_comprehension.md), [v2_03_readiness.md](./v2_03_readiness.md)
+
+| Finding | Decision | Resolution Applied in `aether-os-v2.md` |
+| :--- | :--- | :--- |
+| `SwarmManager` RAM duplication (~10.5 GiB) | **Accept** | `state.db` (`swarm_posts` + `idx_swarm_posts_swarm_seq`) is the single source of truth for post reads; `SwarmManager` stores only active swarm metadata, active member sets, `post_count`/`next_seq`, and `Arc<Notify>`. |
+| `TurnGate` aging formula & `u8` overflow | **Accept** | Per-waiter `skipped: u64` incremented when another waiter dispatches ahead; once `skipped >= AGING_THRESHOLD` (`4`), effective priority promotes to `256` (`u16` comparison, FIFO tie-break by `seq`). Matches CUJ 13 mathematically. |
+| `TurnGate` `WaiterGuard::drop` race & `Arc<Mutex>` | **Accept** | `Arc<Mutex<TurnGateState>>` (poison-safe); `granted: Arc<AtomicBool>` per waiter. `WaiterGuard::drop` removes queued waiter by `seq`, or if already popped checks `granted` before calling `release_locked()`. `close()` sets `granted = false` and sends `Err`. |
+| `DelegateSwarm` drop-unsafe `JoinSet` cleanup | **Accept** | Detached `tokio::spawn` supervisor task owns `JoinSet` + cancellation token; dropping RPC future cancels token while supervisor aborts/drains all tasks, then runs best-effort per-child cleanup (skipping refund for terminated parent). |
+| `DelegateSwarm` `initial_scopes` starvation bug | **Accept** | Spawn workers with `initial_scopes: Vec::new()` so `attenuate_goldfish_readonly` grants `Infer`/`FsRead`/`SemFsQuery`/read-only `Net`; separately derive and attach `BoardAccess` cap. |
+| `DelegateSwarm` `workers_can_read` & `board_cap_token` | **Accept** | Added `#[serde(default)] workers_can_read: bool` (default `false` -> write-only independent Goldfish workers); include `board_cap_token` in shared cancellation; collect-all partial failure semantics; no auto-posting (workers call `board_post` tool). |
+| `DaemonLock` / private helper reuse | **Accept** | Reuse `InstanceLock::acquire(state_dir.join("aetherd.lock"))`, `pub(crate) ensure_dir_0700(path, euid)`, `read_private_file_0600`, `verify_quick_check`, `pub(crate) verify_chain_sync`, `AuditActor::verify_external_file`. |
+| `SwarmJoin` / `SwarmLeave` / `SwarmClose` caller auth | **Accept** | Explicitly operator-UID (`SO_PEERCRED`) UDS syscalls (with `SwarmClose { agent_id: Some(id) }` verifying coordinator). `SwarmCreate` + coordinator `BoardAccess` commit in one SQLite tx. `SwarmJoin` upserts inactive rows. |
+| `BoardAccess` Goldfish attenuation | **Accept** | `is_goldfish_allowed_scope` allows `BoardAccess`; `attenuate_goldfish_readonly` omits `BoardAccess` by default so unrelated `DelegateGoldfish` spawns never inherit board access silently. |
+| Elephant-to-Elephant `Delegate` & v1.0 tests | **Accept** | Keep operator `SpawnAgent` compatibility (no `Delegate` cap required on operator spawn), enforce `MAX_DELEGATION_DEPTH = 4` + cycle-safe traversal in `Scheduler::check_spawn_eligibility`, and allow `Elephant` in `Delegate.allow_roles` (`max_children <= 32`) for capability attenuation. |
+| Backup TOCTOU, FIFO hang, extra files, multi-DB swap | **Accept** | `openat` + `O_NOFOLLOW | O_NONBLOCK` + `fstat(S_ISREG)`, reject unexpected extra files (incl. `-wal`/`-shm`/`-journal`), reject 0-byte DBs, verify `manifest.schema_version == state.db user_version`, verify via `/proc/self/fd/<fd>` (`mode=ro&immutable=1`) or private staged temp copies, stage & `fsync` all 3 `.tmp` files before `restore.in_progress` marker + reversible `.bak` rename, reject `backup_dir == state_dir`. |
+| HTTP mutations headers/retries/redirects/redaction | **Accept** | Case-insensitive strip of `host`, `content-length`, `transfer-encoding`, and hop-by-hop headers; `Policy::none()`, zero retries on mutating methods, reject ALL `3xx` on mutating methods with `SandboxDenied`, `256 KiB` UTF-8 byte cap, `Some("")` normalized on `GET`/`HEAD`, audit body SHA-256 only. |
+| Complete DTO definitions, error codes, CLI flags, exhaustive match sites | **Accept** | Fully specified in updated `aether-os-v2.md`. |
