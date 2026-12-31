@@ -1,0 +1,867 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use aether_kernel::infer::ToolCallRequest;
+use aether_kernel::vcm::{ContextSwapStore, VcmPage};
+use aether_kernel::{KernelError, KillAgentResult, PreparedSpawn};
+use aether_proto::{
+    AgentId, AgentInfo, AgentRole, AgentState, CapId, CapabilityRecord, CapabilityScope,
+    MessageRole, PageId, VcmZone,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use uuid::Uuid;
+
+use crate::{enforce_sqlite_sidecar_0600, open_sqlite_0600};
+
+const STATE_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS agents (
+    agent_id           TEXT PRIMARY KEY,
+    name               TEXT NOT NULL,
+    role               TEXT NOT NULL CHECK(role IN ('Elephant', 'Goldfish')),
+    parent_id          TEXT REFERENCES agents(agent_id),
+    state              TEXT NOT NULL CHECK(state IN ('Ready','Inferring','WaitingTool','Paused','Preempted','Interrupted','Terminated')),
+    priority           INTEGER NOT NULL,
+    token_budget_total INTEGER NOT NULL,
+    token_budget_used  INTEGER NOT NULL,
+    max_context_tokens INTEGER NOT NULL,
+    current_turn       INTEGER NOT NULL DEFAULT 0,
+    created_at_ms      INTEGER NOT NULL,
+    updated_at_ms      INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS capabilities (
+    cap_id         TEXT PRIMARY KEY,
+    owner_agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+    parent_cap_id  TEXT REFERENCES capabilities(cap_id),
+    scope_json     TEXT NOT NULL,
+    expires_at_ms  INTEGER NOT NULL,
+    revoked        INTEGER NOT NULL DEFAULT 0,
+    created_at_ms  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vcm_pages (
+    page_id            TEXT PRIMARY KEY,
+    agent_id           TEXT NOT NULL REFERENCES agents(agent_id),
+    zone               TEXT NOT NULL CHECK(zone IN ('PinnedSystem', 'AppendOnlyHistory')),
+    seq                INTEGER NOT NULL,
+    role               TEXT NOT NULL CHECK(role IN ('System', 'User', 'Assistant', 'Tool')),
+    content            TEXT NOT NULL,
+    tool_calls_json    TEXT,
+    tool_call_id       TEXT,
+    tool_group_id      TEXT,
+    token_count        INTEGER NOT NULL,
+    priority           INTEGER NOT NULL,
+    last_accessed_turn INTEGER NOT NULL,
+    evicted            INTEGER NOT NULL DEFAULT 0,
+    created_at_ms      INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_vcm_pages_agent_zone_seq
+    ON vcm_pages(agent_id, zone, seq);
+";
+
+fn role_to_str(role: AgentRole) -> &'static str {
+    match role {
+        AgentRole::Elephant => "Elephant",
+        AgentRole::Goldfish => "Goldfish",
+    }
+}
+
+fn str_to_role(s: &str) -> Result<AgentRole, KernelError> {
+    match s {
+        "Elephant" => Ok(AgentRole::Elephant),
+        "Goldfish" => Ok(AgentRole::Goldfish),
+        other => Err(KernelError::Storage(format!("invalid agent role: {other}"))),
+    }
+}
+
+fn state_to_str(state: AgentState) -> &'static str {
+    match state {
+        AgentState::Ready => "Ready",
+        AgentState::Inferring => "Inferring",
+        AgentState::WaitingTool => "WaitingTool",
+        AgentState::Paused => "Paused",
+        AgentState::Preempted => "Preempted",
+        AgentState::Interrupted => "Interrupted",
+        AgentState::Terminated => "Terminated",
+    }
+}
+
+fn str_to_state(s: &str) -> Result<AgentState, KernelError> {
+    match s {
+        "Ready" => Ok(AgentState::Ready),
+        "Inferring" => Ok(AgentState::Inferring),
+        "WaitingTool" => Ok(AgentState::WaitingTool),
+        "Paused" => Ok(AgentState::Paused),
+        "Preempted" => Ok(AgentState::Preempted),
+        "Interrupted" => Ok(AgentState::Interrupted),
+        "Terminated" => Ok(AgentState::Terminated),
+        other => Err(KernelError::Storage(format!(
+            "invalid agent state: {other}"
+        ))),
+    }
+}
+
+fn zone_to_str(zone: VcmZone) -> Result<&'static str, KernelError> {
+    match zone {
+        VcmZone::PinnedSystem => Ok("PinnedSystem"),
+        VcmZone::AppendOnlyHistory => Ok("AppendOnlyHistory"),
+        VcmZone::EphemeralRecall => Err(KernelError::InvalidInput(
+            "Zone 2 EphemeralRecall pages must never be persisted".to_string(),
+        )),
+    }
+}
+
+fn str_to_zone(s: &str) -> Result<VcmZone, KernelError> {
+    match s {
+        "PinnedSystem" => Ok(VcmZone::PinnedSystem),
+        "AppendOnlyHistory" => Ok(VcmZone::AppendOnlyHistory),
+        other => Err(KernelError::Storage(format!("invalid vcm zone: {other}"))),
+    }
+}
+
+fn msg_role_to_str(role: MessageRole) -> &'static str {
+    match role {
+        MessageRole::System => "System",
+        MessageRole::User => "User",
+        MessageRole::Assistant => "Assistant",
+        MessageRole::Tool => "Tool",
+    }
+}
+
+fn str_to_msg_role(s: &str) -> Result<MessageRole, KernelError> {
+    match s {
+        "System" => Ok(MessageRole::System),
+        "User" => Ok(MessageRole::User),
+        "Assistant" => Ok(MessageRole::Assistant),
+        "Tool" => Ok(MessageRole::Tool),
+        other => Err(KernelError::Storage(format!(
+            "invalid message role: {other}"
+        ))),
+    }
+}
+
+fn parse_uuid(s: &str, label: &str) -> Result<Uuid, KernelError> {
+    Uuid::parse_str(s).map_err(|e| KernelError::Storage(format!("invalid {label} uuid '{s}': {e}")))
+}
+
+fn db_err(e: rusqlite::Error) -> KernelError {
+    KernelError::Storage(format!("state.db error: {e}"))
+}
+
+fn insert_agent_row(conn: &Connection, agent: &AgentInfo) -> Result<(), KernelError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO agents (
+            agent_id, name, role, parent_id, state, priority,
+            token_budget_total, token_budget_used, max_context_tokens,
+            current_turn, created_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        params![
+            agent.agent_id.to_string(),
+            agent.name,
+            role_to_str(agent.role),
+            agent.parent_id.map(|id| id.to_string()),
+            state_to_str(agent.state),
+            agent.priority,
+            agent.token_budget_total as i64,
+            agent.token_budget_used as i64,
+            agent.max_context_tokens,
+            agent.current_turn as i64,
+            agent.created_at_ms,
+            agent.updated_at_ms,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn insert_cap_row(conn: &Connection, cap: &CapabilityRecord) -> Result<(), KernelError> {
+    let scope_json = serde_json::to_string(&cap.scope)
+        .map_err(|e| KernelError::Storage(format!("serialize capability scope: {e}")))?;
+    conn.execute(
+        "INSERT OR REPLACE INTO capabilities (
+            cap_id, owner_agent_id, parent_cap_id, scope_json,
+            expires_at_ms, revoked, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            cap.cap_id.to_string(),
+            cap.owner_agent_id.to_string(),
+            cap.parent_cap_id.map(|id| id.to_string()),
+            scope_json,
+            cap.expires_at_ms,
+            i32::from(cap.revoked),
+            cap.created_at_ms,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn insert_page_row(conn: &Connection, page: &VcmPage) -> Result<(), KernelError> {
+    let zone = zone_to_str(page.zone)?;
+    let tool_calls_json = match &page.tool_calls {
+        Some(calls) => Some(
+            serde_json::to_string(calls)
+                .map_err(|e| KernelError::Storage(format!("serialize tool_calls: {e}")))?,
+        ),
+        None => None,
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO vcm_pages (
+            page_id, agent_id, zone, seq, role, content,
+            tool_calls_json, tool_call_id, tool_group_id,
+            token_count, priority, last_accessed_turn, evicted, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            page.page_id.to_string(),
+            page.agent_id.to_string(),
+            zone,
+            page.seq as i64,
+            msg_role_to_str(page.role),
+            page.content,
+            tool_calls_json,
+            page.tool_call_id,
+            page.tool_group_id.map(|id| id.to_string()),
+            page.token_count,
+            page.priority,
+            page.last_accessed_turn as i64,
+            i32::from(page.evicted),
+            page.created_at_ms,
+        ],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn row_to_page(row: &rusqlite::Row<'_>) -> Result<VcmPage, KernelError> {
+    let page_id_s: String = row.get(0).map_err(db_err)?;
+    let agent_id_s: String = row.get(1).map_err(db_err)?;
+    let zone_s: String = row.get(2).map_err(db_err)?;
+    let seq: i64 = row.get(3).map_err(db_err)?;
+    let role_s: String = row.get(4).map_err(db_err)?;
+    let content: String = row.get(5).map_err(db_err)?;
+    let tool_calls_json: Option<String> = row.get(6).map_err(db_err)?;
+    let tool_call_id: Option<String> = row.get(7).map_err(db_err)?;
+    let tool_group_id_s: Option<String> = row.get(8).map_err(db_err)?;
+    let token_count: u32 = row.get(9).map_err(db_err)?;
+    let priority: u8 = row.get(10).map_err(db_err)?;
+    let last_accessed_turn: i64 = row.get(11).map_err(db_err)?;
+    let evicted_i: i32 = row.get(12).map_err(db_err)?;
+    let created_at_ms: i64 = row.get(13).map_err(db_err)?;
+
+    let tool_calls: Option<Vec<ToolCallRequest>> = match tool_calls_json {
+        Some(json) => Some(
+            serde_json::from_str(&json)
+                .map_err(|e| KernelError::Storage(format!("parse tool_calls_json: {e}")))?,
+        ),
+        None => None,
+    };
+    let tool_group_id = match tool_group_id_s {
+        Some(s) => Some(parse_uuid(&s, "tool_group_id")?),
+        None => None,
+    };
+
+    Ok(VcmPage {
+        page_id: PageId(parse_uuid(&page_id_s, "page_id")?),
+        agent_id: AgentId(parse_uuid(&agent_id_s, "agent_id")?),
+        zone: str_to_zone(&zone_s)?,
+        seq: seq.max(0) as u64,
+        role: str_to_msg_role(&role_s)?,
+        content,
+        tool_calls,
+        tool_call_id,
+        tool_group_id,
+        token_count,
+        priority,
+        last_accessed_turn: last_accessed_turn.max(0) as u64,
+        evicted: evicted_i != 0,
+        created_at_ms,
+    })
+}
+
+/// Durable SQLite WAL store (`synchronous = FULL`) for agents, capabilities, and Zone 0/1 VCM pages.
+#[derive(Clone)]
+pub struct StateStore {
+    conn: Arc<Mutex<Connection>>,
+    db_path: PathBuf,
+}
+
+impl StateStore {
+    pub fn open(db_path: impl AsRef<Path>) -> Result<Self, KernelError> {
+        let db_path = db_path.as_ref().to_path_buf();
+        let conn = open_sqlite_0600(&db_path).map_err(db_err)?;
+        conn.execute_batch("PRAGMA synchronous = FULL;")
+            .map_err(db_err)?;
+        conn.execute_batch(STATE_SCHEMA).map_err(db_err)?;
+        enforce_sqlite_sidecar_0600(&db_path);
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            db_path,
+        })
+    }
+
+    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KernelError> {
+        self.conn
+            .lock()
+            .map_err(|_| KernelError::Storage("state.db mutex poisoned".to_string()))
+    }
+
+    fn with_tx<T, F>(&self, f: F) -> Result<T, KernelError>
+    where
+        F: FnOnce(&Connection) -> Result<T, KernelError>,
+    {
+        let conn = self.lock_conn()?;
+        conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
+        let res = f(&conn);
+        match res {
+            Ok(val) => {
+                conn.execute_batch("COMMIT").map_err(db_err)?;
+                enforce_sqlite_sidecar_0600(&self.db_path);
+                Ok(val)
+            }
+            Err(err) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    /// Startup crash recovery: transitions any agent left in `Inferring` or `WaitingTool`
+    /// to `Interrupted` in a single transaction and returns the reconciled `AgentId`s.
+    pub fn reconcile_on_startup(&self, now_ms: i64) -> Result<Vec<AgentId>, KernelError> {
+        self.with_tx(|conn| {
+            let mut stmt = conn
+                .prepare("SELECT agent_id FROM agents WHERE state IN ('Inferring', 'WaitingTool')")
+                .map_err(db_err)?;
+            let ids_raw: Vec<String> = stmt
+                .query_map([], |row| row.get(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            drop(stmt);
+
+            let mut reconciled = Vec::with_capacity(ids_raw.len());
+            for s in ids_raw {
+                reconciled.push(AgentId(parse_uuid(&s, "agent_id")?));
+            }
+            if !reconciled.is_empty() {
+                conn.execute(
+                    "UPDATE agents SET state = 'Interrupted', updated_at_ms = ?1
+                     WHERE state IN ('Inferring', 'WaitingTool')",
+                    params![now_ms],
+                )
+                .map_err(db_err)?;
+            }
+            Ok(reconciled)
+        })
+    }
+
+    /// Atomically persists a validated spawn bundle (optional parent escrow update,
+    /// new agent row, Zone 0 page, and initial capabilities).
+    pub fn persist_spawn(&self, prepared: &PreparedSpawn) -> Result<(), KernelError> {
+        self.with_tx(|conn| {
+            if let Some(parent) = &prepared.updated_parent {
+                conn.execute(
+                    "UPDATE agents SET token_budget_total = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
+                    params![
+                        parent.token_budget_total as i64,
+                        prepared.agent.updated_at_ms,
+                        parent.agent_id.to_string(),
+                    ],
+                )
+                .map_err(db_err)?;
+            }
+            insert_agent_row(conn, &prepared.agent)?;
+            insert_page_row(conn, &prepared.zone0_page)?;
+            for cap in &prepared.capabilities {
+                insert_cap_row(conn, cap)?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn save_agent(&self, agent: &AgentInfo) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        insert_agent_row(&conn, agent)?;
+        enforce_sqlite_sidecar_0600(&self.db_path);
+        Ok(())
+    }
+
+    pub fn update_agent_state(
+        &self,
+        agent_id: AgentId,
+        state: AgentState,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents SET state = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
+            params![state_to_str(state), now_ms, agent_id.to_string()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn update_agent_budget_and_state(
+        &self,
+        agent_id: AgentId,
+        budget_used: u64,
+        state: AgentState,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents SET token_budget_used = ?1, state = ?2, updated_at_ms = ?3 WHERE agent_id = ?4",
+            params![
+                budget_used as i64,
+                state_to_str(state),
+                now_ms,
+                agent_id.to_string()
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn update_agent_turn_budget_and_state(
+        &self,
+        agent_id: AgentId,
+        budget_used: u64,
+        current_turn: u64,
+        state: AgentState,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents SET token_budget_used = ?1, current_turn = ?2, state = ?3, updated_at_ms = ?4 WHERE agent_id = ?5",
+            params![
+                budget_used as i64,
+                current_turn as i64,
+                state_to_str(state),
+                now_ms,
+                agent_id.to_string()
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn save_cap(&self, cap: &CapabilityRecord) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        insert_cap_row(&conn, cap)?;
+        enforce_sqlite_sidecar_0600(&self.db_path);
+        Ok(())
+    }
+
+    pub fn mark_caps_revoked(&self, cap_ids: &[CapId]) -> Result<(), KernelError> {
+        if cap_ids.is_empty() {
+            return Ok(());
+        }
+        self.with_tx(|conn| {
+            let mut stmt = conn
+                .prepare("UPDATE capabilities SET revoked = 1 WHERE cap_id = ?1")
+                .map_err(db_err)?;
+            for cid in cap_ids {
+                stmt.execute(params![cid.to_string()]).map_err(db_err)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically persists a cascading kill (terminated agents, parent refunds, revoked caps).
+    pub fn persist_kill_cascade(
+        &self,
+        kill: &KillAgentResult,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        self.with_tx(|conn| {
+            for aid in &kill.terminated_agents {
+                conn.execute(
+                    "UPDATE agents
+                     SET state = 'Terminated', token_budget_total = token_budget_used, updated_at_ms = ?1
+                     WHERE agent_id = ?2",
+                    params![now_ms, aid.to_string()],
+                )
+                .map_err(db_err)?;
+            }
+            for &(pid, refund) in &kill.parent_refunds {
+                conn.execute(
+                    "UPDATE agents
+                     SET token_budget_total = token_budget_total + ?1, updated_at_ms = ?2
+                     WHERE agent_id = ?3",
+                    params![refund as i64, now_ms, pid.to_string()],
+                )
+                .map_err(db_err)?;
+            }
+            for cid in &kill.revoked_caps {
+                conn.execute(
+                    "UPDATE capabilities SET revoked = 1 WHERE cap_id = ?1",
+                    params![cid.to_string()],
+                )
+                .map_err(db_err)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Atomically marks evicted pages and inserts a newly appended Zone 1 page.
+    pub fn persist_history_append(
+        &self,
+        appended: &VcmPage,
+        evicted: &[VcmPage],
+    ) -> Result<(), KernelError> {
+        self.with_tx(|conn| {
+            for ev in evicted {
+                conn.execute(
+                    "UPDATE vcm_pages SET evicted = 1 WHERE page_id = ?1",
+                    params![ev.page_id.to_string()],
+                )
+                .map_err(db_err)?;
+            }
+            insert_page_row(conn, appended)?;
+            Ok(())
+        })
+    }
+
+    /// Loads all persisted agents, capabilities, and Zone 0/1 VCM pages for kernel restoration.
+    #[allow(clippy::type_complexity)]
+    pub fn load_all(
+        &self,
+    ) -> Result<
+        (
+            Vec<AgentInfo>,
+            Vec<CapabilityRecord>,
+            HashMap<AgentId, Vec<VcmPage>>,
+        ),
+        KernelError,
+    > {
+        let conn = self.lock_conn()?;
+        conn.execute_batch("BEGIN DEFERRED").map_err(db_err)?;
+        let res = (|| {
+            let mut agents = Vec::new();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT agent_id, name, role, parent_id, state, priority,
+                            token_budget_total, token_budget_used, max_context_tokens,
+                            current_turn, created_at_ms, updated_at_ms
+                     FROM agents
+                     ORDER BY created_at_ms ASC, agent_id ASC",
+                )
+                .map_err(db_err)?;
+            let mut rows = stmt.query([]).map_err(db_err)?;
+            while let Some(row) = rows.next().map_err(db_err)? {
+                let aid_s: String = row.get(0).map_err(db_err)?;
+                let name: String = row.get(1).map_err(db_err)?;
+                let role_s: String = row.get(2).map_err(db_err)?;
+                let parent_s: Option<String> = row.get(3).map_err(db_err)?;
+                let state_s: String = row.get(4).map_err(db_err)?;
+                let priority: u8 = row.get(5).map_err(db_err)?;
+                let budget_total: i64 = row.get(6).map_err(db_err)?;
+                let budget_used: i64 = row.get(7).map_err(db_err)?;
+                let max_ctx: u32 = row.get(8).map_err(db_err)?;
+                let current_turn: i64 = row.get(9).map_err(db_err)?;
+                let created_at_ms: i64 = row.get(10).map_err(db_err)?;
+                let updated_at_ms: i64 = row.get(11).map_err(db_err)?;
+
+                agents.push(AgentInfo {
+                    agent_id: AgentId(parse_uuid(&aid_s, "agent_id")?),
+                    name,
+                    role: str_to_role(&role_s)?,
+                    parent_id: match parent_s {
+                        Some(s) => Some(AgentId(parse_uuid(&s, "parent_id")?)),
+                        None => None,
+                    },
+                    state: str_to_state(&state_s)?,
+                    priority,
+                    token_budget_total: budget_total.max(0) as u64,
+                    token_budget_used: budget_used.max(0) as u64,
+                    max_context_tokens: max_ctx,
+                    current_turn: current_turn.max(0) as u64,
+                    created_at_ms,
+                    updated_at_ms,
+                });
+            }
+            drop(rows);
+            drop(stmt);
+
+            let mut caps = Vec::new();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT cap_id, owner_agent_id, parent_cap_id, scope_json,
+                            expires_at_ms, revoked, created_at_ms
+                     FROM capabilities
+                     ORDER BY created_at_ms ASC, cap_id ASC",
+                )
+                .map_err(db_err)?;
+            let mut rows = stmt.query([]).map_err(db_err)?;
+            while let Some(row) = rows.next().map_err(db_err)? {
+                let cid_s: String = row.get(0).map_err(db_err)?;
+                let owner_s: String = row.get(1).map_err(db_err)?;
+                let parent_s: Option<String> = row.get(2).map_err(db_err)?;
+                let scope_json: String = row.get(3).map_err(db_err)?;
+                let expires_at_ms: i64 = row.get(4).map_err(db_err)?;
+                let revoked_i: i32 = row.get(5).map_err(db_err)?;
+                let created_at_ms: i64 = row.get(6).map_err(db_err)?;
+                let scope: CapabilityScope = serde_json::from_str(&scope_json)
+                    .map_err(|e| KernelError::Storage(format!("parse scope_json: {e}")))?;
+
+                caps.push(CapabilityRecord {
+                    cap_id: CapId(parse_uuid(&cid_s, "cap_id")?),
+                    owner_agent_id: AgentId(parse_uuid(&owner_s, "owner_agent_id")?),
+                    parent_cap_id: match parent_s {
+                        Some(s) => Some(CapId(parse_uuid(&s, "parent_cap_id")?)),
+                        None => None,
+                    },
+                    scope,
+                    expires_at_ms,
+                    revoked: revoked_i != 0,
+                    created_at_ms,
+                });
+            }
+            drop(rows);
+            drop(stmt);
+
+            let mut pages_by_agent: HashMap<AgentId, Vec<VcmPage>> = HashMap::new();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT page_id, agent_id, zone, seq, role, content,
+                            tool_calls_json, tool_call_id, tool_group_id,
+                            token_count, priority, last_accessed_turn, evicted, created_at_ms
+                     FROM vcm_pages
+                     ORDER BY agent_id ASC, zone ASC, seq ASC",
+                )
+                .map_err(db_err)?;
+            let mut rows = stmt.query([]).map_err(db_err)?;
+            while let Some(row) = rows.next().map_err(db_err)? {
+                let page = row_to_page(row)?;
+                pages_by_agent.entry(page.agent_id).or_default().push(page);
+            }
+
+            Ok((agents, caps, pages_by_agent))
+        })();
+        let _ = conn.execute_batch("COMMIT");
+        res
+    }
+}
+
+impl ContextSwapStore for StateStore {
+    fn save_page(&self, page: &VcmPage) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        insert_page_row(&conn, page)?;
+        enforce_sqlite_sidecar_0600(&self.db_path);
+        Ok(())
+    }
+
+    fn mark_evicted(&self, page_id: PageId) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE vcm_pages SET evicted = 1 WHERE page_id = ?1",
+                params![page_id.to_string()],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err(KernelError::PageNotFound(page_id));
+        }
+        Ok(())
+    }
+
+    fn touch_evicted(&self, page_id: PageId, turn: u64) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        let changed = conn
+            .execute(
+                "UPDATE vcm_pages SET last_accessed_turn = ?1 WHERE page_id = ?2",
+                params![turn as i64, page_id.to_string()],
+            )
+            .map_err(db_err)?;
+        if changed == 0 {
+            return Err(KernelError::PageNotFound(page_id));
+        }
+        Ok(())
+    }
+
+    fn load_evicted_page(
+        &self,
+        agent_id: AgentId,
+        page_id: PageId,
+    ) -> Result<Option<VcmPage>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT page_id, agent_id, zone, seq, role, content,
+                        tool_calls_json, tool_call_id, tool_group_id,
+                        token_count, priority, last_accessed_turn, evicted, created_at_ms
+                 FROM vcm_pages
+                 WHERE page_id = ?1 AND agent_id = ?2 AND evicted = 1",
+            )
+            .map_err(db_err)?;
+        stmt.query_row(params![page_id.to_string(), agent_id.to_string()], |row| {
+            Ok(row_to_page(row))
+        })
+        .optional()
+        .map_err(db_err)?
+        .transpose()
+    }
+
+    fn update_agent_turn(
+        &self,
+        agent_id: AgentId,
+        current_turn: u64,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        conn.execute(
+            "UPDATE agents SET current_turn = ?1, updated_at_ms = ?2 WHERE agent_id = ?3",
+            params![current_turn as i64, now_ms, agent_id.to_string()],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_kernel::{Kernel, SpawnAgentParams};
+    use tempfile::TempDir;
+
+    #[test]
+    fn spawn_roundtrip_and_zone2_rejected() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        let kernel = Kernel::new(vec![]);
+        let prepared = kernel
+            .prepare_spawn_agent(
+                SpawnAgentParams {
+                    name: "ele".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: None,
+                    system_prompt: "pinned".into(),
+                    token_budget: 500,
+                    max_context_tokens: 1024,
+                    priority: 100,
+                    initial_scopes: vec![CapabilityScope::Infer {
+                        max_tokens_per_turn: 256,
+                    }],
+                    path_bounds: None,
+                    ttl_secs: Some(3600),
+                },
+                1000,
+            )
+            .unwrap();
+        let aid = prepared.agent.agent_id;
+        store.persist_spawn(&prepared).unwrap();
+
+        // Append Zone 1 page with tool_calls & tool_group_id
+        let gid = Uuid::new_v4();
+        let p = VcmPage {
+            page_id: PageId::new(),
+            agent_id: aid,
+            zone: VcmZone::AppendOnlyHistory,
+            seq: 1,
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![ToolCallRequest {
+                call_id: "c1".into(),
+                name: "fs_read".into(),
+                arguments: serde_json::json!({"rel_path": "a.txt"}),
+            }]),
+            tool_call_id: None,
+            tool_group_id: Some(gid),
+            token_count: 10,
+            priority: 100,
+            last_accessed_turn: 1,
+            evicted: false,
+            created_at_ms: 1001,
+        };
+        store.save_page(&p).unwrap();
+
+        // Zone 2 must never be persisted.
+        let z2 = VcmPage {
+            page_id: PageId::new(),
+            zone: VcmZone::EphemeralRecall,
+            ..p.clone()
+        };
+        assert!(matches!(
+            store.save_page(&z2),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // Load evicted only matches evicted=1 and correct owner.
+        assert!(store.load_evicted_page(aid, p.page_id).unwrap().is_none());
+        store.mark_evicted(p.page_id).unwrap();
+        assert!(store
+            .load_evicted_page(AgentId::new(), p.page_id)
+            .unwrap()
+            .is_none());
+        store.touch_evicted(p.page_id, 7).unwrap();
+        let loaded = store.load_evicted_page(aid, p.page_id).unwrap().unwrap();
+        assert_eq!(loaded.last_accessed_turn, 7);
+        assert_eq!(loaded.tool_group_id, Some(gid));
+        assert_eq!(loaded.tool_calls.unwrap()[0].call_id, "c1");
+
+        let (agents, caps, pages) = store.load_all().unwrap();
+        assert_eq!(agents.len(), 1);
+        assert_eq!(caps.len(), 1);
+        assert_eq!(pages[&aid].len(), 2);
+    }
+
+    #[test]
+    fn reconcile_on_startup_recovers_only_active_states() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        let mk = |name: &str, state: AgentState| AgentInfo {
+            agent_id: AgentId::new(),
+            name: name.into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            state,
+            priority: 100,
+            token_budget_total: 100,
+            token_budget_used: 0,
+            max_context_tokens: 1024,
+            current_turn: 0,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+
+        let a_ready = mk("ready", AgentState::Ready);
+        let a_inf = mk("inf", AgentState::Inferring);
+        let a_wait = mk("wait", AgentState::WaitingTool);
+        let a_pause = mk("pause", AgentState::Paused);
+        let a_term = mk("term", AgentState::Terminated);
+        for a in [&a_ready, &a_inf, &a_wait, &a_pause, &a_term] {
+            store.save_agent(a).unwrap();
+        }
+
+        let reconciled = store.reconcile_on_startup(9999).unwrap();
+        assert_eq!(reconciled.len(), 2);
+        assert!(reconciled.contains(&a_inf.agent_id));
+        assert!(reconciled.contains(&a_wait.agent_id));
+
+        let (agents, _, _) = store.load_all().unwrap();
+        let by_id: HashMap<AgentId, AgentInfo> =
+            agents.into_iter().map(|a| (a.agent_id, a)).collect();
+        assert_eq!(by_id[&a_ready.agent_id].state, AgentState::Ready);
+        assert_eq!(by_id[&a_inf.agent_id].state, AgentState::Interrupted);
+        assert_eq!(by_id[&a_inf.agent_id].updated_at_ms, 9999);
+        assert_eq!(by_id[&a_wait.agent_id].state, AgentState::Interrupted);
+        assert_eq!(by_id[&a_pause.agent_id].state, AgentState::Paused);
+        assert_eq!(by_id[&a_term.agent_id].state, AgentState::Terminated);
+    }
+
+    #[test]
+    fn check_constraints_reject_invalid_values() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let conn = store.lock_conn().unwrap();
+        let res = conn.execute(
+            "INSERT INTO agents (agent_id, name, role, state, priority, token_budget_total, token_budget_used, max_context_tokens, current_turn, created_at_ms, updated_at_ms)
+             VALUES ('x', 'bad', 'InvalidRole', 'Ready', 1, 10, 0, 10, 0, 0, 0)",
+            [],
+        );
+        assert!(res.is_err());
+    }
+}
