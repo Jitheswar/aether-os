@@ -43,7 +43,7 @@ enum CgroupModeArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "aetherd", version, about = "AetherOS v2.0 kernel daemon")]
+#[command(name = "aetherd", version, about = "AetherOS v3.0 kernel daemon")]
 struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
@@ -433,6 +433,9 @@ async fn main() {
         cgroup_mode,
         resource_limits,
         audit_hmac_key_path: cli.audit_hmac_key.or(file_cfg.audit_hmac_key_path),
+        approval_timeout_ms: 60_000,
+        min_trigger_interval_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_INTERVAL_MS,
+        min_trigger_cooldown_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_COOLDOWN_MS,
         allow_loopback_net_for_tests: false,
     };
 

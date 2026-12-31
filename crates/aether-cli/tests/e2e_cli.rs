@@ -742,3 +742,577 @@ async fn v2_cli_swarm_delegate_backup_verify_and_prometheus() {
     handle.shutdown();
     handle.wait().await.expect("clean daemon shutdown");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Builder::new()
+        .prefix("ae3")
+        .tempdir_in("/tmp")
+        .expect("create short tempdir in /tmp");
+    let state_dir = tmp.path().join("st");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    let socket_path = state_dir.join("aetherd.sock");
+    let ws_str = ws.to_str().unwrap();
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir,
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        max_concurrent_turns: 1,
+        approval_timeout_ms: 15_000,
+        min_trigger_interval_ms: 1_000,
+        min_trigger_cooldown_ms: 1_000,
+        seccomp_mode: aether_sandbox::SeccompMode::Disabled,
+        cgroup_mode: aether_sandbox::CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start_daemon failed");
+
+    // 1. Spawn Elephant with Infer + FsRead (un-gated).
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "v3-ele",
+            "--role",
+            "elephant",
+            "--token-budget",
+            "4000",
+            "--infer-max-tokens",
+            "256",
+            "--fs-read",
+            ws_str,
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ele_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("unexpected AgentSpawned: {other:?}"),
+    };
+    let ele_s = ele_id.to_string();
+
+    // 2. Grant FsWrite with --require-approval and verify [approval] tag in CapGranted & CapList.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "cap",
+            "grant",
+            &ele_s,
+            "--fs-write",
+            ws_str,
+            "--require-approval",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let grant_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        grant_out.contains("[approval]"),
+        "expected [approval] in CapGranted:\n{grant_out}"
+    );
+
+    let out = run_aether(&socket_path, &["--json", "cap", "list", "--agent", &ele_s]).await;
+    assert!(out.status.success());
+    let fs_write_cap_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::CapList(caps) => {
+            caps.into_iter()
+                .find(|c| matches!(c.scope, CapabilityScope::FsWrite { .. }))
+                .expect("FsWrite cap")
+                .cap_id
+        }
+        other => panic!("unexpected CapList: {other:?}"),
+    };
+    let fs_write_cap_s = fs_write_cap_id.to_string();
+
+    let out = run_aether(&socket_path, &["cap", "list", "--agent", &ele_s]).await;
+    assert!(out.status.success());
+    let cap_list_out = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(cap_list_out.matches("[approval]").count(), 1);
+
+    // Dropping --require-approval during attenuate must fail closed with AttenuationViolation (exit 3).
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "cap",
+            "attenuate",
+            &fs_write_cap_s,
+            "--to",
+            &ele_s,
+            "--fs-write",
+            ws_str,
+        ],
+    )
+    .await;
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let att_err: ProtocolError = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(att_err.code, ErrorCode::AttenuationViolation);
+
+    // Attenuating while keeping --require-approval succeeds and keeps require_approval=true.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "cap",
+            "attenuate",
+            &fs_write_cap_s,
+            "--to",
+            &ele_s,
+            "--fs-write",
+            ws_str,
+            "--require-approval",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let att_cap_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::CapGranted(cap) => {
+            assert!(cap.require_approval);
+            cap.cap_id
+        }
+        other => panic!("unexpected CapGranted: {other:?}"),
+    };
+    let out = run_aether(&socket_path, &["cap", "revoke", &att_cap_id.to_string()]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 3. Build history across turns, checkpoint, compact (+ vcm inspect COVERS column), fork, rewind, delete.
+    for i in 0..4 {
+        let prompt = format!("turn {i} {} [[tokens:10]]", "history-payload-".repeat(10));
+        let out = run_aether(&socket_path, &["--json", "ask", &ele_s, &prompt]).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let out = run_aether(
+        &socket_path,
+        &["--json", "agent", "checkpoint", &ele_s, "--label", "cp-cli"],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cp_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::CheckpointCreated(cp) => {
+            assert_eq!(cp.label, "cp-cli");
+            cp.checkpoint_id
+        }
+        other => panic!("unexpected CheckpointCreated: {other:?}"),
+    };
+    let cp_s = cp_id.to_string();
+
+    let out = run_aether(&socket_path, &["agent", "checkpoints", &ele_s]).await;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout).unwrap().contains("cp-cli"));
+
+    let out = run_aether(&socket_path, &["daemon", "metrics", "--prometheus"]).await;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("# TYPE aether_checkpoints_total gauge\naether_checkpoints_total 1"));
+
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "vcm",
+            "compact",
+            &ele_s,
+            "--preserve-recent",
+            "2",
+            "--max-summary-tokens",
+            "64",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let covers_seq = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::VcmCompacted(r) => {
+            assert!(r.compacted, "expected compaction: {r:?}");
+            assert!(r.summary_page_id.is_some());
+            r.summary_covers_until_seq
+                .expect("summary_covers_until_seq")
+        }
+        other => panic!("unexpected VcmCompacted: {other:?}"),
+    };
+
+    let out = run_aether(&socket_path, &["vcm", "inspect", &ele_s]).await;
+    assert!(out.status.success());
+    let vcm_out = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        vcm_out.contains("COVERS"),
+        "missing COVERS column:\n{vcm_out}"
+    );
+    assert!(
+        vcm_out.contains(&covers_seq.to_string()),
+        "missing covers seq {covers_seq}:\n{vcm_out}"
+    );
+
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "fork",
+            &ele_s,
+            "--checkpoint",
+            &cp_s,
+            "--name",
+            "v3-fork",
+            "--token-budget",
+            "1000",
+            "--infer-max-tokens",
+            "128",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AgentForked {
+            agent,
+            checkpoint_id,
+            ..
+        } => {
+            assert_eq!(agent.parent_id, None);
+            assert_eq!(checkpoint_id, Some(cp_id));
+        }
+        other => panic!("unexpected AgentForked: {other:?}"),
+    }
+
+    let out = run_aether(&socket_path, &["--json", "agent", "rewind", &ele_s, &cp_s]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::AgentRewound { checkpoint_id, .. } => {
+            assert_eq!(checkpoint_id, cp_id);
+        }
+        other => panic!("unexpected AgentRewound: {other:?}"),
+    }
+
+    let out = run_aether(&socket_path, &["agent", "checkpoint-delete", &ele_s, &cp_s]).await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("DELETED_CHECKPOINT:"));
+
+    // 4. HITL approval flows via CLI: approve writes file, deny blocks write.
+    let wait_pending =
+        |agent_s: String, sock: PathBuf, ask_task: tokio::task::JoinHandle<Output>| async move {
+            for _ in 0..50 {
+                let out = run_aether(
+                    &sock,
+                    &[
+                        "--json", "approval", "list", "--agent", &agent_s, "--status", "pending",
+                    ],
+                )
+                .await;
+                assert!(out.status.success());
+                if let ResponsePayload::ApprovalList(list) =
+                    serde_json::from_slice(&out.stdout).unwrap()
+                {
+                    if let Some(a) = list.first() {
+                        return (a.clone(), ask_task);
+                    }
+                }
+                if ask_task.is_finished() {
+                    let res = ask_task.await.unwrap();
+                    panic!(
+                        "ask_task exited early ({:?}): stdout={} stderr={}",
+                        res.status,
+                        String::from_utf8_lossy(&res.stdout),
+                        String::from_utf8_lossy(&res.stderr)
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            panic!("timed out waiting for pending approval");
+        };
+
+    // 4a. Approve
+    let ask_sock = socket_path.clone();
+    let ask_agent = ele_s.clone();
+    let ask_task = tokio::spawn(async move {
+        let prompt = r#"[[tool:fs_write:{"rel_path":"hitl.txt","content_utf8":"approved-secret"}]] [[tokens:5]] done"#;
+        run_aether(&ask_sock, &["--json", "ask", &ask_agent, prompt]).await
+    });
+    let (pending, ask_task) = wait_pending(ele_s.clone(), socket_path.clone(), ask_task).await;
+    assert!(
+        !pending.action_summary.contains("approved-secret"),
+        "secret leaked in action_summary: {}",
+        pending.action_summary
+    );
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "approval",
+            "approve",
+            &pending.approval_id.to_string(),
+            "--note",
+            "lgtm",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ask_out = ask_task.await.expect("join ask_task");
+    assert!(
+        ask_out.status.success(),
+        "ask failed: {}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("hitl.txt")).unwrap(),
+        "approved-secret"
+    );
+
+    // 4b. Deny
+    let ask_sock = socket_path.clone();
+    let ask_agent = ele_s.clone();
+    let ask_task = tokio::spawn(async move {
+        let prompt = r#"[[tool:fs_write:{"rel_path":"denied.txt","content_utf8":"nope"}]] [[tokens:5]] done"#;
+        run_aether(&ask_sock, &["--json", "ask", &ask_agent, prompt]).await
+    });
+    let (pending, ask_task) = wait_pending(ele_s.clone(), socket_path.clone(), ask_task).await;
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "approval",
+            "deny",
+            &pending.approval_id.to_string(),
+            "--note",
+            "blocked",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ask_out = ask_task.await.expect("join deny ask_task");
+    assert!(
+        ask_out.status.success(),
+        "deny ask failed: {}",
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    assert!(!ws.join("denied.txt").exists());
+
+    // 5. Trigger CLI lifecycle across all 3 trigger kinds: interval, one-shot, swarm-mention.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "swarm",
+            "create",
+            "--name",
+            "trig-swarm",
+            "--coordinator",
+            &ele_s,
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let swarm_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::SwarmCreated { swarm, .. } => swarm.swarm_id,
+        other => panic!("unexpected SwarmCreated: {other:?}"),
+    };
+
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "trigger",
+            "create",
+            "--agent",
+            &ele_s,
+            "--name",
+            "cli-tick",
+            "--interval-ms",
+            "60000",
+            "--prompt",
+            "ping [[tokens:5]]",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let interval_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::TriggerCreated(t) => t.trigger_id,
+        other => panic!("unexpected TriggerCreated: {other:?}"),
+    };
+
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "trigger",
+            "create",
+            "--agent",
+            &ele_s,
+            "--name",
+            "cli-once",
+            "--one-shot-delay-ms",
+            "60000",
+            "--prompt",
+            "once [[tokens:5]]",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let oneshot_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::TriggerCreated(t) => t.trigger_id,
+        other => panic!("unexpected TriggerCreated: {other:?}"),
+    };
+
+    let mention_spec = format!("{swarm_id}:triage");
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "trigger",
+            "create",
+            "--agent",
+            &ele_s,
+            "--name",
+            "cli-mention",
+            "--swarm-mention",
+            &mention_spec,
+            "--prompt",
+            "handle [[tokens:5]]",
+        ],
+    )
+    .await;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mention_id = match serde_json::from_slice::<ResponsePayload>(&out.stdout).unwrap() {
+        ResponsePayload::TriggerCreated(t) => t.trigger_id,
+        other => panic!("unexpected TriggerCreated: {other:?}"),
+    };
+
+    let out = run_aether(&socket_path, &["trigger", "list", "--agent", &ele_s]).await;
+    assert!(out.status.success());
+    let trig_list = String::from_utf8(out.stdout).unwrap();
+    for name in ["cli-tick", "cli-once", "cli-mention"] {
+        assert!(trig_list.contains(name), "missing {name}:\n{trig_list}");
+    }
+
+    let interval_s = interval_id.to_string();
+    let out = run_aether(&socket_path, &["trigger", "pause", &interval_s]).await;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("STATE: Paused"));
+
+    let out = run_aether(&socket_path, &["trigger", "resume", &interval_s]).await;
+    assert!(out.status.success());
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .contains("STATE: Active"));
+
+    for id in [interval_id, oneshot_id, mention_id] {
+        let out = run_aether(&socket_path, &["trigger", "delete", &id.to_string()]).await;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8(out.stdout)
+            .unwrap()
+            .contains("DELETED_TRIGGER:"));
+    }
+
+    // 6. Prometheus metrics expose all 39 series including all 10 v3.0 series.
+    let out = run_aether(&socket_path, &["daemon", "metrics", "--prometheus"]).await;
+    assert!(out.status.success());
+    let prom = String::from_utf8(out.stdout).unwrap();
+    let series_count = prom
+        .lines()
+        .filter(|l| l.starts_with("# TYPE aether_"))
+        .count();
+    assert_eq!(series_count, 39, "expected 39 prometheus series:\n{prom}");
+    for expected in [
+        "aether_checkpoints_total 0",
+        "aether_vcm_compactions_total 1",
+        "aether_approvals_pending 0",
+        "aether_approvals_approved_total 1",
+        "aether_approvals_denied_total 1",
+        "aether_approvals_expired_total 0",
+        "aether_triggers_active 0",
+        "aether_trigger_fires_total",
+        "aether_trigger_skips_total",
+        "aether_trigger_auto_pauses_total",
+    ] {
+        assert!(prom.contains(expected), "missing '{expected}' in:\n{prom}");
+    }
+
+    handle.shutdown();
+    handle.wait().await.expect("clean daemon shutdown");
+}

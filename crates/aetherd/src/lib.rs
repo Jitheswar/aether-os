@@ -78,6 +78,9 @@ pub struct DaemonConfig {
     pub cgroup_mode: CgroupMode,
     pub resource_limits: ResourceLimits,
     pub audit_hmac_key_path: Option<PathBuf>,
+    pub approval_timeout_ms: u64,
+    pub min_trigger_interval_ms: u64,
+    pub min_trigger_cooldown_ms: u64,
     /// Test-only escape hatch enabling loopback targets in `HttpFetch`.
     /// Must remain `false` in production and is never exposed via CLI/env/config files.
     pub allow_loopback_net_for_tests: bool,
@@ -98,6 +101,9 @@ impl Default for DaemonConfig {
             cgroup_mode: CgroupMode::Auto,
             resource_limits: ResourceLimits::default(),
             audit_hmac_key_path: None,
+            approval_timeout_ms: 60_000,
+            min_trigger_interval_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_INTERVAL_MS,
+            min_trigger_cooldown_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_COOLDOWN_MS,
             allow_loopback_net_for_tests: false,
         }
     }
@@ -224,7 +230,7 @@ pub fn enforce_sqlite_sidecar_0600(path: &Path) {
     let base = path.as_os_str().to_string_lossy();
     for suffix in ["-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{base}{suffix}"));
-        if sidecar.exists() {
+        if fs::symlink_metadata(&sidecar).is_ok() {
             let _ = fs::set_permissions(&sidecar, perms.clone());
         }
     }

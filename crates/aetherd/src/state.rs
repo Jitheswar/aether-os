@@ -1,16 +1,58 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aether_kernel::infer::ToolCallRequest;
-use aether_kernel::vcm::{ContextSwapStore, VcmPage};
+use aether_kernel::trigger::{MAX_TRIGGERS, MAX_TRIGGERS_PER_AGENT};
+use aether_kernel::vcm::{ContextSwapStore, VcmPage, DEFAULT_CHARS_PER_TOKEN_MILLI};
 use aether_kernel::{KernelError, KillAgentResult, PreparedSpawn};
 use aether_proto::{
-    AgentId, AgentInfo, AgentRole, AgentState, CapId, CapabilityRecord, CapabilityScope,
-    MessageRole, PageId, SwarmId, SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmState, VcmZone,
+    AgentId, AgentInfo, AgentRole, AgentState, ApprovalDecision, ApprovalId, ApprovalStatus, CapId,
+    CapabilityRecord, CapabilityScope, CheckpointId, CheckpointInfo, MessageRole, PageId,
+    PendingApprovalRecord, SwarmId, SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmState,
+    TriggerId, TriggerInfo, TriggerKind, TriggerState, VcmZone,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
+
+pub const MAX_CHECKPOINTS_PER_AGENT: usize = 32;
+pub const MAX_PENDING_APPROVALS: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct LoadedState {
+    pub agents: Vec<AgentInfo>,
+    pub caps: Vec<CapabilityRecord>,
+    pub pages_by_agent: HashMap<AgentId, Vec<VcmPage>>,
+    pub agent_calibrations: HashMap<AgentId, u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredCheckpoint {
+    pub info: CheckpointInfo,
+    pub resident_page_ids: Vec<PageId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RewindTxResult {
+    pub deleted_page_ids: Vec<PageId>,
+    pub unevicted_page_ids: Vec<PageId>,
+    pub deleted_checkpoints: usize,
+    pub restored_pages: Vec<VcmPage>,
+    pub current_turn: u64,
+    pub chars_per_token_milli: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ForkCopyResult {
+    pub copied_pages: Vec<VcmPage>,
+    pub copied_evicted_pages: Vec<VcmPage>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReconcileResult {
+    pub interrupted_agents: Vec<AgentId>,
+    pub expired_approvals: usize,
+}
 
 use crate::migrations::{
     check_existing_user_version_ro, migrate_state_db, verify_quick_check, STATE_SCHEMA_VERSION,
@@ -106,13 +148,30 @@ fn db_err(e: rusqlite::Error) -> KernelError {
     KernelError::Storage(format!("state.db error: {e}"))
 }
 
-fn insert_agent_row(conn: &Connection, agent: &AgentInfo) -> Result<(), KernelError> {
+fn insert_agent_row(
+    conn: &Connection,
+    agent: &AgentInfo,
+    chars_per_token_milli: u32,
+) -> Result<(), KernelError> {
+    let clamped = chars_per_token_milli.clamp(1000, 8000);
     conn.execute(
-        "INSERT OR REPLACE INTO agents (
+        "INSERT INTO agents (
             agent_id, name, role, parent_id, state, priority,
             token_budget_total, token_budget_used, max_context_tokens,
-            current_turn, created_at_ms, updated_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(agent_id) DO UPDATE SET
+            name = excluded.name,
+            role = excluded.role,
+            parent_id = excluded.parent_id,
+            state = excluded.state,
+            priority = excluded.priority,
+            token_budget_total = excluded.token_budget_total,
+            token_budget_used = excluded.token_budget_used,
+            max_context_tokens = excluded.max_context_tokens,
+            current_turn = excluded.current_turn,
+            updated_at_ms = excluded.updated_at_ms,
+            chars_per_token_milli = excluded.chars_per_token_milli",
         params![
             agent.agent_id.to_string(),
             agent.name,
@@ -126,6 +185,7 @@ fn insert_agent_row(conn: &Connection, agent: &AgentInfo) -> Result<(), KernelEr
             agent.current_turn as i64,
             agent.created_at_ms,
             agent.updated_at_ms,
+            clamped,
         ],
     )
     .map_err(db_err)?;
@@ -136,10 +196,17 @@ fn insert_cap_row(conn: &Connection, cap: &CapabilityRecord) -> Result<(), Kerne
     let scope_json = serde_json::to_string(&cap.scope)
         .map_err(|e| KernelError::Storage(format!("serialize capability scope: {e}")))?;
     conn.execute(
-        "INSERT OR REPLACE INTO capabilities (
+        "INSERT INTO capabilities (
             cap_id, owner_agent_id, parent_cap_id, scope_json,
-            expires_at_ms, revoked, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            expires_at_ms, revoked, created_at_ms, require_approval
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+         ON CONFLICT(cap_id) DO UPDATE SET
+            owner_agent_id = excluded.owner_agent_id,
+            parent_cap_id = excluded.parent_cap_id,
+            scope_json = excluded.scope_json,
+            expires_at_ms = excluded.expires_at_ms,
+            revoked = excluded.revoked,
+            require_approval = excluded.require_approval",
         params![
             cap.cap_id.to_string(),
             cap.owner_agent_id.to_string(),
@@ -148,6 +215,7 @@ fn insert_cap_row(conn: &Connection, cap: &CapabilityRecord) -> Result<(), Kerne
             cap.expires_at_ms,
             i32::from(cap.revoked),
             cap.created_at_ms,
+            i32::from(cap.require_approval),
         ],
     )
     .map_err(db_err)?;
@@ -164,11 +232,25 @@ fn insert_page_row(conn: &Connection, page: &VcmPage) -> Result<(), KernelError>
         None => None,
     };
     conn.execute(
-        "INSERT OR REPLACE INTO vcm_pages (
+        "INSERT INTO vcm_pages (
             page_id, agent_id, zone, seq, role, content,
             tool_calls_json, tool_call_id, tool_group_id,
-            token_count, priority, last_accessed_turn, evicted, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            token_count, priority, last_accessed_turn, evicted, created_at_ms,
+            summary_covers_until_seq
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(page_id) DO UPDATE SET
+            zone = excluded.zone,
+            seq = excluded.seq,
+            role = excluded.role,
+            content = excluded.content,
+            tool_calls_json = excluded.tool_calls_json,
+            tool_call_id = excluded.tool_call_id,
+            tool_group_id = excluded.tool_group_id,
+            token_count = excluded.token_count,
+            priority = excluded.priority,
+            last_accessed_turn = excluded.last_accessed_turn,
+            evicted = excluded.evicted,
+            summary_covers_until_seq = excluded.summary_covers_until_seq",
         params![
             page.page_id.to_string(),
             page.agent_id.to_string(),
@@ -184,6 +266,7 @@ fn insert_page_row(conn: &Connection, page: &VcmPage) -> Result<(), KernelError>
             page.last_accessed_turn as i64,
             i32::from(page.evicted),
             page.created_at_ms,
+            page.summary_covers_until_seq.map(|s| s as i64),
         ],
     )
     .map_err(db_err)?;
@@ -205,6 +288,7 @@ fn row_to_page(row: &rusqlite::Row<'_>) -> Result<VcmPage, KernelError> {
     let last_accessed_turn: i64 = row.get(11).map_err(db_err)?;
     let evicted_i: i32 = row.get(12).map_err(db_err)?;
     let created_at_ms: i64 = row.get(13).map_err(db_err)?;
+    let summary_covers_i: Option<i64> = row.get(14).map_err(db_err)?;
 
     let tool_calls: Option<Vec<ToolCallRequest>> = match tool_calls_json {
         Some(json) => Some(
@@ -233,6 +317,7 @@ fn row_to_page(row: &rusqlite::Row<'_>) -> Result<VcmPage, KernelError> {
         last_accessed_turn: last_accessed_turn.max(0) as u64,
         evicted: evicted_i != 0,
         created_at_ms,
+        summary_covers_until_seq: summary_covers_i.map(|v| v.max(0) as u64),
     })
 }
 
@@ -360,8 +445,8 @@ impl StateStore {
     }
 
     /// Startup crash recovery: transitions any agent left in `Inferring` or `WaitingTool`
-    /// to `Interrupted` in a single transaction and returns the reconciled `AgentId`s.
-    pub fn reconcile_on_startup(&self, now_ms: i64) -> Result<Vec<AgentId>, KernelError> {
+    /// to `Interrupted` and expires all `Pending` HITL approvals in a single transaction.
+    pub fn reconcile_on_startup(&self, now_ms: i64) -> Result<ReconcileResult, KernelError> {
         self.with_tx(now_ms, |conn| {
             let mut stmt = conn
                 .prepare("SELECT agent_id FROM agents WHERE state IN ('Inferring', 'WaitingTool')")
@@ -373,11 +458,11 @@ impl StateStore {
                 .map_err(db_err)?;
             drop(stmt);
 
-            let mut reconciled = Vec::with_capacity(ids_raw.len());
+            let mut interrupted_agents = Vec::with_capacity(ids_raw.len());
             for s in ids_raw {
-                reconciled.push(AgentId(parse_uuid(&s, "agent_id")?));
+                interrupted_agents.push(AgentId(parse_uuid(&s, "agent_id")?));
             }
-            if !reconciled.is_empty() {
+            if !interrupted_agents.is_empty() {
                 conn.execute(
                     "UPDATE agents SET state = 'Interrupted', updated_at_ms = ?1
                      WHERE state IN ('Inferring', 'WaitingTool')",
@@ -385,7 +470,18 @@ impl StateStore {
                 )
                 .map_err(db_err)?;
             }
-            Ok(reconciled)
+            let expired_approvals = conn
+                .execute(
+                    "UPDATE pending_approvals
+                     SET status = 'Expired', decision_note = 'daemon restart', decided_at_ms = ?1
+                     WHERE status = 'Pending'",
+                    params![now_ms],
+                )
+                .map_err(db_err)?;
+            Ok(ReconcileResult {
+                interrupted_agents,
+                expired_approvals,
+            })
         })
     }
 
@@ -409,7 +505,7 @@ impl StateStore {
                 )
                 .map_err(db_err)?;
             }
-            insert_agent_row(conn, &prepared.agent)?;
+            insert_agent_row(conn, &prepared.agent, DEFAULT_CHARS_PER_TOKEN_MILLI)?;
             insert_page_row(conn, &prepared.zone0_page)?;
             for cap in &prepared.capabilities {
                 insert_cap_row(conn, cap)?;
@@ -445,7 +541,27 @@ impl StateStore {
     }
 
     pub fn save_agent(&self, agent: &AgentInfo) -> Result<(), KernelError> {
-        self.with_tx(agent.updated_at_ms, |conn| insert_agent_row(conn, agent))
+        self.with_tx(agent.updated_at_ms, |conn| {
+            insert_agent_row(conn, agent, DEFAULT_CHARS_PER_TOKEN_MILLI)
+        })
+    }
+
+    pub fn update_agent_chars_per_token_milli(
+        &self,
+        agent_id: AgentId,
+        chars_per_token_milli: u32,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        let clamped = chars_per_token_milli.clamp(1000, 8000);
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "UPDATE agents SET chars_per_token_milli = ?1, updated_at_ms = ?2
+                 WHERE agent_id = ?3 AND state NOT IN ('Terminated', 'Preempted')",
+                params![clamped, now_ms, agent_id.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
     }
 
     pub fn update_agent_state(
@@ -499,7 +615,8 @@ impl StateStore {
     ) -> Result<(), KernelError> {
         self.with_tx(now_ms, |conn| {
             conn.execute(
-                "UPDATE agents SET token_budget_used = ?1, current_turn = ?2, state = ?3, updated_at_ms = ?4 WHERE agent_id = ?5",
+                "UPDATE agents SET token_budget_used = ?1, current_turn = ?2, state = ?3, updated_at_ms = ?4
+                 WHERE agent_id = ?5 AND state NOT IN ('Terminated', 'Preempted')",
                 params![
                     budget_used as i64,
                     current_turn as i64,
@@ -513,31 +630,111 @@ impl StateStore {
         })
     }
 
+    /// Atomically transitions an agent to `Paused`, cancels all its `Pending` approvals,
+    /// and persists any synthetic cancelled `Tool` reply pages closing an open `tool_group_id`.
+    pub fn persist_pause_agent(
+        &self,
+        agent_id: AgentId,
+        synthetic_tool_pages: &[VcmPage],
+        evicted_pages: &[VcmPage],
+        now_ms: i64,
+    ) -> Result<Vec<ApprovalId>, KernelError> {
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "UPDATE agents SET state = 'Paused', updated_at_ms = ?1
+                 WHERE agent_id = ?2 AND state NOT IN ('Terminated', 'Preempted')",
+                params![now_ms, agent_id.to_string()],
+            )
+            .map_err(db_err)?;
+
+            let mut stmt = conn
+                .prepare("SELECT approval_id FROM pending_approvals WHERE agent_id = ?1 AND status = 'Pending'")
+                .map_err(db_err)?;
+            let ids_raw: Vec<String> = stmt
+                .query_map(params![agent_id.to_string()], |r| r.get(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            drop(stmt);
+            let mut cancelled = Vec::with_capacity(ids_raw.len());
+            for s in ids_raw {
+                cancelled.push(ApprovalId(parse_uuid(&s, "approval_id")?));
+            }
+            if !cancelled.is_empty() {
+                conn.execute(
+                    "UPDATE pending_approvals
+                     SET status = 'Cancelled', decision_note = 'agent paused', decided_at_ms = ?1
+                     WHERE agent_id = ?2 AND status = 'Pending'",
+                    params![now_ms, agent_id.to_string()],
+                )
+                .map_err(db_err)?;
+            }
+
+            for ev in evicted_pages {
+                conn.execute(
+                    "UPDATE vcm_pages SET evicted = 1 WHERE page_id = ?1",
+                    params![ev.page_id.to_string()],
+                )
+                .map_err(db_err)?;
+            }
+            for page in synthetic_tool_pages {
+                insert_page_row(conn, page)?;
+            }
+            Ok(cancelled)
+        })
+    }
+
     pub fn save_cap(&self, cap: &CapabilityRecord, now_ms: i64) -> Result<(), KernelError> {
         self.with_tx(now_ms, |conn| insert_cap_row(conn, cap))
     }
 
-    pub fn mark_caps_revoked(&self, cap_ids: &[CapId], now_ms: i64) -> Result<(), KernelError> {
+    pub fn mark_caps_revoked(
+        &self,
+        cap_ids: &[CapId],
+        now_ms: i64,
+    ) -> Result<Vec<ApprovalId>, KernelError> {
         if cap_ids.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
         self.with_tx(now_ms, |conn| {
             let mut stmt = conn
                 .prepare("UPDATE capabilities SET revoked = 1 WHERE cap_id = ?1")
                 .map_err(db_err)?;
+            let mut sel_stmt = conn
+                .prepare("SELECT approval_id FROM pending_approvals WHERE cap_id = ?1 AND status = 'Pending'")
+                .map_err(db_err)?;
+            let mut cancel_stmt = conn
+                .prepare(
+                    "UPDATE pending_approvals
+                     SET status = 'Cancelled', decision_note = 'capability revoked', decided_at_ms = ?1
+                     WHERE cap_id = ?2 AND status = 'Pending'",
+                )
+                .map_err(db_err)?;
+            let mut cancelled = Vec::new();
             for cid in cap_ids {
-                stmt.execute(params![cid.to_string()]).map_err(db_err)?;
+                let cid_s = cid.to_string();
+                stmt.execute(params![cid_s]).map_err(db_err)?;
+                let rows: Vec<String> = sel_stmt
+                    .query_map(params![cid_s], |r| r.get(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                for s in rows {
+                    cancelled.push(ApprovalId(parse_uuid(&s, "approval_id")?));
+                }
+                cancel_stmt.execute(params![now_ms, cid_s]).map_err(db_err)?;
             }
-            Ok(())
+            Ok(cancelled)
         })
     }
 
-    /// Atomically persists a cascading kill (terminated agents, parent refunds, revoked caps).
+    /// Atomically persists a cascading kill (terminated agents, parent refunds, revoked caps,
+    /// cancelled pending approvals, and disabled triggers).
     pub fn persist_kill_cascade(
         &self,
         kill: &KillAgentResult,
         now_ms: i64,
-    ) -> Result<(), KernelError> {
+    ) -> Result<Vec<ApprovalId>, KernelError> {
         self.with_tx(now_ms, |conn| {
             for aid in &kill.terminated_agents {
                 conn.execute(
@@ -564,14 +761,41 @@ impl StateStore {
                 )
                 .map_err(db_err)?;
             }
+            let mut cancelled = Vec::new();
             for aid in &kill.terminated_agents {
+                let aid_s = aid.to_string();
                 conn.execute(
                     "UPDATE swarm_members SET active = 0 WHERE agent_id = ?1 AND active = 1",
-                    params![aid.to_string()],
+                    params![aid_s],
+                )
+                .map_err(db_err)?;
+                conn.execute(
+                    "UPDATE agent_triggers SET state = 'Disabled', updated_at_ms = ?1
+                     WHERE agent_id = ?2 AND state != 'Disabled'",
+                    params![now_ms, aid_s],
+                )
+                .map_err(db_err)?;
+                let mut sel = conn
+                    .prepare("SELECT approval_id FROM pending_approvals WHERE agent_id = ?1 AND status = 'Pending'")
+                    .map_err(db_err)?;
+                let ids_raw: Vec<String> = sel
+                    .query_map(params![aid_s], |r| r.get(0))
+                    .map_err(db_err)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(db_err)?;
+                drop(sel);
+                for s in ids_raw {
+                    cancelled.push(ApprovalId(parse_uuid(&s, "approval_id")?));
+                }
+                conn.execute(
+                    "UPDATE pending_approvals
+                     SET status = 'Cancelled', decision_note = 'agent killed', decided_at_ms = ?1
+                     WHERE agent_id = ?2 AND status = 'Pending'",
+                    params![now_ms, aid_s],
                 )
                 .map_err(db_err)?;
             }
-            Ok(())
+            Ok(cancelled)
         })
     }
 
@@ -594,27 +818,18 @@ impl StateStore {
         })
     }
 
-    /// Loads all persisted agents, capabilities, and Zone 0/1 VCM pages for kernel restoration.
-    #[allow(clippy::type_complexity)]
-    pub fn load_all(
-        &self,
-    ) -> Result<
-        (
-            Vec<AgentInfo>,
-            Vec<CapabilityRecord>,
-            HashMap<AgentId, Vec<VcmPage>>,
-        ),
-        KernelError,
-    > {
+    /// Loads all persisted agents, capabilities, Zone 0/1 VCM pages, and token calibrations.
+    pub fn load_all(&self) -> Result<LoadedState, KernelError> {
         let conn = self.lock_conn()?;
         conn.execute_batch("BEGIN DEFERRED").map_err(db_err)?;
         let res = (|| {
             let mut agents = Vec::new();
+            let mut agent_calibrations = HashMap::new();
             let mut stmt = conn
                 .prepare(
                     "SELECT agent_id, name, role, parent_id, state, priority,
                             token_budget_total, token_budget_used, max_context_tokens,
-                            current_turn, created_at_ms, updated_at_ms
+                            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli
                      FROM agents
                      ORDER BY created_at_ms ASC, agent_id ASC",
                 )
@@ -633,9 +848,12 @@ impl StateStore {
                 let current_turn: i64 = row.get(9).map_err(db_err)?;
                 let created_at_ms: i64 = row.get(10).map_err(db_err)?;
                 let updated_at_ms: i64 = row.get(11).map_err(db_err)?;
+                let chars_per_token_milli: u32 = row.get(12).map_err(db_err)?;
+                let agent_id = AgentId(parse_uuid(&aid_s, "agent_id")?);
+                agent_calibrations.insert(agent_id, chars_per_token_milli.clamp(1000, 8000));
 
                 agents.push(AgentInfo {
-                    agent_id: AgentId(parse_uuid(&aid_s, "agent_id")?),
+                    agent_id,
                     name,
                     role: str_to_role(&role_s)?,
                     parent_id: match parent_s {
@@ -659,7 +877,7 @@ impl StateStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT cap_id, owner_agent_id, parent_cap_id, scope_json,
-                            expires_at_ms, revoked, created_at_ms
+                            expires_at_ms, revoked, created_at_ms, require_approval
                      FROM capabilities
                      ORDER BY created_at_ms ASC, cap_id ASC",
                 )
@@ -673,6 +891,7 @@ impl StateStore {
                 let expires_at_ms: i64 = row.get(4).map_err(db_err)?;
                 let revoked_i: i32 = row.get(5).map_err(db_err)?;
                 let created_at_ms: i64 = row.get(6).map_err(db_err)?;
+                let require_approval_i: i32 = row.get(7).map_err(db_err)?;
                 let scope: CapabilityScope = serde_json::from_str(&scope_json)
                     .map_err(|e| KernelError::Storage(format!("parse scope_json: {e}")))?;
 
@@ -687,6 +906,7 @@ impl StateStore {
                     expires_at_ms,
                     revoked: revoked_i != 0,
                     created_at_ms,
+                    require_approval: require_approval_i != 0,
                 });
             }
             drop(rows);
@@ -697,7 +917,8 @@ impl StateStore {
                 .prepare(
                     "SELECT page_id, agent_id, zone, seq, role, content,
                             tool_calls_json, tool_call_id, tool_group_id,
-                            token_count, priority, last_accessed_turn, evicted, created_at_ms
+                            token_count, priority, last_accessed_turn, evicted, created_at_ms,
+                            summary_covers_until_seq
                      FROM vcm_pages
                      ORDER BY agent_id ASC, zone ASC, seq ASC",
                 )
@@ -708,7 +929,12 @@ impl StateStore {
                 pages_by_agent.entry(page.agent_id).or_default().push(page);
             }
 
-            Ok((agents, caps, pages_by_agent))
+            Ok(LoadedState {
+                agents,
+                caps,
+                pages_by_agent,
+                agent_calibrations,
+            })
         })();
         let _ = conn.execute_batch("COMMIT");
         res
@@ -723,8 +949,6 @@ impl StateStore {
         coord_cap: &CapabilityRecord,
         now_ms: i64,
     ) -> Result<(), KernelError> {
-        let scope_json = serde_json::to_string(&coord_cap.scope)
-            .map_err(|e| KernelError::Storage(format!("serialize BoardAccess cap: {e}")))?;
         self.with_tx(now_ms, |conn| {
             conn.execute(
                 "INSERT INTO swarms (
@@ -756,22 +980,7 @@ impl StateStore {
                 ],
             )
             .map_err(db_err)?;
-            conn.execute(
-                "INSERT INTO capabilities (
-                    cap_id, owner_agent_id, parent_cap_id, scope_json,
-                    expires_at_ms, revoked, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    coord_cap.cap_id.to_string(),
-                    coord_cap.owner_agent_id.to_string(),
-                    coord_cap.parent_cap_id.map(|id| id.to_string()),
-                    scope_json,
-                    coord_cap.expires_at_ms,
-                    if coord_cap.revoked { 1i64 } else { 0i64 },
-                    coord_cap.created_at_ms,
-                ],
-            )
-            .map_err(db_err)?;
+            insert_cap_row(conn, coord_cap)?;
             Ok(())
         })
     }
@@ -857,6 +1066,12 @@ impl StateStore {
         self.with_tx(now_ms, |conn| {
             conn.execute(
                 "UPDATE swarms SET state = 'Closed', updated_at_ms = ?1 WHERE swarm_id = ?2",
+                params![now_ms, swarm_id.to_string()],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "UPDATE agent_triggers SET state = 'Disabled', updated_at_ms = ?1
+                 WHERE swarm_id = ?2 AND state != 'Disabled'",
                 params![now_ms, swarm_id.to_string()],
             )
             .map_err(db_err)?;
@@ -1171,7 +1386,8 @@ impl ContextSwapStore for StateStore {
             .prepare(
                 "SELECT page_id, agent_id, zone, seq, role, content,
                         tool_calls_json, tool_call_id, tool_group_id,
-                        token_count, priority, last_accessed_turn, evicted, created_at_ms
+                        token_count, priority, last_accessed_turn, evicted, created_at_ms,
+                        summary_covers_until_seq
                  FROM vcm_pages
                  WHERE page_id = ?1 AND agent_id = ?2 AND evicted = 1",
             )
@@ -1197,6 +1413,961 @@ impl ContextSwapStore for StateStore {
         )
         .map_err(db_err)?;
         Ok(())
+    }
+}
+
+fn approval_status_to_str(status: ApprovalStatus) -> &'static str {
+    match status {
+        ApprovalStatus::Pending => "Pending",
+        ApprovalStatus::Approved => "Approved",
+        ApprovalStatus::Denied => "Denied",
+        ApprovalStatus::Expired => "Expired",
+        ApprovalStatus::Cancelled => "Cancelled",
+    }
+}
+
+fn str_to_approval_status(s: &str) -> Result<ApprovalStatus, KernelError> {
+    match s {
+        "Pending" => Ok(ApprovalStatus::Pending),
+        "Approved" => Ok(ApprovalStatus::Approved),
+        "Denied" => Ok(ApprovalStatus::Denied),
+        "Expired" => Ok(ApprovalStatus::Expired),
+        "Cancelled" => Ok(ApprovalStatus::Cancelled),
+        other => Err(KernelError::Storage(format!(
+            "invalid approval status: {other}"
+        ))),
+    }
+}
+
+fn trigger_state_to_str(state: TriggerState) -> &'static str {
+    match state {
+        TriggerState::Active => "Active",
+        TriggerState::Paused => "Paused",
+        TriggerState::Disabled => "Disabled",
+    }
+}
+
+fn str_to_trigger_state(s: &str) -> Result<TriggerState, KernelError> {
+    match s {
+        "Active" => Ok(TriggerState::Active),
+        "Paused" => Ok(TriggerState::Paused),
+        "Disabled" => Ok(TriggerState::Disabled),
+        other => Err(KernelError::Storage(format!(
+            "invalid trigger state: {other}"
+        ))),
+    }
+}
+
+fn row_to_approval(row: &rusqlite::Row<'_>) -> Result<PendingApprovalRecord, KernelError> {
+    let aid_s: String = row.get(0).map_err(db_err)?;
+    let agent_s: String = row.get(1).map_err(db_err)?;
+    let cap_s: String = row.get(2).map_err(db_err)?;
+    let tool_name: String = row.get(3).map_err(db_err)?;
+    let action_summary: String = row.get(4).map_err(db_err)?;
+    let args_sha256: String = row.get(5).map_err(db_err)?;
+    let turn_gen: i64 = row.get(6).map_err(db_err)?;
+    let status_s: String = row.get(7).map_err(db_err)?;
+    let decision_note: Option<String> = row.get(8).map_err(db_err)?;
+    let created_at_ms: i64 = row.get(9).map_err(db_err)?;
+    let expires_at_ms: i64 = row.get(10).map_err(db_err)?;
+    let decided_at_ms: Option<i64> = row.get(11).map_err(db_err)?;
+
+    Ok(PendingApprovalRecord {
+        approval_id: ApprovalId(parse_uuid(&aid_s, "approval_id")?),
+        agent_id: AgentId(parse_uuid(&agent_s, "agent_id")?),
+        cap_id: CapId(parse_uuid(&cap_s, "cap_id")?),
+        tool_name,
+        action_summary,
+        args_sha256,
+        turn_gen: turn_gen.max(0) as u64,
+        status: str_to_approval_status(&status_s)?,
+        decision_note,
+        created_at_ms,
+        expires_at_ms,
+        decided_at_ms,
+    })
+}
+
+fn row_to_trigger(row: &rusqlite::Row<'_>) -> Result<TriggerInfo, KernelError> {
+    let tid_s: String = row.get(0).map_err(db_err)?;
+    let agent_s: String = row.get(1).map_err(db_err)?;
+    let name: String = row.get(2).map_err(db_err)?;
+    let kind_json: String = row.get(3).map_err(db_err)?;
+    let prompt: String = row.get(4).map_err(db_err)?;
+    let state_s: String = row.get(5).map_err(db_err)?;
+    let cooldown_ms: i64 = row.get(6).map_err(db_err)?;
+    let max_fires: i64 = row.get(7).map_err(db_err)?;
+    let fire_count: i64 = row.get(8).map_err(db_err)?;
+    let max_steps: i64 = row.get(9).map_err(db_err)?;
+    let consecutive_failures: i64 = row.get(10).map_err(db_err)?;
+    let last_fired_at_ms: Option<i64> = row.get(11).map_err(db_err)?;
+    let next_fire_ms: Option<i64> = row.get(12).map_err(db_err)?;
+    let last_seen_seq: i64 = row.get(13).map_err(db_err)?;
+    let created_at_ms: i64 = row.get(14).map_err(db_err)?;
+    let updated_at_ms: i64 = row.get(15).map_err(db_err)?;
+    let kind: TriggerKind = serde_json::from_str(&kind_json)
+        .map_err(|e| KernelError::Storage(format!("parse trigger kind_json: {e}")))?;
+
+    Ok(TriggerInfo {
+        trigger_id: TriggerId(parse_uuid(&tid_s, "trigger_id")?),
+        agent_id: AgentId(parse_uuid(&agent_s, "agent_id")?),
+        name,
+        kind,
+        prompt,
+        state: str_to_trigger_state(&state_s)?,
+        cooldown_ms: cooldown_ms.max(0) as u64,
+        max_fires: max_fires.max(0) as u32,
+        fire_count: fire_count.max(0) as u32,
+        max_steps: max_steps.max(0) as u32,
+        consecutive_failures: consecutive_failures.max(0) as u32,
+        last_fired_at_ms,
+        next_fire_ms,
+        last_seen_seq: last_seen_seq.max(0) as u64,
+        created_at_ms,
+        updated_at_ms,
+    })
+}
+
+fn row_to_stored_checkpoint(row: &rusqlite::Row<'_>) -> Result<StoredCheckpoint, KernelError> {
+    let cid_s: String = row.get(0).map_err(db_err)?;
+    let aid_s: String = row.get(1).map_err(db_err)?;
+    let label: String = row.get(2).map_err(db_err)?;
+    let cutoff_seq: i64 = row.get(3).map_err(db_err)?;
+    let current_turn: i64 = row.get(4).map_err(db_err)?;
+    let token_budget_used_at_cp: i64 = row.get(5).map_err(db_err)?;
+    let chars_per_token_milli: u32 = row.get(6).map_err(db_err)?;
+    let resident_json: String = row.get(7).map_err(db_err)?;
+    let created_at_ms: i64 = row.get(8).map_err(db_err)?;
+
+    let id_strings: Vec<String> = serde_json::from_str(&resident_json)
+        .map_err(|e| KernelError::Storage(format!("parse resident_page_ids_json: {e}")))?;
+    let mut resident_page_ids = Vec::with_capacity(id_strings.len());
+    for s in id_strings {
+        resident_page_ids.push(PageId(parse_uuid(&s, "resident_page_id")?));
+    }
+    let resident_page_count = resident_page_ids.len();
+    Ok(StoredCheckpoint {
+        info: CheckpointInfo {
+            checkpoint_id: CheckpointId(parse_uuid(&cid_s, "checkpoint_id")?),
+            agent_id: AgentId(parse_uuid(&aid_s, "agent_id")?),
+            label,
+            cutoff_seq: cutoff_seq.max(0) as u64,
+            current_turn: current_turn.max(0) as u64,
+            token_budget_used_at_cp: token_budget_used_at_cp.max(0) as u64,
+            chars_per_token_milli: chars_per_token_milli.clamp(1000, 8000),
+            resident_page_count,
+            created_at_ms,
+        },
+        resident_page_ids,
+    })
+}
+
+impl StateStore {
+    // ---- Checkpoints, Rewind, Fork & Compaction ----
+
+    pub fn persist_checkpoint(
+        &self,
+        info: &CheckpointInfo,
+        resident_page_ids: &[PageId],
+    ) -> Result<(), KernelError> {
+        let id_strings: Vec<String> = resident_page_ids.iter().map(|id| id.to_string()).collect();
+        let resident_json = serde_json::to_string(&id_strings)
+            .map_err(|e| KernelError::Storage(format!("serialize resident_page_ids: {e}")))?;
+        self.with_tx(info.created_at_ms, |conn| {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_checkpoints WHERE agent_id = ?1",
+                    params![info.agent_id.to_string()],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if count as usize >= MAX_CHECKPOINTS_PER_AGENT {
+                return Err(KernelError::MaxCheckpointsReached(
+                    MAX_CHECKPOINTS_PER_AGENT,
+                ));
+            }
+            conn.execute(
+                "INSERT INTO agent_checkpoints (
+                    checkpoint_id, agent_id, label, cutoff_seq, current_turn,
+                    token_budget_used_at_cp, chars_per_token_milli, resident_page_ids_json,
+                    created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    info.checkpoint_id.to_string(),
+                    info.agent_id.to_string(),
+                    info.label,
+                    info.cutoff_seq as i64,
+                    info.current_turn as i64,
+                    info.token_budget_used_at_cp as i64,
+                    info.chars_per_token_milli.clamp(1000, 8000),
+                    resident_json,
+                    info.created_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn list_checkpoints(&self, agent_id: AgentId) -> Result<Vec<CheckpointInfo>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT checkpoint_id, agent_id, label, cutoff_seq, current_turn,
+                        token_budget_used_at_cp, chars_per_token_milli, resident_page_ids_json,
+                        created_at_ms
+                 FROM agent_checkpoints
+                 WHERE agent_id = ?1
+                 ORDER BY cutoff_seq ASC, created_at_ms ASC",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt.query(params![agent_id.to_string()]).map_err(db_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(db_err)? {
+            out.push(row_to_stored_checkpoint(row)?.info);
+        }
+        Ok(out)
+    }
+
+    pub fn load_checkpoint(
+        &self,
+        checkpoint_id: CheckpointId,
+    ) -> Result<Option<StoredCheckpoint>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT checkpoint_id, agent_id, label, cutoff_seq, current_turn,
+                        token_budget_used_at_cp, chars_per_token_milli, resident_page_ids_json,
+                        created_at_ms
+                 FROM agent_checkpoints
+                 WHERE checkpoint_id = ?1",
+            )
+            .map_err(db_err)?;
+        stmt.query_row(params![checkpoint_id.to_string()], |row| {
+            Ok(row_to_stored_checkpoint(row))
+        })
+        .optional()
+        .map_err(db_err)?
+        .transpose()
+    }
+
+    pub fn delete_checkpoint(
+        &self,
+        agent_id: AgentId,
+        checkpoint_id: CheckpointId,
+        now_ms: i64,
+    ) -> Result<bool, KernelError> {
+        self.with_tx(now_ms, |conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM agent_checkpoints WHERE checkpoint_id = ?1 AND agent_id = ?2",
+                    params![checkpoint_id.to_string(), agent_id.to_string()],
+                )
+                .map_err(db_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn count_checkpoints(&self) -> Result<u64, KernelError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_checkpoints", [], |r| r.get(0))
+            .map_err(db_err)?;
+        Ok(count.max(0) as u64)
+    }
+
+    /// Atomically rewinds an agent to `checkpoint_id`, deleting post-checkpoint pages and
+    /// forward checkpoints, restoring exact `evicted` flags, `current_turn`, and
+    /// `chars_per_token_milli` while leaving `token_budget_used` monotonic.
+    pub fn persist_rewind(
+        &self,
+        agent_id: AgentId,
+        checkpoint_id: CheckpointId,
+        now_ms: i64,
+    ) -> Result<RewindTxResult, KernelError> {
+        self.with_tx(now_ms, |conn| {
+            let cp = conn
+                .query_row(
+                    "SELECT checkpoint_id, agent_id, label, cutoff_seq, current_turn,
+                            token_budget_used_at_cp, chars_per_token_milli, resident_page_ids_json,
+                            created_at_ms
+                     FROM agent_checkpoints
+                     WHERE checkpoint_id = ?1 AND agent_id = ?2",
+                    params![checkpoint_id.to_string(), agent_id.to_string()],
+                    |r| Ok(row_to_stored_checkpoint(r)),
+                )
+                .optional()
+                .map_err(db_err)?
+                .transpose()?
+                .ok_or(KernelError::CheckpointNotFound(checkpoint_id))?;
+
+            let cutoff = cp.info.cutoff_seq as i64;
+            let resident_set: HashSet<PageId> = cp.resident_page_ids.iter().copied().collect();
+
+            let mut del_stmt = conn
+                .prepare(
+                    "SELECT page_id FROM vcm_pages
+                     WHERE agent_id = ?1 AND zone = 'AppendOnlyHistory' AND seq > ?2",
+                )
+                .map_err(db_err)?;
+            let del_raw: Vec<String> = del_stmt
+                .query_map(params![agent_id.to_string(), cutoff], |r| r.get(0))
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            drop(del_stmt);
+            let mut deleted_page_ids = Vec::with_capacity(del_raw.len());
+            for s in del_raw {
+                deleted_page_ids.push(PageId(parse_uuid(&s, "page_id")?));
+            }
+
+            let mut ev_stmt = conn
+                .prepare(
+                    "SELECT page_id, evicted FROM vcm_pages
+                     WHERE agent_id = ?1 AND zone = 'AppendOnlyHistory' AND seq <= ?2",
+                )
+                .map_err(db_err)?;
+            let existing_rows: Vec<(String, i32)> = ev_stmt
+                .query_map(params![agent_id.to_string(), cutoff], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(db_err)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(db_err)?;
+            drop(ev_stmt);
+
+            let mut unevicted_page_ids = Vec::new();
+            let mut set_ev_stmt = conn
+                .prepare("UPDATE vcm_pages SET evicted = ?1 WHERE page_id = ?2")
+                .map_err(db_err)?;
+            for (pid_s, was_evicted_i) in existing_rows {
+                let pid = PageId(parse_uuid(&pid_s, "page_id")?);
+                let should_be_evicted = !resident_set.contains(&pid);
+                if was_evicted_i != 0 && !should_be_evicted {
+                    unevicted_page_ids.push(pid);
+                }
+                if (was_evicted_i != 0) != should_be_evicted {
+                    set_ev_stmt
+                        .execute(params![i32::from(should_be_evicted), pid_s])
+                        .map_err(db_err)?;
+                }
+            }
+            drop(set_ev_stmt);
+
+            conn.execute(
+                "DELETE FROM vcm_pages
+                 WHERE agent_id = ?1 AND zone = 'AppendOnlyHistory' AND seq > ?2",
+                params![agent_id.to_string(), cutoff],
+            )
+            .map_err(db_err)?;
+
+            let deleted_checkpoints = conn
+                .execute(
+                    "DELETE FROM agent_checkpoints
+                     WHERE agent_id = ?1 AND cutoff_seq > ?2",
+                    params![agent_id.to_string(), cutoff],
+                )
+                .map_err(db_err)?;
+
+            conn.execute(
+                "UPDATE agents
+                 SET current_turn = ?1, chars_per_token_milli = ?2, updated_at_ms = ?3
+                 WHERE agent_id = ?4 AND state NOT IN ('Terminated', 'Preempted')",
+                params![
+                    cp.info.current_turn as i64,
+                    cp.info.chars_per_token_milli.clamp(1000, 8000),
+                    now_ms,
+                    agent_id.to_string(),
+                ],
+            )
+            .map_err(db_err)?;
+
+            let mut p_stmt = conn
+                .prepare(
+                    "SELECT page_id, agent_id, zone, seq, role, content,
+                            tool_calls_json, tool_call_id, tool_group_id,
+                            token_count, priority, last_accessed_turn, evicted, created_at_ms,
+                            summary_covers_until_seq
+                     FROM vcm_pages
+                     WHERE agent_id = ?1
+                     ORDER BY zone ASC, seq ASC",
+                )
+                .map_err(db_err)?;
+            let mut p_rows = p_stmt
+                .query(params![agent_id.to_string()])
+                .map_err(db_err)?;
+            let mut restored_pages = Vec::new();
+            while let Some(row) = p_rows.next().map_err(db_err)? {
+                restored_pages.push(row_to_page(row)?);
+            }
+
+            Ok(RewindTxResult {
+                deleted_page_ids,
+                unevicted_page_ids,
+                deleted_checkpoints,
+                restored_pages,
+                current_turn: cp.info.current_turn,
+                chars_per_token_milli: cp.info.chars_per_token_milli,
+            })
+        })
+    }
+
+    /// Atomically persists an independent root-Elephant fork copying Zone 0 + Zone 1 pages
+    /// `<= cutoff_seq` with fresh `PageId`s (using `checkpoint_resident_ids` if forking from a
+    /// checkpoint to preserve exact historical residency).
+    pub fn persist_fork(
+        &self,
+        prepared: &PreparedSpawn,
+        source_agent_id: AgentId,
+        cutoff_seq: u64,
+        checkpoint_resident_ids: Option<&[PageId]>,
+        chars_per_token_milli: u32,
+    ) -> Result<ForkCopyResult, KernelError> {
+        let now_ms = prepared.agent.updated_at_ms;
+        let fork_id = prepared.agent.agent_id;
+        let resident_set: Option<HashSet<PageId>> =
+            checkpoint_resident_ids.map(|ids| ids.iter().copied().collect());
+        self.with_tx(now_ms, |conn| {
+            insert_agent_row(conn, &prepared.agent, chars_per_token_milli)?;
+            for cap in &prepared.capabilities {
+                insert_cap_row(conn, cap)?;
+            }
+
+            // Copy Zone 0 + Zone 1 pages <= cutoff_seq from source with fresh PageIds.
+            let mut stmt = conn
+                .prepare(
+                    "SELECT page_id, agent_id, zone, seq, role, content,
+                            tool_calls_json, tool_call_id, tool_group_id,
+                            token_count, priority, last_accessed_turn, evicted, created_at_ms,
+                            summary_covers_until_seq
+                     FROM vcm_pages
+                     WHERE agent_id = ?1 AND (zone = 'PinnedSystem' OR seq <= ?2)
+                     ORDER BY zone ASC, seq ASC",
+                )
+                .map_err(db_err)?;
+            let mut rows = stmt
+                .query(params![source_agent_id.to_string(), cutoff_seq as i64])
+                .map_err(db_err)?;
+            let mut source_pages = Vec::new();
+            while let Some(row) = rows.next().map_err(db_err)? {
+                source_pages.push(row_to_page(row)?);
+            }
+            drop(rows);
+            drop(stmt);
+
+            let mut copied_pages = Vec::with_capacity(source_pages.len());
+            let mut copied_evicted_pages = Vec::new();
+            let mut saw_zone0 = false;
+            for mut p in source_pages {
+                let src_pid = p.page_id;
+                p.page_id = PageId::new();
+                p.agent_id = fork_id;
+                if p.zone == VcmZone::PinnedSystem {
+                    saw_zone0 = true;
+                    p.evicted = false;
+                } else if let Some(ref set) = resident_set {
+                    p.evicted = !set.contains(&src_pid);
+                }
+                insert_page_row(conn, &p)?;
+                if p.evicted && p.zone == VcmZone::AppendOnlyHistory {
+                    copied_evicted_pages.push(p.clone());
+                }
+                copied_pages.push(p);
+            }
+            if !saw_zone0 {
+                let mut z0 = prepared.zone0_page.clone();
+                z0.agent_id = fork_id;
+                insert_page_row(conn, &z0)?;
+                copied_pages.insert(0, z0);
+            }
+            Ok(ForkCopyResult {
+                copied_pages,
+                copied_evicted_pages,
+            })
+        })
+    }
+
+    /// Atomically persists a VCM compaction: marks source pages evicted, inserts the summary
+    /// page with `summary_covers_until_seq`, updates `token_budget_used`, and transitions
+    /// the agent back to `Ready`.
+    pub fn persist_vcm_compact(
+        &self,
+        agent_id: AgentId,
+        evicted_page_ids: &[PageId],
+        summary_page: &VcmPage,
+        budget_used: u64,
+        chars_per_token_milli: u32,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        self.with_tx(now_ms, |conn| {
+            let mut stmt = conn
+                .prepare("UPDATE vcm_pages SET evicted = 1 WHERE page_id = ?1 AND agent_id = ?2")
+                .map_err(db_err)?;
+            for pid in evicted_page_ids {
+                stmt.execute(params![pid.to_string(), agent_id.to_string()])
+                    .map_err(db_err)?;
+            }
+            drop(stmt);
+            insert_page_row(conn, summary_page)?;
+            conn.execute(
+                "UPDATE agents
+                 SET token_budget_used = ?1, state = 'Ready', chars_per_token_milli = ?2, updated_at_ms = ?3
+                 WHERE agent_id = ?4 AND state NOT IN ('Terminated', 'Preempted')",
+                params![
+                    budget_used as i64,
+                    chars_per_token_milli.clamp(1000, 8000),
+                    now_ms,
+                    agent_id.to_string(),
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    // ---- HITL Pending Approvals ----
+
+    pub fn persist_pending_approval(
+        &self,
+        record: &PendingApprovalRecord,
+    ) -> Result<(), KernelError> {
+        self.with_tx(record.created_at_ms, |conn| {
+            let pending_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM pending_approvals WHERE status = 'Pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if pending_count as usize >= MAX_PENDING_APPROVALS {
+                return Err(KernelError::MaxPendingApprovalsReached(
+                    MAX_PENDING_APPROVALS,
+                ));
+            }
+            conn.execute(
+                "INSERT INTO pending_approvals (
+                    approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
+                    turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                params![
+                    record.approval_id.to_string(),
+                    record.agent_id.to_string(),
+                    record.cap_id.to_string(),
+                    record.tool_name,
+                    record.action_summary,
+                    record.args_sha256,
+                    record.turn_gen as i64,
+                    approval_status_to_str(record.status),
+                    record.decision_note,
+                    record.created_at_ms,
+                    record.expires_at_ms,
+                    record.decided_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn load_pending_approval(
+        &self,
+        approval_id: ApprovalId,
+    ) -> Result<Option<PendingApprovalRecord>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
+                        turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
+                 FROM pending_approvals WHERE approval_id = ?1",
+            )
+            .map_err(db_err)?;
+        stmt.query_row(params![approval_id.to_string()], |row| {
+            Ok(row_to_approval(row))
+        })
+        .optional()
+        .map_err(db_err)?
+        .transpose()
+    }
+
+    /// Atomically decides a single-use `Pending` approval if it exists and has not expired.
+    /// Returns `ApprovalNotFound` when the row does not exist and `InvalidInput` when it is
+    /// no longer `Pending` or already past `expires_at_ms`.
+    pub fn decide_pending_approval_atomic(
+        &self,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        note: Option<&str>,
+        now_ms: i64,
+    ) -> Result<PendingApprovalRecord, KernelError> {
+        let new_status = match decision {
+            ApprovalDecision::Approved => ApprovalStatus::Approved,
+            ApprovalDecision::Denied => ApprovalStatus::Denied,
+        };
+        self.with_tx(now_ms, |conn| {
+            let existing: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT status, expires_at_ms FROM pending_approvals WHERE approval_id = ?1",
+                    params![approval_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((status_s, expires_at_ms)) = existing else {
+                return Err(KernelError::ApprovalNotFound(approval_id));
+            };
+            let changed = conn
+                .execute(
+                    "UPDATE pending_approvals
+                     SET status = ?1, decision_note = ?2, decided_at_ms = ?3
+                     WHERE approval_id = ?4 AND status = 'Pending' AND ?3 < expires_at_ms",
+                    params![
+                        approval_status_to_str(new_status),
+                        note,
+                        now_ms,
+                        approval_id.to_string(),
+                    ],
+                )
+                .map_err(db_err)?;
+            if changed == 0 {
+                if status_s == "Pending" && now_ms >= expires_at_ms {
+                    return Err(KernelError::InvalidInput(format!(
+                        "approval {approval_id} has expired"
+                    )));
+                }
+                return Err(KernelError::InvalidInput(format!(
+                    "approval {approval_id} is already {status_s}"
+                )));
+            }
+            let updated = conn
+                .query_row(
+                    "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
+                            turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
+                     FROM pending_approvals WHERE approval_id = ?1",
+                    params![approval_id.to_string()],
+                    |r| Ok(row_to_approval(r)),
+                )
+                .map_err(db_err)??;
+            Ok(updated)
+        })
+    }
+
+    /// Idempotently marks a `Pending` approval as `Expired` or `Cancelled`.
+    /// Returns `true` iff this call performed the transition.
+    pub fn expire_or_cancel_pending_approval(
+        &self,
+        approval_id: ApprovalId,
+        new_status: ApprovalStatus,
+        note: &str,
+        now_ms: i64,
+    ) -> Result<bool, KernelError> {
+        debug_assert!(matches!(
+            new_status,
+            ApprovalStatus::Expired | ApprovalStatus::Cancelled
+        ));
+        self.with_tx(now_ms, |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE pending_approvals
+                     SET status = ?1, decision_note = ?2, decided_at_ms = ?3
+                     WHERE approval_id = ?4 AND status = 'Pending'",
+                    params![
+                        approval_status_to_str(new_status),
+                        note,
+                        now_ms,
+                        approval_id.to_string(),
+                    ],
+                )
+                .map_err(db_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn list_pending_approvals(
+        &self,
+        agent_id: Option<AgentId>,
+        status: Option<ApprovalStatus>,
+    ) -> Result<Vec<PendingApprovalRecord>, KernelError> {
+        let conn = self.lock_conn()?;
+        let (sql, p1, p2): (&str, Option<String>, Option<String>) = match (agent_id, status) {
+            (None, None) => (
+                "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
+                        turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
+                 FROM pending_approvals ORDER BY created_at_ms DESC",
+                None,
+                None,
+            ),
+            (Some(a), None) => (
+                "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
+                        turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
+                 FROM pending_approvals WHERE agent_id = ?1 ORDER BY created_at_ms DESC",
+                Some(a.to_string()),
+                None,
+            ),
+            (None, Some(s)) => (
+                "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
+                        turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
+                 FROM pending_approvals WHERE status = ?1 ORDER BY created_at_ms DESC",
+                Some(approval_status_to_str(s).to_string()),
+                None,
+            ),
+            (Some(a), Some(s)) => (
+                "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
+                        turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
+                 FROM pending_approvals WHERE agent_id = ?1 AND status = ?2 ORDER BY created_at_ms DESC",
+                Some(a.to_string()),
+                Some(approval_status_to_str(s).to_string()),
+            ),
+        };
+        let mut stmt = conn.prepare(sql).map_err(db_err)?;
+        let mut out = Vec::new();
+        match (p1, p2) {
+            (None, None) => {
+                let mut rows = stmt.query([]).map_err(db_err)?;
+                while let Some(r) = rows.next().map_err(db_err)? {
+                    out.push(row_to_approval(r)?);
+                }
+            }
+            (Some(a), None) => {
+                let mut rows = stmt.query(params![a]).map_err(db_err)?;
+                while let Some(r) = rows.next().map_err(db_err)? {
+                    out.push(row_to_approval(r)?);
+                }
+            }
+            (Some(a), Some(b)) => {
+                let mut rows = stmt.query(params![a, b]).map_err(db_err)?;
+                while let Some(r) = rows.next().map_err(db_err)? {
+                    out.push(row_to_approval(r)?);
+                }
+            }
+            (None, Some(_)) => unreachable!(),
+        }
+        Ok(out)
+    }
+
+    pub fn count_pending_approvals(&self) -> Result<u64, KernelError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pending_approvals WHERE status = 'Pending'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(count.max(0) as u64)
+    }
+
+    // ---- Autonomous Triggers ----
+
+    pub fn persist_trigger_create(&self, trigger: &TriggerInfo) -> Result<(), KernelError> {
+        let kind_json = serde_json::to_string(&trigger.kind)
+            .map_err(|e| KernelError::Storage(format!("serialize trigger kind: {e}")))?;
+        let swarm_id_s = match &trigger.kind {
+            TriggerKind::SwarmMention { swarm_id, .. } => Some(swarm_id.to_string()),
+            _ => None,
+        };
+        self.with_tx(trigger.created_at_ms, |conn| {
+            let total: i64 = conn
+                .query_row("SELECT COUNT(*) FROM agent_triggers", [], |r| r.get(0))
+                .map_err(db_err)?;
+            if total as usize >= MAX_TRIGGERS {
+                return Err(KernelError::MaxTriggersReached(MAX_TRIGGERS));
+            }
+            let per_agent: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM agent_triggers WHERE agent_id = ?1",
+                    params![trigger.agent_id.to_string()],
+                    |r| r.get(0),
+                )
+                .map_err(db_err)?;
+            if per_agent as usize >= MAX_TRIGGERS_PER_AGENT {
+                return Err(KernelError::MaxTriggersReached(MAX_TRIGGERS_PER_AGENT));
+            }
+            conn.execute(
+                "INSERT INTO agent_triggers (
+                    trigger_id, agent_id, name, kind_json, swarm_id, prompt, state,
+                    cooldown_ms, max_fires, fire_count, max_steps, consecutive_failures,
+                    last_fired_at_ms, next_fire_ms, last_seen_seq, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                params![
+                    trigger.trigger_id.to_string(),
+                    trigger.agent_id.to_string(),
+                    trigger.name,
+                    kind_json,
+                    swarm_id_s,
+                    trigger.prompt,
+                    trigger_state_to_str(trigger.state),
+                    trigger.cooldown_ms as i64,
+                    trigger.max_fires as i64,
+                    trigger.fire_count as i64,
+                    trigger.max_steps as i64,
+                    trigger.consecutive_failures as i64,
+                    trigger.last_fired_at_ms,
+                    trigger.next_fire_ms,
+                    trigger.last_seen_seq as i64,
+                    trigger.created_at_ms,
+                    trigger.updated_at_ms,
+                ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    pub fn load_trigger(&self, trigger_id: TriggerId) -> Result<Option<TriggerInfo>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT trigger_id, agent_id, name, kind_json, prompt, state,
+                        cooldown_ms, max_fires, fire_count, max_steps, consecutive_failures,
+                        last_fired_at_ms, next_fire_ms, last_seen_seq, created_at_ms, updated_at_ms
+                 FROM agent_triggers WHERE trigger_id = ?1",
+            )
+            .map_err(db_err)?;
+        stmt.query_row(params![trigger_id.to_string()], |r| Ok(row_to_trigger(r)))
+            .optional()
+            .map_err(db_err)?
+            .transpose()
+    }
+
+    pub fn persist_trigger_update(&self, trigger: &TriggerInfo) -> Result<bool, KernelError> {
+        self.with_tx(trigger.updated_at_ms, |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE agent_triggers
+                     SET state = ?1, fire_count = ?2, consecutive_failures = ?3,
+                         last_fired_at_ms = ?4, next_fire_ms = ?5, last_seen_seq = ?6,
+                         updated_at_ms = ?7
+                     WHERE trigger_id = ?8",
+                    params![
+                        trigger_state_to_str(trigger.state),
+                        trigger.fire_count as i64,
+                        trigger.consecutive_failures as i64,
+                        trigger.last_fired_at_ms,
+                        trigger.next_fire_ms,
+                        trigger.last_seen_seq as i64,
+                        trigger.updated_at_ms,
+                        trigger.trigger_id.to_string(),
+                    ],
+                )
+                .map_err(db_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn persist_trigger_delete(
+        &self,
+        trigger_id: TriggerId,
+        now_ms: i64,
+    ) -> Result<bool, KernelError> {
+        self.with_tx(now_ms, |conn| {
+            let changed = conn
+                .execute(
+                    "DELETE FROM agent_triggers WHERE trigger_id = ?1",
+                    params![trigger_id.to_string()],
+                )
+                .map_err(db_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn list_triggers(
+        &self,
+        agent_id: Option<AgentId>,
+    ) -> Result<Vec<TriggerInfo>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut out = Vec::new();
+        if let Some(aid) = agent_id {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT trigger_id, agent_id, name, kind_json, prompt, state,
+                            cooldown_ms, max_fires, fire_count, max_steps, consecutive_failures,
+                            last_fired_at_ms, next_fire_ms, last_seen_seq, created_at_ms, updated_at_ms
+                     FROM agent_triggers WHERE agent_id = ?1 ORDER BY created_at_ms ASC",
+                )
+                .map_err(db_err)?;
+            let mut rows = stmt.query(params![aid.to_string()]).map_err(db_err)?;
+            while let Some(r) = rows.next().map_err(db_err)? {
+                out.push(row_to_trigger(r)?);
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT trigger_id, agent_id, name, kind_json, prompt, state,
+                            cooldown_ms, max_fires, fire_count, max_steps, consecutive_failures,
+                            last_fired_at_ms, next_fire_ms, last_seen_seq, created_at_ms, updated_at_ms
+                     FROM agent_triggers ORDER BY created_at_ms ASC",
+                )
+                .map_err(db_err)?;
+            let mut rows = stmt.query([]).map_err(db_err)?;
+            while let Some(r) = rows.next().map_err(db_err)? {
+                out.push(row_to_trigger(r)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn load_active_triggers(&self) -> Result<Vec<TriggerInfo>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT trigger_id, agent_id, name, kind_json, prompt, state,
+                        cooldown_ms, max_fires, fire_count, max_steps, consecutive_failures,
+                        last_fired_at_ms, next_fire_ms, last_seen_seq, created_at_ms, updated_at_ms
+                 FROM agent_triggers WHERE state = 'Active' ORDER BY created_at_ms ASC",
+            )
+            .map_err(db_err)?;
+        let mut rows = stmt.query([]).map_err(db_err)?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next().map_err(db_err)? {
+            out.push(row_to_trigger(r)?);
+        }
+        Ok(out)
+    }
+
+    pub fn count_active_triggers(&self) -> Result<u64, KernelError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM agent_triggers WHERE state = 'Active'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(count.max(0) as u64)
+    }
+
+    pub fn disable_triggers_for_agent(
+        &self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<usize, KernelError> {
+        self.with_tx(now_ms, |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE agent_triggers SET state = 'Disabled', updated_at_ms = ?1
+                     WHERE agent_id = ?2 AND state != 'Disabled'",
+                    params![now_ms, agent_id.to_string()],
+                )
+                .map_err(db_err)?;
+            Ok(changed)
+        })
+    }
+
+    pub fn disable_triggers_for_swarm(
+        &self,
+        swarm_id: SwarmId,
+        now_ms: i64,
+    ) -> Result<usize, KernelError> {
+        self.with_tx(now_ms, |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE agent_triggers SET state = 'Disabled', updated_at_ms = ?1
+                     WHERE swarm_id = ?2 AND state != 'Disabled'",
+                    params![now_ms, swarm_id.to_string()],
+                )
+                .map_err(db_err)?;
+            Ok(changed)
+        })
     }
 }
 
@@ -1227,6 +2398,7 @@ mod tests {
                     }],
                     path_bounds: None,
                     ttl_secs: Some(3600),
+                    require_approval: false,
                 },
                 1000,
             )
@@ -1255,6 +2427,7 @@ mod tests {
             last_accessed_turn: 1,
             evicted: false,
             created_at_ms: 1001,
+            summary_covers_until_seq: None,
         };
         store.save_page(&p).unwrap();
 
@@ -1282,10 +2455,14 @@ mod tests {
         assert_eq!(loaded.tool_group_id, Some(gid));
         assert_eq!(loaded.tool_calls.unwrap()[0].call_id, "c1");
 
-        let (agents, caps, pages) = store.load_all().unwrap();
-        assert_eq!(agents.len(), 1);
-        assert_eq!(caps.len(), 1);
-        assert_eq!(pages[&aid].len(), 2);
+        let loaded_state = store.load_all().unwrap();
+        assert_eq!(loaded_state.agents.len(), 1);
+        assert_eq!(loaded_state.caps.len(), 1);
+        assert_eq!(loaded_state.pages_by_agent[&aid].len(), 2);
+        assert_eq!(
+            loaded_state.agent_calibrations[&aid],
+            DEFAULT_CHARS_PER_TOKEN_MILLI
+        );
     }
 
     #[test]
@@ -1318,13 +2495,13 @@ mod tests {
         }
 
         let reconciled = store.reconcile_on_startup(9999).unwrap();
-        assert_eq!(reconciled.len(), 2);
-        assert!(reconciled.contains(&a_inf.agent_id));
-        assert!(reconciled.contains(&a_wait.agent_id));
+        assert_eq!(reconciled.interrupted_agents.len(), 2);
+        assert!(reconciled.interrupted_agents.contains(&a_inf.agent_id));
+        assert!(reconciled.interrupted_agents.contains(&a_wait.agent_id));
 
-        let (agents, _, _) = store.load_all().unwrap();
+        let loaded = store.load_all().unwrap();
         let by_id: HashMap<AgentId, AgentInfo> =
-            agents.into_iter().map(|a| (a.agent_id, a)).collect();
+            loaded.agents.into_iter().map(|a| (a.agent_id, a)).collect();
         assert_eq!(by_id[&a_ready.agent_id].state, AgentState::Ready);
         assert_eq!(by_id[&a_inf.agent_id].state, AgentState::Interrupted);
         assert_eq!(by_id[&a_inf.agent_id].updated_at_ms, 9999);
@@ -1365,6 +2542,7 @@ mod tests {
                     initial_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
+                    require_approval: false,
                 },
                 1000,
             )
@@ -1384,6 +2562,7 @@ mod tests {
             expires_at_ms: 99_999,
             revoked: false,
             created_at_ms: 2500,
+            require_approval: false,
         };
         store.save_cap(&cap, 2500).unwrap();
         assert_eq!(store.load_last_seen_ms().unwrap(), Some(2500));
@@ -1413,6 +2592,7 @@ mod tests {
             last_accessed_turn: 1,
             evicted: false,
             created_at_ms: 3000,
+            summary_covers_until_seq: None,
         };
         store.persist_history_append(&p, &[]).unwrap();
         assert_eq!(store.load_last_seen_ms().unwrap(), Some(3000));
@@ -1446,6 +2626,7 @@ mod tests {
                     initial_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
+                    require_approval: false,
                 },
                 1000,
             )
@@ -1461,9 +2642,13 @@ mod tests {
         store
             .update_agent_budget_and_state(aid, 50, AgentState::Ready, 1003)
             .unwrap();
-        let (agents, _, _) = store.load_all().unwrap();
-        let a = agents.iter().find(|a| a.agent_id == aid).unwrap();
+        store
+            .update_agent_turn_budget_and_state(aid, 75, 5, AgentState::Ready, 1004)
+            .unwrap();
+        let loaded = store.load_all().unwrap();
+        let a = loaded.agents.iter().find(|a| a.agent_id == aid).unwrap();
         assert_eq!(a.state, AgentState::Terminated);
         assert_eq!(a.token_budget_used, 0);
+        assert_eq!(a.current_turn, 0);
     }
 }

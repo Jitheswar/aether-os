@@ -1,9 +1,10 @@
 mod format;
 
 use aether_proto::{
-    read_frame, write_frame, AgentId, AgentRole, CapId, CapabilityScope, ErrorCode, HttpMethod,
-    PageId, ProtocolError, RequestEnvelope, ResponseEnvelope, ResponsePayload, SwarmId,
-    SwarmTaskSpec, SyscallRequest, SyscallResponse,
+    read_frame, write_frame, AgentId, AgentRole, ApprovalDecision, ApprovalId, ApprovalStatus,
+    CapId, CapabilityScope, CheckpointId, ErrorCode, HttpMethod, PageId, ProtocolError,
+    RequestEnvelope, ResponseEnvelope, ResponsePayload, SwarmId, SwarmTaskSpec, SyscallRequest,
+    SyscallResponse, TriggerId, TriggerKind,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::io::{Read, Write};
@@ -101,10 +102,20 @@ enum Command {
         #[command(subcommand)]
         command: SemfsCommand,
     },
-    /// Virtual Context Memory inspection and fault-in
+    /// Virtual Context Memory inspection, fault-in, and compaction
     Vcm {
         #[command(subcommand)]
         command: VcmCommand,
+    },
+    /// Human-in-the-loop capability approval commands
+    Approval {
+        #[command(subcommand)]
+        command: ApprovalCommand,
+    },
+    /// Autonomous agent trigger commands
+    Trigger {
+        #[command(subcommand)]
+        command: TriggerCommand,
     },
     /// Subscribe/list recent kernel events
     Events {
@@ -145,6 +156,28 @@ enum AgentCommand {
     Kill {
         agent_id: Uuid,
     },
+    /// Create a checkpoint of an agent's resident VCM state
+    Checkpoint {
+        agent_id: Uuid,
+        #[arg(long)]
+        label: String,
+    },
+    /// List checkpoints for an agent
+    Checkpoints {
+        agent_id: Uuid,
+    },
+    /// Delete a checkpoint for an agent
+    CheckpointDelete {
+        agent_id: Uuid,
+        checkpoint_id: Uuid,
+    },
+    /// Rewind an agent linearly to a checkpoint
+    Rewind {
+        agent_id: Uuid,
+        checkpoint_id: Uuid,
+    },
+    /// Fork an independent root Elephant from an agent or checkpoint
+    Fork(AgentForkArgs),
     /// Atomically delegate a task to an ephemeral read-only Goldfish child
     Delegate {
         parent_id: Uuid,
@@ -226,24 +259,29 @@ impl From<HttpMethodArg> for HttpMethod {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ApprovalStatusArg {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+impl From<ApprovalStatusArg> for ApprovalStatus {
+    fn from(value: ApprovalStatusArg) -> Self {
+        match value {
+            ApprovalStatusArg::Pending => ApprovalStatus::Pending,
+            ApprovalStatusArg::Approved => ApprovalStatus::Approved,
+            ApprovalStatusArg::Denied => ApprovalStatus::Denied,
+            ApprovalStatusArg::Expired => ApprovalStatus::Expired,
+            ApprovalStatusArg::Cancelled => ApprovalStatus::Cancelled,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
-struct AgentSpawnArgs {
-    #[arg(long)]
-    name: String,
-    #[arg(long, value_enum)]
-    role: RoleArg,
-    #[arg(long)]
-    parent: Option<Uuid>,
-    #[arg(long, default_value = "")]
-    system_prompt: String,
-    #[arg(long, default_value_t = 4096)]
-    token_budget: u64,
-    #[arg(long, default_value_t = 8192)]
-    max_context: u32,
-    #[arg(long, default_value_t = 100)]
-    priority: u8,
-    #[arg(long, default_value_t = 3600)]
-    ttl_secs: u64,
+struct ScopeFlags {
     #[arg(long = "fs-read")]
     fs_read: Vec<PathBuf>,
     #[arg(long = "fs-write")]
@@ -274,8 +312,101 @@ struct AgentSpawnArgs {
     board: Vec<String>,
     #[arg(long = "scope-json")]
     scope_json: Vec<String>,
+}
+
+impl ScopeFlags {
+    fn into_scopes(self) -> Result<Vec<CapabilityScope>, ProtocolError> {
+        let mut scopes = Vec::new();
+        for root in self.fs_read {
+            scopes.push(CapabilityScope::FsRead { root });
+        }
+        for root in self.fs_write {
+            scopes.push(CapabilityScope::FsWrite { root });
+        }
+        for path_prefix in self.semfs_query {
+            scopes.push(CapabilityScope::SemFsQuery { path_prefix });
+        }
+        for root in self.semfs_write {
+            scopes.push(CapabilityScope::SemFsWrite { root });
+        }
+        if let Some(max_tokens_per_turn) = self.infer_max_tokens {
+            scopes.push(CapabilityScope::Infer {
+                max_tokens_per_turn,
+            });
+        }
+        if !self.net_host.is_empty() {
+            let methods = parse_net_methods_csv(self.net_methods.as_deref())?;
+            scopes.push(build_net_scope(
+                self.net_host,
+                self.net_port,
+                self.net_allow_http,
+                self.net_max_bytes,
+                methods,
+            ));
+        }
+        if let (Some(max_children), Some(max_child_budget)) =
+            (self.delegate_max_children, self.delegate_max_budget)
+        {
+            let allow_roles = parse_delegate_roles_csv(self.delegate_roles.as_deref())?;
+            scopes.push(CapabilityScope::Delegate {
+                max_children,
+                max_child_budget,
+                allow_roles,
+            });
+        }
+        for raw in self.board {
+            scopes.push(parse_board_spec(&raw)?);
+        }
+        for raw in self.scope_json {
+            scopes.push(parse_scope_json(&raw)?);
+        }
+        Ok(scopes)
+    }
+}
+
+#[derive(Debug, Args)]
+struct AgentSpawnArgs {
+    #[arg(long)]
+    name: String,
+    #[arg(long, value_enum)]
+    role: RoleArg,
+    #[arg(long)]
+    parent: Option<Uuid>,
+    #[arg(long, default_value = "")]
+    system_prompt: String,
+    #[arg(long, default_value_t = 4096)]
+    token_budget: u64,
+    #[arg(long, default_value_t = 8192)]
+    max_context: u32,
+    #[arg(long, default_value_t = 100)]
+    priority: u8,
+    #[arg(long, default_value_t = 3600)]
+    ttl_secs: u64,
+    #[arg(long)]
+    require_approval: bool,
+    #[command(flatten)]
+    scopes: ScopeFlags,
     #[arg(long = "path-bound")]
     path_bound: Vec<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct AgentForkArgs {
+    source_agent_id: Uuid,
+    #[arg(long)]
+    checkpoint: Option<Uuid>,
+    #[arg(long)]
+    name: String,
+    #[arg(long)]
+    token_budget: u64,
+    #[arg(long)]
+    priority: Option<u8>,
+    #[arg(long)]
+    ttl_secs: Option<u64>,
+    #[arg(long)]
+    require_approval: bool,
+    #[command(flatten)]
+    scopes: ScopeFlags,
 }
 
 #[derive(Debug, Args)]
@@ -377,6 +508,28 @@ fn parse_delegate_roles_csv(raw: Option<&str>) -> Result<Vec<AgentRole>, Protoco
         });
     }
     Ok(out)
+}
+
+fn parse_swarm_mention_spec(raw: &str) -> Result<TriggerKind, ProtocolError> {
+    let (id_str, tag_str) = raw.split_once(':').ok_or_else(|| ProtocolError {
+        code: ErrorCode::InvalidRequest,
+        message: format!("invalid --swarm-mention '{raw}': expected SWARM_ID:TAG"),
+    })?;
+    let uuid = Uuid::parse_str(id_str.trim()).map_err(|e| ProtocolError {
+        code: ErrorCode::InvalidRequest,
+        message: format!("invalid swarm UUID in --swarm-mention '{raw}': {e}"),
+    })?;
+    let mention_tag = tag_str.trim();
+    if mention_tag.is_empty() {
+        return Err(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            message: format!("invalid --swarm-mention '{raw}': tag cannot be empty"),
+        });
+    }
+    Ok(TriggerKind::SwarmMention {
+        swarm_id: SwarmId(uuid),
+        mention_tag: mention_tag.to_string(),
+    })
 }
 
 fn parse_board_spec(raw: &str) -> Result<CapabilityScope, ProtocolError> {
@@ -484,6 +637,8 @@ enum CapCommand {
         scope: SingleScopeArgs,
         #[arg(long)]
         ttl_secs: Option<u64>,
+        #[arg(long)]
+        require_approval: bool,
     },
     Attenuate {
         parent_cap_id: Uuid,
@@ -493,6 +648,8 @@ enum CapCommand {
         scope: SingleScopeArgs,
         #[arg(long)]
         ttl_secs: Option<u64>,
+        #[arg(long)]
+        require_approval: bool,
     },
     Revoke {
         cap_id: Uuid,
@@ -630,8 +787,81 @@ enum SemfsCommand {
 
 #[derive(Debug, Subcommand)]
 enum VcmCommand {
-    Inspect { agent_id: Uuid },
-    FaultIn { agent_id: Uuid, page_id: Uuid },
+    Inspect {
+        agent_id: Uuid,
+    },
+    FaultIn {
+        agent_id: Uuid,
+        page_id: Uuid,
+    },
+    Compact {
+        agent_id: Uuid,
+        #[arg(long)]
+        preserve_recent: Option<usize>,
+        #[arg(long)]
+        max_summary_tokens: Option<u32>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ApprovalCommand {
+    List {
+        #[arg(long)]
+        agent: Option<Uuid>,
+        #[arg(long, value_enum)]
+        status: Option<ApprovalStatusArg>,
+    },
+    Approve {
+        approval_id: Uuid,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Deny {
+        approval_id: Uuid,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TriggerCommand {
+    Create(TriggerCreateArgs),
+    List {
+        #[arg(long)]
+        agent: Option<Uuid>,
+    },
+    Pause {
+        trigger_id: Uuid,
+    },
+    Resume {
+        trigger_id: Uuid,
+    },
+    Delete {
+        trigger_id: Uuid,
+    },
+}
+
+#[derive(Debug, Args)]
+#[command(group(ArgGroup::new("trigger_kind").required(true).multiple(false)))]
+struct TriggerCreateArgs {
+    #[arg(long)]
+    agent: Uuid,
+    #[arg(long)]
+    name: String,
+    #[arg(long, group = "trigger_kind")]
+    interval_ms: Option<u64>,
+    #[arg(long, group = "trigger_kind")]
+    one_shot_delay_ms: Option<u64>,
+    #[arg(long, group = "trigger_kind")]
+    swarm_mention: Option<String>,
+    #[arg(long)]
+    prompt: String,
+    #[arg(long)]
+    cooldown_ms: Option<u64>,
+    #[arg(long)]
+    max_fires: Option<u32>,
+    #[arg(long)]
+    max_steps: Option<u32>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -838,52 +1068,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
         }
         Command::Agent { command } => match command {
             AgentCommand::Spawn(args) => {
-                let mut initial_scopes = Vec::new();
-                for root in args.fs_read {
-                    initial_scopes.push(CapabilityScope::FsRead { root });
-                }
-                for root in args.fs_write {
-                    initial_scopes.push(CapabilityScope::FsWrite { root });
-                }
-                for path_prefix in args.semfs_query {
-                    initial_scopes.push(CapabilityScope::SemFsQuery { path_prefix });
-                }
-                for root in args.semfs_write {
-                    initial_scopes.push(CapabilityScope::SemFsWrite { root });
-                }
-                if let Some(max_tokens_per_turn) = args.infer_max_tokens {
-                    initial_scopes.push(CapabilityScope::Infer {
-                        max_tokens_per_turn,
-                    });
-                }
-                if !args.net_host.is_empty() {
-                    let methods = parse_net_methods_csv(args.net_methods.as_deref())
-                        .map_err(CliError::Protocol)?;
-                    initial_scopes.push(build_net_scope(
-                        args.net_host,
-                        args.net_port,
-                        args.net_allow_http,
-                        args.net_max_bytes,
-                        methods,
-                    ));
-                }
-                if let (Some(max_children), Some(max_child_budget)) =
-                    (args.delegate_max_children, args.delegate_max_budget)
-                {
-                    let allow_roles = parse_delegate_roles_csv(args.delegate_roles.as_deref())
-                        .map_err(CliError::Protocol)?;
-                    initial_scopes.push(CapabilityScope::Delegate {
-                        max_children,
-                        max_child_budget,
-                        allow_roles,
-                    });
-                }
-                for raw in args.board {
-                    initial_scopes.push(parse_board_spec(&raw).map_err(CliError::Protocol)?);
-                }
-                for raw in args.scope_json {
-                    initial_scopes.push(parse_scope_json(&raw).map_err(CliError::Protocol)?);
-                }
+                let initial_scopes = args.scopes.into_scopes().map_err(CliError::Protocol)?;
                 let path_bounds = if args.path_bound.is_empty() {
                     None
                 } else {
@@ -900,6 +1085,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     initial_scopes,
                     path_bounds,
                     ttl_secs: Some(args.ttl_secs),
+                    require_approval: args.require_approval,
                 }
             }
             AgentCommand::DelegateSwarm {
@@ -958,6 +1144,40 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             AgentCommand::Kill { agent_id } => SyscallRequest::KillAgent {
                 agent_id: AgentId(agent_id),
             },
+            AgentCommand::Checkpoint { agent_id, label } => SyscallRequest::AgentCheckpoint {
+                agent_id: AgentId(agent_id),
+                label,
+            },
+            AgentCommand::Checkpoints { agent_id } => SyscallRequest::AgentCheckpointList {
+                agent_id: AgentId(agent_id),
+            },
+            AgentCommand::CheckpointDelete {
+                agent_id,
+                checkpoint_id,
+            } => SyscallRequest::AgentCheckpointDelete {
+                agent_id: AgentId(agent_id),
+                checkpoint_id: CheckpointId(checkpoint_id),
+            },
+            AgentCommand::Rewind {
+                agent_id,
+                checkpoint_id,
+            } => SyscallRequest::AgentRewind {
+                agent_id: AgentId(agent_id),
+                checkpoint_id: CheckpointId(checkpoint_id),
+            },
+            AgentCommand::Fork(args) => {
+                let initial_scopes = args.scopes.into_scopes().map_err(CliError::Protocol)?;
+                SyscallRequest::AgentFork {
+                    source_agent_id: AgentId(args.source_agent_id),
+                    checkpoint_id: args.checkpoint.map(CheckpointId),
+                    name: args.name,
+                    token_budget: args.token_budget,
+                    priority: args.priority,
+                    initial_scopes,
+                    ttl_secs: args.ttl_secs,
+                    require_approval: args.require_approval,
+                }
+            }
             AgentCommand::Delegate {
                 parent_id,
                 cap,
@@ -1006,21 +1226,25 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 agent_id,
                 scope,
                 ttl_secs,
+                require_approval,
             } => SyscallRequest::CapGrant {
                 agent_id: AgentId(agent_id),
                 scope: scope.into_scope().map_err(CliError::Protocol)?,
                 ttl_secs,
+                require_approval,
             },
             CapCommand::Attenuate {
                 parent_cap_id,
                 to,
                 scope,
                 ttl_secs,
+                require_approval,
             } => SyscallRequest::CapAttenuate {
                 parent_cap_id: CapId(parent_cap_id),
                 target_agent_id: AgentId(to),
                 scope: scope.into_scope().map_err(CliError::Protocol)?,
                 ttl_secs,
+                require_approval,
             },
             CapCommand::Revoke { cap_id } => SyscallRequest::CapRevoke {
                 cap_id: CapId(cap_id),
@@ -1201,6 +1425,70 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             VcmCommand::FaultIn { agent_id, page_id } => SyscallRequest::VcmFaultIn {
                 agent_id: AgentId(agent_id),
                 page_id: PageId(page_id),
+            },
+            VcmCommand::Compact {
+                agent_id,
+                preserve_recent,
+                max_summary_tokens,
+            } => SyscallRequest::VcmCompact {
+                agent_id: AgentId(agent_id),
+                preserve_recent_pages: preserve_recent,
+                max_summary_tokens,
+            },
+        },
+        Command::Approval { command } => match command {
+            ApprovalCommand::List { agent, status } => SyscallRequest::ApprovalList {
+                agent_id: agent.map(AgentId),
+                status: status.map(Into::into),
+            },
+            ApprovalCommand::Approve { approval_id, note } => SyscallRequest::ApprovalDecide {
+                approval_id: ApprovalId(approval_id),
+                decision: ApprovalDecision::Approved,
+                note,
+            },
+            ApprovalCommand::Deny { approval_id, note } => SyscallRequest::ApprovalDecide {
+                approval_id: ApprovalId(approval_id),
+                decision: ApprovalDecision::Denied,
+                note,
+            },
+        },
+        Command::Trigger { command } => match command {
+            TriggerCommand::Create(args) => {
+                let kind = if let Some(interval_ms) = args.interval_ms {
+                    TriggerKind::Interval { interval_ms }
+                } else if let Some(delay_ms) = args.one_shot_delay_ms {
+                    TriggerKind::OneShot { delay_ms }
+                } else if let Some(ref raw) = args.swarm_mention {
+                    parse_swarm_mention_spec(raw).map_err(CliError::Protocol)?
+                } else {
+                    return Err(CliError::Protocol(ProtocolError {
+                        code: ErrorCode::InvalidRequest,
+                        message: "a trigger kind flag is required".to_string(),
+                    }));
+                };
+                SyscallRequest::TriggerCreate {
+                    agent_id: AgentId(args.agent),
+                    name: args.name,
+                    kind,
+                    prompt: args.prompt,
+                    cooldown_ms: args.cooldown_ms,
+                    max_fires: args.max_fires,
+                    max_steps: args.max_steps,
+                }
+            }
+            TriggerCommand::List { agent } => SyscallRequest::TriggerList {
+                agent_id: agent.map(AgentId),
+            },
+            TriggerCommand::Pause { trigger_id } => SyscallRequest::TriggerSetState {
+                trigger_id: TriggerId(trigger_id),
+                active: false,
+            },
+            TriggerCommand::Resume { trigger_id } => SyscallRequest::TriggerSetState {
+                trigger_id: TriggerId(trigger_id),
+                active: true,
+            },
+            TriggerCommand::Delete { trigger_id } => SyscallRequest::TriggerDelete {
+                trigger_id: TriggerId(trigger_id),
             },
         },
         Command::Events {
@@ -1740,7 +2028,9 @@ mod tests {
                 initial_scopes,
                 path_bounds,
                 ttl_secs,
+                require_approval,
             } => {
+                assert!(!require_approval);
                 assert_eq!(name, "child");
                 assert_eq!(role, AgentRole::Goldfish);
                 assert_eq!(parent_id, Some(AgentId(parent)));
@@ -1887,6 +2177,7 @@ mod tests {
                     root: PathBuf::from("/tmp/ws")
                 },
                 ttl_secs: Some(60),
+                require_approval: false,
             }
         );
 
@@ -1915,6 +2206,7 @@ mod tests {
                     allowed_methods: aether_proto::default_net_allowed_methods(),
                 },
                 ttl_secs: None,
+                require_approval: false,
             }
         );
 
@@ -1940,6 +2232,7 @@ mod tests {
                     allowed_methods: aether_proto::default_net_allowed_methods(),
                 },
                 ttl_secs: None,
+                require_approval: false,
             }
         );
 
@@ -1952,6 +2245,7 @@ mod tests {
                     root: PathBuf::from("/tmp/ws")
                 },
                 ttl_secs: None,
+                require_approval: false,
             }
         );
 
@@ -1975,6 +2269,7 @@ mod tests {
                     allow_roles: vec![AgentRole::Goldfish],
                 },
                 ttl_secs: None,
+                require_approval: false,
             }
         );
 
@@ -1997,6 +2292,7 @@ mod tests {
                     max_tokens_per_turn: 128
                 },
                 ttl_secs: None,
+                require_approval: false,
             }
         );
 
@@ -2309,5 +2605,403 @@ mod tests {
 
         let bad_tip = parse(&["aether", "audit", "verify", "--expected-tip", "not-a-tip"]);
         assert_eq!(build_request(bad_tip.command).unwrap_err().exit_code(), 1);
+
+        let bad_mention = parse(&[
+            "aether",
+            "trigger",
+            "create",
+            "--agent",
+            &aid,
+            "--name",
+            "t",
+            "--swarm-mention",
+            "missing-colon",
+            "--prompt",
+            "hi",
+        ]);
+        assert_eq!(
+            build_request(bad_mention.command).unwrap_err().exit_code(),
+            1
+        );
+
+        let empty_tag = parse(&[
+            "aether",
+            "trigger",
+            "create",
+            "--agent",
+            &aid,
+            "--name",
+            "t",
+            "--swarm-mention",
+            &format!("{}:  ", Uuid::new_v4()),
+            "--prompt",
+            "hi",
+        ]);
+        assert_eq!(build_request(empty_tag.command).unwrap_err().exit_code(), 1);
+
+        // Missing or mutually exclusive trigger kind rejected
+        let err = Cli::try_parse_from([
+            "aether", "trigger", "create", "--agent", &aid, "--name", "t", "--prompt", "hi",
+        ])
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+
+        let err = Cli::try_parse_from([
+            "aether",
+            "trigger",
+            "create",
+            "--agent",
+            &aid,
+            "--name",
+            "t",
+            "--interval-ms",
+            "1000",
+            "--one-shot-delay-ms",
+            "2000",
+            "--prompt",
+            "hi",
+        ])
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 2);
+    }
+
+    #[test]
+    fn parses_v3_subcommands_and_require_approval_flags() {
+        let aid = Uuid::new_v4();
+        let cpid = Uuid::new_v4();
+        let cid = Uuid::new_v4();
+        let apid = Uuid::new_v4();
+        let tid = Uuid::new_v4();
+        let sid = Uuid::new_v4();
+        let aid_s = aid.to_string();
+        let cpid_s = cpid.to_string();
+        let cid_s = cid.to_string();
+        let apid_s = apid.to_string();
+        let tid_s = tid.to_string();
+        let sid_s = sid.to_string();
+
+        // --require-approval on spawn / cap grant / cap attenuate
+        match build_request(
+            parse(&[
+                "aether",
+                "agent",
+                "spawn",
+                "--name",
+                "gov",
+                "--role",
+                "elephant",
+                "--require-approval",
+                "--fs-write",
+                "/tmp/ws",
+            ])
+            .command,
+        )
+        .unwrap()
+        {
+            SyscallRequest::SpawnAgent {
+                require_approval, ..
+            } => assert!(require_approval),
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "cap",
+                    "grant",
+                    &aid_s,
+                    "--fs-write",
+                    "/tmp/ws",
+                    "--require-approval",
+                ])
+                .command,
+            )
+            .unwrap(),
+            SyscallRequest::CapGrant {
+                agent_id: AgentId(aid),
+                scope: CapabilityScope::FsWrite {
+                    root: PathBuf::from("/tmp/ws")
+                },
+                ttl_secs: None,
+                require_approval: true,
+            }
+        );
+
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "cap",
+                    "attenuate",
+                    &cid_s,
+                    "--to",
+                    &aid_s,
+                    "--fs-read",
+                    "/tmp/ws",
+                    "--require-approval",
+                ])
+                .command,
+            )
+            .unwrap(),
+            SyscallRequest::CapAttenuate {
+                parent_cap_id: CapId(cid),
+                target_agent_id: AgentId(aid),
+                scope: CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws")
+                },
+                ttl_secs: None,
+                require_approval: true,
+            }
+        );
+
+        // checkpoints / rewind / fork
+        assert_eq!(
+            build_request(
+                parse(&["aether", "agent", "checkpoint", &aid_s, "--label", "cp1"]).command
+            )
+            .unwrap(),
+            SyscallRequest::AgentCheckpoint {
+                agent_id: AgentId(aid),
+                label: "cp1".into(),
+            }
+        );
+        assert_eq!(
+            build_request(parse(&["aether", "agent", "checkpoints", &aid_s]).command).unwrap(),
+            SyscallRequest::AgentCheckpointList {
+                agent_id: AgentId(aid),
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&["aether", "agent", "checkpoint-delete", &aid_s, &cpid_s]).command
+            )
+            .unwrap(),
+            SyscallRequest::AgentCheckpointDelete {
+                agent_id: AgentId(aid),
+                checkpoint_id: CheckpointId(cpid),
+            }
+        );
+        assert_eq!(
+            build_request(parse(&["aether", "agent", "rewind", &aid_s, &cpid_s]).command).unwrap(),
+            SyscallRequest::AgentRewind {
+                agent_id: AgentId(aid),
+                checkpoint_id: CheckpointId(cpid),
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "agent",
+                    "fork",
+                    &aid_s,
+                    "--checkpoint",
+                    &cpid_s,
+                    "--name",
+                    "fork-b",
+                    "--token-budget",
+                    "2048",
+                    "--priority",
+                    "120",
+                    "--ttl-secs",
+                    "600",
+                    "--require-approval",
+                    "--infer-max-tokens",
+                    "256",
+                ])
+                .command,
+            )
+            .unwrap(),
+            SyscallRequest::AgentFork {
+                source_agent_id: AgentId(aid),
+                checkpoint_id: Some(CheckpointId(cpid)),
+                name: "fork-b".into(),
+                token_budget: 2048,
+                priority: Some(120),
+                initial_scopes: vec![CapabilityScope::Infer {
+                    max_tokens_per_turn: 256
+                }],
+                ttl_secs: Some(600),
+                require_approval: true,
+            }
+        );
+
+        // vcm compact
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "vcm",
+                    "compact",
+                    &aid_s,
+                    "--preserve-recent",
+                    "6",
+                    "--max-summary-tokens",
+                    "128",
+                ])
+                .command,
+            )
+            .unwrap(),
+            SyscallRequest::VcmCompact {
+                agent_id: AgentId(aid),
+                preserve_recent_pages: Some(6),
+                max_summary_tokens: Some(128),
+            }
+        );
+
+        // approval list / approve / deny
+        assert_eq!(
+            build_request(
+                parse(&["aether", "approval", "list", "--agent", &aid_s, "--status", "pending",])
+                    .command,
+            )
+            .unwrap(),
+            SyscallRequest::ApprovalList {
+                agent_id: Some(AgentId(aid)),
+                status: Some(ApprovalStatus::Pending),
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&["aether", "approval", "approve", &apid_s, "--note", "ok"]).command
+            )
+            .unwrap(),
+            SyscallRequest::ApprovalDecide {
+                approval_id: ApprovalId(apid),
+                decision: ApprovalDecision::Approved,
+                note: Some("ok".into()),
+            }
+        );
+        assert_eq!(
+            build_request(parse(&["aether", "approval", "deny", &apid_s]).command).unwrap(),
+            SyscallRequest::ApprovalDecide {
+                approval_id: ApprovalId(apid),
+                decision: ApprovalDecision::Denied,
+                note: None,
+            }
+        );
+
+        // trigger create (all 3 kinds) / list / pause / resume / delete
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "trigger",
+                    "create",
+                    "--agent",
+                    &aid_s,
+                    "--name",
+                    "tick",
+                    "--interval-ms",
+                    "5000",
+                    "--prompt",
+                    "check",
+                    "--cooldown-ms",
+                    "2000",
+                    "--max-fires",
+                    "10",
+                    "--max-steps",
+                    "3",
+                ])
+                .command,
+            )
+            .unwrap(),
+            SyscallRequest::TriggerCreate {
+                agent_id: AgentId(aid),
+                name: "tick".into(),
+                kind: TriggerKind::Interval { interval_ms: 5000 },
+                prompt: "check".into(),
+                cooldown_ms: Some(2000),
+                max_fires: Some(10),
+                max_steps: Some(3),
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "trigger",
+                    "create",
+                    "--agent",
+                    &aid_s,
+                    "--name",
+                    "once",
+                    "--one-shot-delay-ms",
+                    "1500",
+                    "--prompt",
+                    "run once",
+                ])
+                .command,
+            )
+            .unwrap(),
+            SyscallRequest::TriggerCreate {
+                agent_id: AgentId(aid),
+                name: "once".into(),
+                kind: TriggerKind::OneShot { delay_ms: 1500 },
+                prompt: "run once".into(),
+                cooldown_ms: None,
+                max_fires: None,
+                max_steps: None,
+            }
+        );
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "trigger",
+                    "create",
+                    "--agent",
+                    &aid_s,
+                    "--name",
+                    "triage",
+                    "--swarm-mention",
+                    &format!("{sid_s}:triage"),
+                    "--prompt",
+                    "handle",
+                ])
+                .command,
+            )
+            .unwrap(),
+            SyscallRequest::TriggerCreate {
+                agent_id: AgentId(aid),
+                name: "triage".into(),
+                kind: TriggerKind::SwarmMention {
+                    swarm_id: SwarmId(sid),
+                    mention_tag: "triage".into(),
+                },
+                prompt: "handle".into(),
+                cooldown_ms: None,
+                max_fires: None,
+                max_steps: None,
+            }
+        );
+        assert_eq!(
+            build_request(parse(&["aether", "trigger", "list", "--agent", &aid_s]).command)
+                .unwrap(),
+            SyscallRequest::TriggerList {
+                agent_id: Some(AgentId(aid)),
+            }
+        );
+        assert_eq!(
+            build_request(parse(&["aether", "trigger", "pause", &tid_s]).command).unwrap(),
+            SyscallRequest::TriggerSetState {
+                trigger_id: TriggerId(tid),
+                active: false,
+            }
+        );
+        assert_eq!(
+            build_request(parse(&["aether", "trigger", "resume", &tid_s]).command).unwrap(),
+            SyscallRequest::TriggerSetState {
+                trigger_id: TriggerId(tid),
+                active: true,
+            }
+        );
+        assert_eq!(
+            build_request(parse(&["aether", "trigger", "delete", &tid_s]).command).unwrap(),
+            SyscallRequest::TriggerDelete {
+                trigger_id: TriggerId(tid),
+            }
+        );
     }
 }

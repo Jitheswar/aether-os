@@ -2,7 +2,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-pub const STATE_SCHEMA_VERSION: i32 = 2;
+pub const STATE_SCHEMA_VERSION: i32 = 3;
 pub const AUDIT_SCHEMA_VERSION: i32 = 1;
 pub const SEMFS_SCHEMA_VERSION: i32 = 1;
 
@@ -90,6 +90,67 @@ CREATE TABLE IF NOT EXISTS swarm_posts (
 );
 CREATE INDEX IF NOT EXISTS idx_swarm_posts_swarm_seq
     ON swarm_posts(swarm_id, seq);
+";
+
+pub const STATE_SCHEMA_V3: &str = "
+CREATE TABLE IF NOT EXISTS agent_checkpoints (
+    checkpoint_id           TEXT PRIMARY KEY,
+    agent_id                TEXT NOT NULL REFERENCES agents(agent_id),
+    label                   TEXT NOT NULL,
+    cutoff_seq              INTEGER NOT NULL,
+    current_turn            INTEGER NOT NULL,
+    token_budget_used_at_cp INTEGER NOT NULL,
+    chars_per_token_milli   INTEGER NOT NULL,
+    resident_page_ids_json  TEXT NOT NULL,
+    created_at_ms           INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_checkpoints_agent_seq
+    ON agent_checkpoints(agent_id, cutoff_seq, created_at_ms);
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+    approval_id   TEXT PRIMARY KEY,
+    agent_id      TEXT NOT NULL REFERENCES agents(agent_id),
+    cap_id        TEXT NOT NULL REFERENCES capabilities(cap_id),
+    tool_name     TEXT NOT NULL,
+    action_summary TEXT NOT NULL,
+    args_sha256   TEXT NOT NULL,
+    turn_gen      INTEGER NOT NULL,
+    status        TEXT NOT NULL CHECK(status IN ('Pending','Approved','Denied','Expired','Cancelled')),
+    decision_note TEXT,
+    created_at_ms INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
+    decided_at_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_status_expires
+    ON pending_approvals(status, expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_pending_approvals_agent_status
+    ON pending_approvals(agent_id, status);
+
+CREATE TABLE IF NOT EXISTS agent_triggers (
+    trigger_id           TEXT PRIMARY KEY,
+    agent_id             TEXT NOT NULL REFERENCES agents(agent_id),
+    name                 TEXT NOT NULL,
+    kind_json            TEXT NOT NULL,
+    swarm_id             TEXT REFERENCES swarms(swarm_id),
+    prompt               TEXT NOT NULL,
+    state                TEXT NOT NULL CHECK(state IN ('Active','Paused','Disabled')),
+    cooldown_ms          INTEGER NOT NULL,
+    max_fires            INTEGER NOT NULL,
+    fire_count           INTEGER NOT NULL DEFAULT 0,
+    max_steps            INTEGER NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_fired_at_ms     INTEGER,
+    next_fire_ms         INTEGER,
+    last_seen_seq        INTEGER NOT NULL DEFAULT 0,
+    created_at_ms        INTEGER NOT NULL,
+    updated_at_ms        INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_triggers_state_next
+    ON agent_triggers(state, next_fire_ms);
+CREATE INDEX IF NOT EXISTS idx_agent_triggers_agent
+    ON agent_triggers(agent_id);
+CREATE INDEX IF NOT EXISTS idx_agent_triggers_swarm
+    ON agent_triggers(swarm_id);
 ";
 
 pub const AUDIT_SCHEMA: &str = "
@@ -184,13 +245,22 @@ pub fn check_existing_user_version_ro(
     db_name: &'static str,
     max_version: i32,
 ) -> Result<(), MigrationError> {
-    if !path.exists() {
-        return Ok(());
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(MigrationError::IntegrityFailed {
+                db_name,
+                detail: format!("stat failed: {e}"),
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(MigrationError::IntegrityFailed {
+            db_name,
+            detail: "database path must not be a symlink".to_string(),
+        });
     }
-    let meta = std::fs::symlink_metadata(path).map_err(|e| MigrationError::IntegrityFailed {
-        db_name,
-        detail: format!("stat failed: {e}"),
-    })?;
     if meta.len() == 0 {
         return Ok(());
     }
@@ -237,7 +307,19 @@ fn set_user_version(conn: &Connection, version: i32) -> Result<(), MigrationErro
     Ok(())
 }
 
-/// Migrates `state.db` losslessly (`0 -> 1 -> 2` or `1 -> 2`) inside `BEGIN IMMEDIATE ... COMMIT`.
+fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, MigrationError> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table});"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Migrates `state.db` losslessly (`0 -> 1 -> 2 -> 3`, `1 -> 2 -> 3`, or `2 -> 3`) inside `BEGIN IMMEDIATE ... COMMIT`.
 pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
     let version = read_user_version(conn)?;
     if !(0..=STATE_SCHEMA_VERSION).contains(&version) {
@@ -255,6 +337,24 @@ pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
             }
             if version <= 1 {
                 conn.execute_batch(STATE_SCHEMA_V2)?;
+            }
+            if version <= 2 {
+                if !column_exists(conn, "agents", "chars_per_token_milli")? {
+                    conn.execute_batch(
+                        "ALTER TABLE agents ADD COLUMN chars_per_token_milli INTEGER NOT NULL DEFAULT 4000 CHECK(chars_per_token_milli BETWEEN 1000 AND 8000);",
+                    )?;
+                }
+                if !column_exists(conn, "capabilities", "require_approval")? {
+                    conn.execute_batch(
+                        "ALTER TABLE capabilities ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0 CHECK(require_approval IN (0, 1));",
+                    )?;
+                }
+                if !column_exists(conn, "vcm_pages", "summary_covers_until_seq")? {
+                    conn.execute_batch(
+                        "ALTER TABLE vcm_pages ADD COLUMN summary_covers_until_seq INTEGER;",
+                    )?;
+                }
+                conn.execute_batch(STATE_SCHEMA_V3)?;
             }
             set_user_version(conn, STATE_SCHEMA_VERSION)?;
             Ok(())
@@ -386,7 +486,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_state_to_v2_cleanly() {
+    fn migrates_v1_state_to_v3_cleanly() {
         let dir = TempDir::new().unwrap();
         let state_db = dir.path().join("state.db");
         let conn = Connection::open(&state_db).unwrap();
@@ -395,9 +495,76 @@ mod tests {
         migrate_state_db(&conn).unwrap();
         assert_eq!(read_user_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
         verify_quick_check(&conn, "state.db").unwrap();
-        let count: i64 = conn
-            .query_row("SELECT count(*) FROM swarms", [], |r| r.get(0))
+        assert!(column_exists(&conn, "agents", "chars_per_token_milli").unwrap());
+        assert!(column_exists(&conn, "capabilities", "require_approval").unwrap());
+        assert!(column_exists(&conn, "vcm_pages", "summary_covers_until_seq").unwrap());
+        for table in [
+            "swarms",
+            "agent_checkpoints",
+            "pending_approvals",
+            "agent_triggers",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[test]
+    fn migrates_v2_state_to_v3_losslessly() {
+        let dir = TempDir::new().unwrap();
+        let state_db = dir.path().join("state.db");
+        let conn = Connection::open(&state_db).unwrap();
+        conn.execute_batch(STATE_SCHEMA).unwrap();
+        conn.execute_batch(STATE_SCHEMA_V2).unwrap();
+        conn.execute(
+            "INSERT INTO agents (agent_id, name, role, state, priority, token_budget_total, token_budget_used, max_context_tokens, current_turn, created_at_ms, updated_at_ms)
+             VALUES ('a1', 'ele', 'Elephant', 'Ready', 100, 1000, 0, 4096, 2, 10, 20)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO capabilities (cap_id, owner_agent_id, scope_json, expires_at_ms, revoked, created_at_ms)
+             VALUES ('c1', 'a1', '{\"Infer\":{\"max_tokens_per_turn\":64}}', 99999, 0, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vcm_pages (page_id, agent_id, zone, seq, role, content, token_count, priority, last_accessed_turn, evicted, created_at_ms)
+             VALUES ('p1', 'a1', 'AppendOnlyHistory', 1, 'User', 'hi', 1, 100, 1, 0, 10)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+
+        migrate_state_db(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 3);
+        verify_quick_check(&conn, "state.db").unwrap();
+
+        let cpt: i64 = conn
+            .query_row(
+                "SELECT chars_per_token_milli FROM agents WHERE agent_id = 'a1'",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
-        assert_eq!(count, 0);
+        assert_eq!(cpt, 4000);
+        let req_app: i64 = conn
+            .query_row(
+                "SELECT require_approval FROM capabilities WHERE cap_id = 'c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(req_app, 0);
+        let cov: Option<i64> = conn
+            .query_row(
+                "SELECT summary_covers_until_seq FROM vcm_pages WHERE page_id = 'p1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cov, None);
     }
 }

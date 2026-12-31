@@ -543,6 +543,39 @@ impl SemFsStore {
         Ok(deleted as u64)
     }
 
+    /// Deletes a specific set of indexed VCM pages owned by `agent_id` in batches of `SQL_IN_BATCH_SIZE`.
+    pub fn delete_vcm_pages(
+        &self,
+        agent_id: AgentId,
+        page_ids: &[PageId],
+    ) -> Result<u64, SemFsError> {
+        if page_ids.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.write_conn.lock().map_err(|_| SemFsError::Poisoned)?;
+        let mut total_deleted = 0u64;
+        for chunk in page_ids.chunks(SQL_IN_BATCH_SIZE) {
+            let paths: Vec<String> = chunk
+                .iter()
+                .map(|pid| format!("vcm:{agent_id}/{pid}"))
+                .collect();
+            let placeholders = (0..paths.len())
+                .map(|i| format!("?{}", i + 1))
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "DELETE FROM semfs_docs WHERE namespace = 'vcm' AND path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let params_slice: Vec<&dyn rusqlite::ToSql> =
+                paths.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+            total_deleted =
+                total_deleted.saturating_add(stmt.execute(params_slice.as_slice())? as u64);
+        }
+        enforce_sqlite_sidecar_0600(&self.db_path);
+        Ok(total_deleted)
+    }
+
     /// Executes pre-ranking capability-filtered hybrid FTS5 (`bm25 ASC`) + cosine RRF (`k = 60`).
     ///
     /// Authorized `doc_id`s are computed strictly *before* top-50 FTS5 and vector ranking so

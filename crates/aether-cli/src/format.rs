@@ -1,6 +1,7 @@
 use aether_proto::{
-    AgentInfo, CapabilityRecord, CapabilityScope, KernelEvent, MetricsSnapshot, ProtocolError,
-    ResponsePayload, VcmInspectInfo, VcmPageInfo,
+    AgentInfo, CapabilityRecord, CapabilityScope, CheckpointInfo, KernelEvent, MetricsSnapshot,
+    PendingApprovalRecord, ProtocolError, ResponsePayload, TriggerInfo, TriggerKind,
+    VcmInspectInfo, VcmPageInfo,
 };
 use std::path::PathBuf;
 
@@ -109,6 +110,32 @@ pub fn format_metrics_prometheus(m: &MetricsSnapshot) -> String {
             m.parallel_delegations_total,
         ),
         ("turn_queue_depth", "gauge", m.turn_queue_depth),
+        ("checkpoints_total", "gauge", m.checkpoints_total),
+        ("vcm_compactions_total", "counter", m.vcm_compactions_total),
+        ("approvals_pending", "gauge", m.approvals_pending),
+        (
+            "approvals_approved_total",
+            "counter",
+            m.approvals_approved_total,
+        ),
+        (
+            "approvals_denied_total",
+            "counter",
+            m.approvals_denied_total,
+        ),
+        (
+            "approvals_expired_total",
+            "counter",
+            m.approvals_expired_total,
+        ),
+        ("triggers_active", "gauge", m.triggers_active),
+        ("trigger_fires_total", "counter", m.trigger_fires_total),
+        ("trigger_skips_total", "counter", m.trigger_skips_total),
+        (
+            "trigger_auto_pauses_total",
+            "counter",
+            m.trigger_auto_pauses_total,
+        ),
     ];
 
     let mut lines = Vec::with_capacity(entries.len() * 2);
@@ -259,8 +286,13 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             if let Some(parent) = cap.parent_cap_id {
                 out.push_str(&format!("\nPARENT: {parent}"));
             }
+            let approval = if cap.require_approval {
+                " [approval]"
+            } else {
+                ""
+            };
             out.push_str(&format!(
-                "\nSCOPE: {}\nREVOKED: {}\nEXPIRES_AT_MS: {}",
+                "\nSCOPE: {}{approval}\nREVOKED: {}\nEXPIRES_AT_MS: {}",
                 format_scope_short(&cap.scope),
                 cap.revoked,
                 cap.expires_at_ms
@@ -469,7 +501,7 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             h.sandbox.cgroup_v2_enforced,
         ),
         ResponsePayload::Metrics(m) => format!(
-            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nSWARMS_ACTIVE: {}\nSWARM_POSTS_TOTAL: {}\nPARALLEL_DELEGATIONS_TOTAL: {}\nTURN_QUEUE_DEPTH: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
+            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nSWARMS_ACTIVE: {}\nSWARM_POSTS_TOTAL: {}\nPARALLEL_DELEGATIONS_TOTAL: {}\nTURN_QUEUE_DEPTH: {}\nCHECKPOINTS_TOTAL: {}\nVCM_COMPACTIONS_TOTAL: {}\nAPPROVALS_PENDING: {} | APPROVED: {} | DENIED: {} | EXPIRED: {}\nTRIGGERS_ACTIVE: {} | FIRES: {} | SKIPS: {} | AUTO_PAUSES: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
             m.uptime_ms,
             m.agent_count,
             m.active_agent_count,
@@ -489,6 +521,16 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             m.swarm_posts_total,
             m.parallel_delegations_total,
             m.turn_queue_depth,
+            m.checkpoints_total,
+            m.vcm_compactions_total,
+            m.approvals_pending,
+            m.approvals_approved_total,
+            m.approvals_denied_total,
+            m.approvals_expired_total,
+            m.triggers_active,
+            m.trigger_fires_total,
+            m.trigger_skips_total,
+            m.trigger_auto_pauses_total,
             m.inference_retries_total,
             m.inference_latency.count,
             m.inference_latency.sum_ms,
@@ -666,6 +708,160 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             v.audit_checkpoints_verified,
             v.detail,
         ),
+        ResponsePayload::CheckpointCreated(cp) => format_checkpoint(cp),
+        ResponsePayload::CheckpointList(list) => {
+            let rows = list
+                .iter()
+                .map(|cp| {
+                    vec![
+                        cp.checkpoint_id.to_string(),
+                        cp.label.clone(),
+                        cp.cutoff_seq.to_string(),
+                        cp.current_turn.to_string(),
+                        cp.token_budget_used_at_cp.to_string(),
+                        cp.chars_per_token_milli.to_string(),
+                        cp.resident_page_count.to_string(),
+                        cp.created_at_ms.to_string(),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            render_table(
+                &[
+                    "CHECKPOINT_ID",
+                    "LABEL",
+                    "CUTOFF_SEQ",
+                    "TURN",
+                    "BUDGET_USED",
+                    "CHARS_PER_TOK",
+                    "PAGES",
+                    "CREATED_AT_MS",
+                ],
+                &rows,
+            )
+        }
+        ResponsePayload::CheckpointDeleted { checkpoint_id } => {
+            format!("DELETED_CHECKPOINT: {checkpoint_id}")
+        }
+        ResponsePayload::AgentRewound {
+            agent,
+            checkpoint_id,
+            deleted_pages,
+            unevicted_pages,
+            deleted_checkpoints,
+        } => format!(
+            "AGENT_ID: {}\nCHECKPOINT_ID: {}\nSTATE: {:?}\nTURN: {}\nBUDGET: {}/{}\nDELETED_PAGES: {}\nUNEVICTED_PAGES: {}\nDELETED_CHECKPOINTS: {}",
+            agent.agent_id,
+            checkpoint_id,
+            agent.state,
+            agent.current_turn,
+            agent.token_budget_used,
+            agent.token_budget_total,
+            deleted_pages,
+            unevicted_pages,
+            deleted_checkpoints,
+        ),
+        ResponsePayload::AgentForked {
+            agent,
+            capabilities,
+            copied_pages,
+            source_agent_id,
+            checkpoint_id,
+        } => {
+            let mut out = format!(
+                "AGENT_ID: {}\nNAME: {}\nROLE: {:?}\nSTATE: {:?}\nSOURCE_AGENT_ID: {}\nCHECKPOINT_ID: {}\nCOPIED_PAGES: {}\nCAPS: {}",
+                agent.agent_id,
+                agent.name,
+                agent.role,
+                agent.state,
+                source_agent_id,
+                opt_display(checkpoint_id),
+                copied_pages,
+                capabilities.len()
+            );
+            if !capabilities.is_empty() {
+                out.push('\n');
+                out.push_str(&format_cap_table(capabilities));
+            }
+            out
+        }
+        ResponsePayload::VcmCompacted(r) => format!(
+            "AGENT_ID: {}\nCOMPACTED: {}\nSUMMARY_PAGE_ID: {}\nCOVERS_UNTIL_SEQ: {}\nSOURCE_PAGES_EVICTED: {}\nSOURCE_TOKENS: {}\nSUMMARY_TOKENS: {}\nTOKENS_CHARGED: {}\nBUDGET_REMAINING: {}\nREASON: {}",
+            r.agent_id,
+            r.compacted,
+            opt_display(&r.summary_page_id),
+            opt_display(&r.summary_covers_until_seq),
+            r.source_pages_evicted,
+            r.source_tokens,
+            r.summary_tokens,
+            r.tokens_charged,
+            r.budget_remaining,
+            r.reason.as_deref().unwrap_or("-"),
+        ),
+        ResponsePayload::ApprovalList(approvals) => {
+            let rows = approvals
+                .iter()
+                .map(|a| {
+                    vec![
+                        a.approval_id.to_string(),
+                        a.agent_id.to_string(),
+                        a.tool_name.clone(),
+                        format!("{:?}", a.status),
+                        truncate_chars(&a.args_sha256, 12),
+                        a.expires_at_ms.to_string(),
+                        single_line_truncate(&a.action_summary, 80),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            render_table(
+                &[
+                    "APPROVAL_ID",
+                    "AGENT_ID",
+                    "TOOL",
+                    "STATUS",
+                    "ARGS_SHA",
+                    "EXPIRES_AT_MS",
+                    "SUMMARY",
+                ],
+                &rows,
+            )
+        }
+        ResponsePayload::ApprovalDecided(a) => format_approval(a),
+        ResponsePayload::TriggerCreated(t) | ResponsePayload::TriggerUpdated(t) => {
+            format_trigger(t)
+        }
+        ResponsePayload::TriggerList(list) => {
+            let rows = list
+                .iter()
+                .map(|t| {
+                    vec![
+                        t.trigger_id.to_string(),
+                        t.agent_id.to_string(),
+                        t.name.clone(),
+                        format_trigger_kind_short(&t.kind),
+                        format!("{:?}", t.state),
+                        format!("{}/{}", t.fire_count, t.max_fires),
+                        t.consecutive_failures.to_string(),
+                        opt_display(&t.next_fire_ms),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            render_table(
+                &[
+                    "TRIGGER_ID",
+                    "AGENT_ID",
+                    "NAME",
+                    "KIND",
+                    "STATE",
+                    "FIRES",
+                    "FAILURES",
+                    "NEXT_FIRE_MS",
+                ],
+                &rows,
+            )
+        }
+        ResponsePayload::TriggerDeleted { trigger_id } => {
+            format!("DELETED_TRIGGER: {trigger_id}")
+        }
     }
 }
 
@@ -704,11 +900,16 @@ fn format_cap_table(caps: &[CapabilityRecord]) -> String {
     let rows = caps
         .iter()
         .map(|c| {
+            let scope = if c.require_approval {
+                format!("{} [approval]", format_scope_short(&c.scope))
+            } else {
+                format_scope_short(&c.scope)
+            };
             vec![
                 c.cap_id.to_string(),
                 c.owner_agent_id.to_string(),
                 opt_display(&c.parent_cap_id),
-                format_scope_short(&c.scope),
+                scope,
                 c.revoked.to_string(),
                 c.expires_at_ms.to_string(),
             ]
@@ -724,6 +925,70 @@ fn format_cap_table(caps: &[CapabilityRecord]) -> String {
             "EXPIRES_AT_MS",
         ],
         &rows,
+    )
+}
+
+fn format_checkpoint(cp: &CheckpointInfo) -> String {
+    format!(
+        "CHECKPOINT_ID: {}\nAGENT_ID: {}\nLABEL: {}\nCUTOFF_SEQ: {}\nTURN: {}\nBUDGET_USED_AT_CP: {}\nCHARS_PER_TOKEN_MILLI: {}\nRESIDENT_PAGES: {}\nCREATED_AT_MS: {}",
+        cp.checkpoint_id,
+        cp.agent_id,
+        cp.label,
+        cp.cutoff_seq,
+        cp.current_turn,
+        cp.token_budget_used_at_cp,
+        cp.chars_per_token_milli,
+        cp.resident_page_count,
+        cp.created_at_ms,
+    )
+}
+
+fn format_approval(a: &PendingApprovalRecord) -> String {
+    format!(
+        "APPROVAL_ID: {}\nAGENT_ID: {}\nCAP_ID: {}\nTOOL: {}\nSTATUS: {:?}\nTURN_GEN: {}\nARGS_SHA256: {}\nSUMMARY: {}\nNOTE: {}\nCREATED_AT_MS: {}\nEXPIRES_AT_MS: {}\nDECIDED_AT_MS: {}",
+        a.approval_id,
+        a.agent_id,
+        a.cap_id,
+        a.tool_name,
+        a.status,
+        a.turn_gen,
+        a.args_sha256,
+        single_line_truncate(&a.action_summary, 240),
+        a.decision_note.as_deref().unwrap_or("-"),
+        a.created_at_ms,
+        a.expires_at_ms,
+        opt_display(&a.decided_at_ms),
+    )
+}
+
+fn format_trigger_kind_short(kind: &TriggerKind) -> String {
+    match kind {
+        TriggerKind::Interval { interval_ms } => format!("Interval({interval_ms}ms)"),
+        TriggerKind::OneShot { delay_ms } => format!("OneShot({delay_ms}ms)"),
+        TriggerKind::SwarmMention {
+            swarm_id,
+            mention_tag,
+        } => format!("SwarmMention({swarm_id}:@{mention_tag})"),
+    }
+}
+
+fn format_trigger(t: &TriggerInfo) -> String {
+    format!(
+        "TRIGGER_ID: {}\nAGENT_ID: {}\nNAME: {}\nKIND: {}\nSTATE: {:?}\nCOOLDOWN_MS: {}\nFIRES: {}/{}\nMAX_STEPS: {}\nCONSECUTIVE_FAILURES: {}\nLAST_FIRED_AT_MS: {}\nNEXT_FIRE_MS: {}\nLAST_SEEN_SEQ: {}\nPROMPT: {}",
+        t.trigger_id,
+        t.agent_id,
+        t.name,
+        format_trigger_kind_short(&t.kind),
+        t.state,
+        t.cooldown_ms,
+        t.fire_count,
+        t.max_fires,
+        t.max_steps,
+        t.consecutive_failures,
+        opt_display(&t.last_fired_at_ms),
+        opt_display(&t.next_fire_ms),
+        t.last_seen_seq,
+        single_line_truncate(&t.prompt, 200),
     )
 }
 
@@ -753,6 +1018,7 @@ fn format_vcm(vcm: &VcmInspectInfo) -> String {
                 format!("{:?}", p.role),
                 p.token_count.to_string(),
                 p.evicted.to_string(),
+                opt_display(&p.summary_covers_until_seq),
                 single_line_truncate(&p.content_preview, 60),
             ]
         })
@@ -760,7 +1026,7 @@ fn format_vcm(vcm: &VcmInspectInfo) -> String {
     format!(
         "{header}\n{}",
         render_table(
-            &["PAGE_ID", "ZONE", "SEQ", "ROLE", "TOKENS", "EVICTED", "PREVIEW"],
+            &["PAGE_ID", "ZONE", "SEQ", "ROLE", "TOKENS", "EVICTED", "COVERS", "PREVIEW",],
             &rows
         )
     )
@@ -909,9 +1175,11 @@ fn format_row(cells: &[String], widths: &[usize]) -> String {
 mod tests {
     use super::*;
     use aether_proto::{
-        AgentId, AgentRole, AgentState, AskOutcome, AuditCheckpointRecord, AuditEntryView,
-        AuditVerifyResult, BackupFileEntry, BackupManifest, CapId, DaemonStatus, ErrorCode,
-        HealthReport, LatencyStats, MessageRole, PageId, SandboxCapabilities, SemFsHit, VcmZone,
+        AgentId, AgentRole, AgentState, ApprovalId, ApprovalStatus, AskOutcome,
+        AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupFileEntry, BackupManifest,
+        CapId, CheckpointId, DaemonStatus, ErrorCode, HealthReport, LatencyStats, MessageRole,
+        PageId, SandboxCapabilities, SemFsHit, SwarmId, TriggerId, TriggerState, VcmCompactResult,
+        VcmZone,
     };
     use uuid::Uuid;
 
@@ -943,6 +1211,7 @@ mod tests {
             expires_at_ms: 99999,
             revoked: false,
             created_at_ms: 1000,
+            require_approval: false,
         }
     }
 
@@ -967,6 +1236,7 @@ mod tests {
                 last_accessed_turn: 0,
                 evicted: false,
                 content_preview: "system\nprompt".into(),
+                summary_covers_until_seq: None,
             }],
             evicted_pages: vec![VcmPageInfo {
                 page_id: PageId(Uuid::from_u128(1)),
@@ -978,6 +1248,7 @@ mod tests {
                 last_accessed_turn: 1,
                 evicted: true,
                 content_preview: "old message".into(),
+                summary_covers_until_seq: None,
             }],
         }
     }
@@ -1017,6 +1288,16 @@ mod tests {
             swarm_posts_total: 4,
             parallel_delegations_total: 2,
             turn_queue_depth: 0,
+            checkpoints_total: 6,
+            vcm_compactions_total: 2,
+            approvals_pending: 1,
+            approvals_approved_total: 9,
+            approvals_denied_total: 3,
+            approvals_expired_total: 1,
+            triggers_active: 4,
+            trigger_fires_total: 11,
+            trigger_skips_total: 2,
+            trigger_auto_pauses_total: 1,
         }
     }
 
@@ -1398,6 +1679,20 @@ mod tests {
             ("state_db_bytes", "gauge", 16384),
             ("audit_db_bytes", "gauge", 32768),
             ("semfs_db_bytes", "gauge", 65536),
+            ("swarms_active", "gauge", 1),
+            ("swarm_posts_total", "counter", 4),
+            ("parallel_delegations_total", "counter", 2),
+            ("turn_queue_depth", "gauge", 0),
+            ("checkpoints_total", "gauge", 6),
+            ("vcm_compactions_total", "counter", 2),
+            ("approvals_pending", "gauge", 1),
+            ("approvals_approved_total", "counter", 9),
+            ("approvals_denied_total", "counter", 3),
+            ("approvals_expired_total", "counter", 1),
+            ("triggers_active", "gauge", 4),
+            ("trigger_fires_total", "counter", 11),
+            ("trigger_skips_total", "counter", 2),
+            ("trigger_auto_pauses_total", "counter", 1),
         ] {
             let expected = format!("# TYPE aether_{name} {kind}\naether_{name} {val}");
             assert!(
@@ -1405,6 +1700,11 @@ mod tests {
                 "missing prometheus line: {expected}"
             );
         }
+        assert_eq!(prom.lines().count(), 39 * 2);
+        assert!(m_out.contains("CHECKPOINTS_TOTAL: 6"));
+        assert!(m_out.contains("VCM_COMPACTIONS_TOTAL: 2"));
+        assert!(m_out.contains("APPROVALS_PENDING: 1 | APPROVED: 9 | DENIED: 3 | EXPIRED: 1"));
+        assert!(m_out.contains("TRIGGERS_ACTIVE: 4 | FIRES: 11 | SKIPS: 2 | AUTO_PAUSES: 1"));
 
         let backup = ResponsePayload::BackupCompleted(BackupManifest {
             aether_version: "1.0.0".into(),
@@ -1510,5 +1810,155 @@ mod tests {
             format_error(&ver_err, false),
             "error (UnsupportedProtocolVersion): unsupported protocol version 99"
         );
+    }
+
+    #[test]
+    fn formats_v3_payloads_and_approval_tag() {
+        let gated_cap = CapabilityRecord {
+            cap_id: CapId(Uuid::from_u128(9)),
+            require_approval: true,
+            ..sample_cap()
+        };
+        let granted = ResponsePayload::CapGranted(gated_cap.clone());
+        assert!(format_response(&granted, false).contains("FsRead(/tmp/ws) [approval]"));
+        let cap_list = ResponsePayload::CapList(vec![sample_cap(), gated_cap.clone()]);
+        let list_out = format_response(&cap_list, false);
+        assert!(list_out.contains("FsRead(/tmp/ws) [approval]"));
+        assert_eq!(list_out.matches("[approval]").count(), 1);
+
+        let cp = CheckpointInfo {
+            checkpoint_id: CheckpointId(Uuid::from_u128(10)),
+            agent_id: AgentId(Uuid::nil()),
+            label: "before-compact".into(),
+            cutoff_seq: 10,
+            current_turn: 3,
+            token_budget_used_at_cp: 200,
+            chars_per_token_milli: 3200,
+            resident_page_count: 11,
+            created_at_ms: 5000,
+        };
+        assert!(
+            format_response(&ResponsePayload::CheckpointCreated(cp.clone()), false)
+                .contains("LABEL: before-compact")
+        );
+        let cp_list = format_response(&ResponsePayload::CheckpointList(vec![cp.clone()]), false);
+        assert!(cp_list.contains("CHECKPOINT_ID"));
+        assert!(cp_list.contains("before-compact"));
+        assert!(format_response(
+            &ResponsePayload::CheckpointDeleted {
+                checkpoint_id: cp.checkpoint_id
+            },
+            false
+        )
+        .contains("DELETED_CHECKPOINT:"));
+
+        let rewound = format_response(
+            &ResponsePayload::AgentRewound {
+                agent: sample_agent(),
+                checkpoint_id: cp.checkpoint_id,
+                deleted_pages: 4,
+                unevicted_pages: 2,
+                deleted_checkpoints: 1,
+            },
+            false,
+        );
+        assert!(rewound.contains("DELETED_PAGES: 4"));
+        assert!(rewound.contains("UNEVICTED_PAGES: 2"));
+
+        let forked = format_response(
+            &ResponsePayload::AgentForked {
+                agent: sample_agent(),
+                capabilities: vec![gated_cap],
+                copied_pages: 11,
+                source_agent_id: AgentId(Uuid::from_u128(1)),
+                checkpoint_id: Some(cp.checkpoint_id),
+            },
+            false,
+        );
+        assert!(forked.contains("COPIED_PAGES: 11"));
+        assert!(forked.contains("[approval]"));
+
+        let compacted = format_response(
+            &ResponsePayload::VcmCompacted(VcmCompactResult {
+                agent_id: AgentId(Uuid::nil()),
+                compacted: true,
+                summary_page_id: Some(PageId(Uuid::from_u128(20))),
+                summary_covers_until_seq: Some(6),
+                source_pages_evicted: 3,
+                source_tokens: 180,
+                summary_tokens: 45,
+                tokens_charged: 90,
+                budget_remaining: 500,
+                reason: None,
+            }),
+            false,
+        );
+        assert!(compacted.contains("COMPACTED: true"));
+        assert!(compacted.contains("COVERS_UNTIL_SEQ: 6"));
+
+        let approval = PendingApprovalRecord {
+            approval_id: ApprovalId(Uuid::from_u128(30)),
+            agent_id: AgentId(Uuid::nil()),
+            cap_id: CapId(Uuid::nil()),
+            tool_name: "fs_write".into(),
+            action_summary: "fs_write path=out.txt bytes=10".into(),
+            args_sha256: "abcdef0123456789".repeat(4),
+            turn_gen: 2,
+            status: ApprovalStatus::Approved,
+            decision_note: Some("ok".into()),
+            created_at_ms: 1000,
+            expires_at_ms: 61000,
+            decided_at_ms: Some(2000),
+        };
+        assert!(format_response(
+            &ResponsePayload::ApprovalList(vec![approval.clone()]),
+            false
+        )
+        .contains("fs_write path=out.txt bytes=10"));
+        assert!(
+            format_response(&ResponsePayload::ApprovalDecided(approval), false)
+                .contains("STATUS: Approved")
+        );
+
+        let trigger = TriggerInfo {
+            trigger_id: TriggerId(Uuid::from_u128(40)),
+            agent_id: AgentId(Uuid::nil()),
+            name: "triage".into(),
+            kind: TriggerKind::SwarmMention {
+                swarm_id: SwarmId(Uuid::from_u128(41)),
+                mention_tag: "triage".into(),
+            },
+            prompt: "handle mentions".into(),
+            state: TriggerState::Active,
+            cooldown_ms: 1000,
+            max_fires: 5,
+            fire_count: 1,
+            max_steps: 4,
+            consecutive_failures: 0,
+            last_fired_at_ms: Some(1000),
+            next_fire_ms: None,
+            last_seen_seq: 3,
+            created_at_ms: 500,
+            updated_at_ms: 1000,
+        };
+        assert!(
+            format_response(&ResponsePayload::TriggerCreated(trigger.clone()), false)
+                .contains("SwarmMention(")
+        );
+        assert!(
+            format_response(&ResponsePayload::TriggerUpdated(trigger.clone()), false)
+                .contains("STATE: Active")
+        );
+        assert!(
+            format_response(&ResponsePayload::TriggerList(vec![trigger.clone()]), false)
+                .contains("TRIGGER_ID")
+        );
+        assert!(format_response(
+            &ResponsePayload::TriggerDeleted {
+                trigger_id: trigger.trigger_id
+            },
+            false
+        )
+        .contains("DELETED_TRIGGER:"));
     }
 }
