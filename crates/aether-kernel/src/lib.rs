@@ -1,1 +1,1162 @@
-// Stub for workspace freeze; implemented by impl-kernel worker.
+pub mod cap;
+pub mod infer;
+pub mod ipc;
+pub mod sched;
+pub mod vcm;
+
+use aether_proto::{
+    AgentId, AgentInfo, AgentRole, AgentState, CapId, CapabilityRecord, CapabilityScope, ErrorCode,
+    KernelEvent, MessageRole, PageId, VcmInspectInfo, VcmPageInfo,
+};
+use cap::{
+    attenuate_goldfish_readonly, is_goldfish_allowed_scope, scope_dir_paths, scope_is_subset,
+    scope_matches_path_bounds, validate_abs_path, validate_scope_structure, validate_ttl_secs,
+    CapabilityTable, DEFAULT_TTL_SECS,
+};
+use infer::InferenceMessage;
+use ipc::KernelEventBus;
+use sched::Scheduler;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+use vcm::{ContextSwapStore, HistoryPageOptions, VcmManager, VcmPage};
+
+#[derive(Debug, Error)]
+pub enum KernelError {
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
+    #[error("system prompt too large: {tokens} tokens exceeds limit {limit}")]
+    SystemPromptTooLarge { tokens: u32, limit: u32 },
+    #[error("page too large: {tokens} tokens exceeds available {available}")]
+    PageTooLarge { tokens: u32, available: u32 },
+    #[error("agent not found: {0}")]
+    AgentNotFound(AgentId),
+    #[error("capability not found: {0}")]
+    CapNotFound(CapId),
+    #[error("page not found: {0}")]
+    PageNotFound(PageId),
+    #[error("capability denied: {0}")]
+    CapabilityDenied(String),
+    #[error("capability expired: {0}")]
+    CapabilityExpired(CapId),
+    #[error("capability revoked: {0}")]
+    CapabilityRevoked(CapId),
+    #[error("attenuation violation: {0}")]
+    AttenuationViolation(String),
+    #[error("sandbox denied: {0}")]
+    SandboxDenied(String),
+    #[error("token budget preempted: needed {needed}, remaining {remaining}")]
+    BudgetPreempted { needed: u64, remaining: u64 },
+    #[error("agent {agent_id} not ready (state: {state:?})")]
+    AgentNotReady {
+        agent_id: AgentId,
+        state: AgentState,
+    },
+    #[error("invalid state transition from {from:?} to {to:?}")]
+    InvalidTransition { from: AgentState, to: AgentState },
+    #[error("max agents limit reached ({0})")]
+    MaxAgentsReached(usize),
+    #[error("inference failed: {0}")]
+    InferenceFailed(String),
+    #[error("cassette miss for hash {hash}")]
+    CassetteMiss { hash: String },
+    #[error("storage error: {0}")]
+    Storage(String),
+}
+
+impl KernelError {
+    /// Maps a `KernelError` to its protocol `ErrorCode` per the Error Mapping Table.
+    pub fn to_error_code(&self) -> ErrorCode {
+        match self {
+            KernelError::InvalidInput(_)
+            | KernelError::SystemPromptTooLarge { .. }
+            | KernelError::PageTooLarge { .. } => ErrorCode::InvalidRequest,
+            KernelError::AgentNotFound(_)
+            | KernelError::CapNotFound(_)
+            | KernelError::PageNotFound(_) => ErrorCode::NotFound,
+            KernelError::CapabilityDenied(_) | KernelError::CapabilityExpired(_) => {
+                ErrorCode::CapabilityDenied
+            }
+            KernelError::CapabilityRevoked(_) => ErrorCode::CapabilityRevoked,
+            KernelError::AttenuationViolation(_) => ErrorCode::AttenuationViolation,
+            KernelError::SandboxDenied(_) => ErrorCode::SandboxDenied,
+            KernelError::BudgetPreempted { .. } => ErrorCode::BudgetPreempted,
+            KernelError::AgentNotReady { .. }
+            | KernelError::InvalidTransition { .. }
+            | KernelError::MaxAgentsReached(_) => ErrorCode::AgentNotReady,
+            KernelError::InferenceFailed(_)
+            | KernelError::CassetteMiss { .. }
+            | KernelError::Storage(_) => ErrorCode::Internal,
+        }
+    }
+}
+
+/// Input parameters for `Kernel::spawn_agent` and `Kernel::prepare_spawn_agent`.
+#[derive(Debug, Clone)]
+pub struct SpawnAgentParams {
+    pub name: String,
+    pub role: AgentRole,
+    pub parent_id: Option<AgentId>,
+    pub system_prompt: String,
+    pub token_budget: u64,
+    pub max_context_tokens: u32,
+    pub priority: u8,
+    pub initial_scopes: Vec<CapabilityScope>,
+    pub path_bounds: Option<Vec<PathBuf>>,
+    pub ttl_secs: Option<u64>,
+}
+
+/// Validated spawn bundle ready for write-ahead persistence before `commit_spawn_agent`.
+#[derive(Debug, Clone)]
+pub struct PreparedSpawn {
+    pub agent: AgentInfo,
+    pub capabilities: Vec<CapabilityRecord>,
+    pub zone0_page: VcmPage,
+    pub updated_parent: Option<AgentInfo>,
+}
+
+/// Result of `Kernel::kill_agent`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KillAgentResult {
+    pub terminated_agents: Vec<AgentId>,
+    pub revoked_caps: Vec<CapId>,
+    pub parent_refunds: Vec<(AgentId, u64)>,
+}
+
+/// Cohesive kernel state facade wrapping capabilities, VCM, scheduler, event bus,
+/// and protected-path denylist. Contains no internal locks; `aetherd` guards it with
+/// a single short-lived `Arc<std::sync::Mutex<Kernel>>`.
+pub struct Kernel {
+    cap: CapabilityTable,
+    vcm: VcmManager,
+    sched: Scheduler,
+    ipc: KernelEventBus,
+    protected_paths: Vec<PathBuf>,
+}
+
+impl Kernel {
+    pub fn new(protected_paths: Vec<PathBuf>) -> Self {
+        Self {
+            cap: CapabilityTable::new(),
+            vcm: VcmManager::new(),
+            sched: Scheduler::new(),
+            ipc: KernelEventBus::default(),
+            protected_paths,
+        }
+    }
+
+    pub fn protected_paths(&self) -> &[PathBuf] {
+        &self.protected_paths
+    }
+
+    /// Rejects any path that equals, descends from, or is an ancestor of a protected path.
+    pub fn validate_protected_path(&self, path: &Path) -> Result<(), KernelError> {
+        validate_abs_path(path, "path")?;
+        for prot in &self.protected_paths {
+            if path.starts_with(prot) || prot.starts_with(path) {
+                return Err(KernelError::SandboxDenied(format!(
+                    "path {} overlaps protected daemon path {}",
+                    path.display(),
+                    prot.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates structural invariants and protected-path denylist for a capability scope.
+    pub fn validate_scope(&self, scope: &CapabilityScope) -> Result<(), KernelError> {
+        validate_scope_structure(scope)?;
+        for path in scope_dir_paths(scope) {
+            self.validate_protected_path(path)?;
+        }
+        Ok(())
+    }
+
+    /// Validates a spawn request and computes all records to persist without mutating `Kernel`.
+    pub fn prepare_spawn_agent(
+        &self,
+        params: SpawnAgentParams,
+        now_ms: i64,
+    ) -> Result<PreparedSpawn, KernelError> {
+        if params.name.trim().is_empty() {
+            return Err(KernelError::InvalidInput(
+                "agent name cannot be empty".to_string(),
+            ));
+        }
+        let ttl_secs = validate_ttl_secs(params.ttl_secs.unwrap_or(DEFAULT_TTL_SECS))?;
+        let ttl_ms = (ttl_secs as i64).saturating_mul(1000);
+
+        for scope in &params.initial_scopes {
+            self.validate_scope(scope)?;
+        }
+        if let Some(bounds) = &params.path_bounds {
+            for b in bounds {
+                self.validate_protected_path(b)?;
+            }
+        }
+
+        let updated_parent = self.sched.check_spawn_eligibility(
+            params.role,
+            params.parent_id,
+            params.token_budget,
+        )?;
+
+        let agent_id = AgentId::new();
+        let zone0_page = VcmManager::prepare_zone0(
+            agent_id,
+            params.system_prompt,
+            params.max_context_tokens,
+            now_ms,
+        )?;
+
+        let capabilities = match (params.role, params.parent_id) {
+            (AgentRole::Elephant, None) => {
+                let expires_at_ms = now_ms.saturating_add(ttl_ms);
+                params
+                    .initial_scopes
+                    .into_iter()
+                    .map(|scope| CapabilityRecord {
+                        cap_id: CapId::new(),
+                        owner_agent_id: agent_id,
+                        parent_cap_id: None,
+                        scope,
+                        expires_at_ms,
+                        revoked: false,
+                        created_at_ms: now_ms,
+                    })
+                    .collect()
+            }
+            (AgentRole::Elephant, Some(pid)) => {
+                let parent_active = self.cap.active_for_agent(pid, now_ms);
+                let ttl_deadline = now_ms.saturating_add(ttl_ms);
+                let mut derived = Vec::with_capacity(params.initial_scopes.len());
+                for scope in params.initial_scopes {
+                    let parent_cap = parent_active
+                        .iter()
+                        .find(|pc| scope_is_subset(&scope, &pc.scope))
+                        .ok_or_else(|| {
+                            KernelError::AttenuationViolation(
+                                "child Elephant scope is not a subset of any active parent capability"
+                                    .to_string(),
+                            )
+                        })?;
+                    derived.push(CapabilityRecord {
+                        cap_id: CapId::new(),
+                        owner_agent_id: agent_id,
+                        parent_cap_id: Some(parent_cap.cap_id),
+                        scope,
+                        expires_at_ms: parent_cap.expires_at_ms.min(ttl_deadline),
+                        revoked: false,
+                        created_at_ms: now_ms,
+                    });
+                }
+                derived
+            }
+            (AgentRole::Goldfish, None) => {
+                return Err(KernelError::InvalidInput(
+                    "Goldfish agent must specify parent_id".to_string(),
+                ));
+            }
+            (AgentRole::Goldfish, Some(pid)) => {
+                if params.initial_scopes.is_empty() {
+                    let parent_caps = self.cap.list_for_agent(pid);
+                    attenuate_goldfish_readonly(
+                        &parent_caps,
+                        params.path_bounds.as_deref(),
+                        ttl_ms,
+                        now_ms,
+                    )
+                    .into_iter()
+                    .map(|d| CapabilityRecord {
+                        cap_id: CapId::new(),
+                        owner_agent_id: agent_id,
+                        parent_cap_id: Some(d.parent_cap_id),
+                        scope: d.scope,
+                        expires_at_ms: d.expires_at_ms,
+                        revoked: false,
+                        created_at_ms: now_ms,
+                    })
+                    .collect()
+                } else {
+                    let parent_active = self.cap.active_for_agent(pid, now_ms);
+                    let ttl_deadline = now_ms.saturating_add(ttl_ms);
+                    let mut derived = Vec::with_capacity(params.initial_scopes.len());
+                    for scope in params.initial_scopes {
+                        if !is_goldfish_allowed_scope(&scope) {
+                            return Err(KernelError::AttenuationViolation(
+                                "Goldfish agents may only hold FsRead, SemFsQuery, or Infer capabilities"
+                                    .to_string(),
+                            ));
+                        }
+                        if let Some(bounds) = &params.path_bounds {
+                            if !scope_matches_path_bounds(&scope, bounds) {
+                                return Err(KernelError::AttenuationViolation(
+                                    "requested Goldfish scope falls outside path_bounds"
+                                        .to_string(),
+                                ));
+                            }
+                        }
+                        let parent_cap = parent_active
+                            .iter()
+                            .find(|pc| scope_is_subset(&scope, &pc.scope))
+                            .ok_or_else(|| {
+                                KernelError::AttenuationViolation(
+                                    "requested Goldfish scope is not a subset of any active parent capability"
+                                        .to_string(),
+                                )
+                            })?;
+                        derived.push(CapabilityRecord {
+                            cap_id: CapId::new(),
+                            owner_agent_id: agent_id,
+                            parent_cap_id: Some(parent_cap.cap_id),
+                            scope,
+                            expires_at_ms: parent_cap.expires_at_ms.min(ttl_deadline),
+                            revoked: false,
+                            created_at_ms: now_ms,
+                        });
+                    }
+                    derived
+                }
+            }
+        };
+
+        let agent = AgentInfo {
+            agent_id,
+            name: params.name,
+            role: params.role,
+            parent_id: params.parent_id,
+            state: AgentState::Ready,
+            priority: params.priority,
+            token_budget_total: params.token_budget,
+            token_budget_used: 0,
+            max_context_tokens: params.max_context_tokens,
+            current_turn: 0,
+            created_at_ms: now_ms,
+            updated_at_ms: now_ms,
+        };
+
+        Ok(PreparedSpawn {
+            agent,
+            capabilities,
+            zone0_page,
+            updated_parent,
+        })
+    }
+
+    /// Commits a previously prepared spawn bundle to in-memory kernel state and emits `AgentSpawned`.
+    pub fn commit_spawn_agent(&mut self, prepared: PreparedSpawn, now_ms: i64) {
+        let parent_budget = prepared
+            .updated_parent
+            .as_ref()
+            .map(|p| p.token_budget_total);
+        let max_ctx = prepared.agent.max_context_tokens;
+        let aid = prepared.agent.agent_id;
+        let role = prepared.agent.role;
+        let name = prepared.agent.name.clone();
+        let cap_root = self.sched.insert_agent(prepared.agent, parent_budget);
+        self.vcm.register_agent(max_ctx, prepared.zone0_page);
+        for cap in prepared.capabilities {
+            self.cap.insert(cap, &cap_root);
+        }
+        self.ipc.publish(
+            "AgentSpawned",
+            Some(aid),
+            serde_json::json!({ "name": name, "role": role }),
+            now_ms,
+        );
+    }
+
+    /// Convenience validate-and-commit spawn method.
+    pub fn spawn_agent(
+        &mut self,
+        params: SpawnAgentParams,
+        now_ms: i64,
+    ) -> Result<(AgentInfo, Vec<CapabilityRecord>), KernelError> {
+        let prepared = self.prepare_spawn_agent(params, now_ms)?;
+        let agent = prepared.agent.clone();
+        let caps = prepared.capabilities.clone();
+        self.commit_spawn_agent(prepared, now_ms);
+        Ok((agent, caps))
+    }
+
+    /// Validates a direct capability grant without mutating `Kernel`.
+    pub fn prepare_grant_cap(
+        &self,
+        agent_id: AgentId,
+        scope: CapabilityScope,
+        ttl_secs: u64,
+        now_ms: i64,
+    ) -> Result<CapabilityRecord, KernelError> {
+        let agent = self
+            .sched
+            .get(agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        if agent.state == AgentState::Terminated {
+            return Err(KernelError::AgentNotReady {
+                agent_id,
+                state: agent.state,
+            });
+        }
+        let ttl_secs = validate_ttl_secs(ttl_secs)?;
+        self.validate_scope(&scope)?;
+        if agent.role == AgentRole::Goldfish && !is_goldfish_allowed_scope(&scope) {
+            return Err(KernelError::AttenuationViolation(
+                "Goldfish agents may only hold FsRead, SemFsQuery, or Infer capabilities"
+                    .to_string(),
+            ));
+        }
+        Ok(CapabilityRecord {
+            cap_id: CapId::new(),
+            owner_agent_id: agent_id,
+            parent_cap_id: None,
+            scope,
+            expires_at_ms: now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000)),
+            revoked: false,
+            created_at_ms: now_ms,
+        })
+    }
+
+    /// Validates capability attenuation from an active parent capability without mutating `Kernel`.
+    pub fn prepare_attenuate_cap(
+        &self,
+        parent_cap_id: CapId,
+        target_agent_id: AgentId,
+        scope: CapabilityScope,
+        ttl_secs: u64,
+        now_ms: i64,
+    ) -> Result<CapabilityRecord, KernelError> {
+        let target = self
+            .sched
+            .get(target_agent_id)
+            .ok_or(KernelError::AgentNotFound(target_agent_id))?;
+        if target.state == AgentState::Terminated {
+            return Err(KernelError::AgentNotReady {
+                agent_id: target_agent_id,
+                state: target.state,
+            });
+        }
+        let parent = self.cap.get_active(parent_cap_id, now_ms)?;
+        let ttl_secs = validate_ttl_secs(ttl_secs)?;
+        self.validate_scope(&scope)?;
+        if target.role == AgentRole::Goldfish && !is_goldfish_allowed_scope(&scope) {
+            return Err(KernelError::AttenuationViolation(
+                "Goldfish agents may only hold FsRead, SemFsQuery, or Infer capabilities"
+                    .to_string(),
+            ));
+        }
+        if !scope_is_subset(&scope, &parent.scope) {
+            return Err(KernelError::AttenuationViolation(
+                "attenuated scope is not a subset of parent capability scope".to_string(),
+            ));
+        }
+        let ttl_deadline = now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000));
+        Ok(CapabilityRecord {
+            cap_id: CapId::new(),
+            owner_agent_id: target_agent_id,
+            parent_cap_id: Some(parent_cap_id),
+            scope,
+            expires_at_ms: parent.expires_at_ms.min(ttl_deadline),
+            revoked: false,
+            created_at_ms: now_ms,
+        })
+    }
+
+    /// Commits a prepared capability record and emits `CapGranted` or `CapAttenuated`.
+    pub fn commit_cap(&mut self, record: CapabilityRecord, now_ms: i64) -> Result<(), KernelError> {
+        let owner_token = self
+            .sched
+            .cap_root_token(record.owner_agent_id)
+            .ok_or(KernelError::AgentNotFound(record.owner_agent_id))?;
+        let kind = if record.parent_cap_id.is_some() {
+            "CapAttenuated"
+        } else {
+            "CapGranted"
+        };
+        let aid = record.owner_agent_id;
+        let cid = record.cap_id;
+        self.cap.insert(record, &owner_token);
+        self.ipc.publish(
+            kind,
+            Some(aid),
+            serde_json::json!({ "cap_id": cid }),
+            now_ms,
+        );
+        Ok(())
+    }
+
+    pub fn grant_cap(
+        &mut self,
+        agent_id: AgentId,
+        scope: CapabilityScope,
+        ttl_secs: u64,
+        now_ms: i64,
+    ) -> Result<CapabilityRecord, KernelError> {
+        let record = self.prepare_grant_cap(agent_id, scope, ttl_secs, now_ms)?;
+        self.commit_cap(record.clone(), now_ms)?;
+        Ok(record)
+    }
+
+    pub fn attenuate_cap(
+        &mut self,
+        parent_cap_id: CapId,
+        target_agent_id: AgentId,
+        scope: CapabilityScope,
+        ttl_secs: u64,
+        now_ms: i64,
+    ) -> Result<CapabilityRecord, KernelError> {
+        let record =
+            self.prepare_attenuate_cap(parent_cap_id, target_agent_id, scope, ttl_secs, now_ms)?;
+        self.commit_cap(record.clone(), now_ms)?;
+        Ok(record)
+    }
+
+    pub fn revoke_cap(&mut self, cap_id: CapId, now_ms: i64) -> Result<Vec<CapId>, KernelError> {
+        let owner = self.cap.get(cap_id).map(|c| c.owner_agent_id);
+        let revoked = self.cap.revoke_cascade(cap_id)?;
+        if !revoked.is_empty() {
+            tracing::debug!(cap_id = %cap_id, revoked_count = revoked.len(), "capability cascade revoked");
+            self.ipc.publish(
+                "CapRevoked",
+                owner,
+                serde_json::json!({ "cap_id": cap_id, "revoked_count": revoked.len() }),
+                now_ms,
+            );
+        }
+        Ok(revoked)
+    }
+
+    /// Verifies that `cap_id` is active and owned by `agent_id`, returning its record and token.
+    pub fn verify_agent_cap(
+        &self,
+        agent_id: AgentId,
+        cap_id: CapId,
+        now_ms: i64,
+    ) -> Result<(CapabilityRecord, CancellationToken), KernelError> {
+        if self.sched.get(agent_id).is_none() {
+            return Err(KernelError::AgentNotFound(agent_id));
+        }
+        let record = self.cap.get_active(cap_id, now_ms)?;
+        if record.owner_agent_id != agent_id {
+            return Err(KernelError::CapabilityDenied(format!(
+                "capability {cap_id} is not owned by agent {agent_id}"
+            )));
+        }
+        let token = self
+            .cap
+            .token_for(cap_id)
+            .ok_or(KernelError::CapNotFound(cap_id))?;
+        Ok((record.clone(), token))
+    }
+
+    pub fn resolve_tool_cap(
+        &self,
+        agent_id: AgentId,
+        tool_name: &str,
+        args: &serde_json::Value,
+        now_ms: i64,
+    ) -> Result<(CapabilityRecord, CancellationToken), KernelError> {
+        if self.sched.get(agent_id).is_none() {
+            return Err(KernelError::AgentNotFound(agent_id));
+        }
+        let cap_id = self
+            .cap
+            .resolve_tool_cap(agent_id, tool_name, args, now_ms)?;
+        let record = self.cap.get_active(cap_id, now_ms)?.clone();
+        let token = self
+            .cap
+            .token_for(cap_id)
+            .ok_or(KernelError::CapNotFound(cap_id))?;
+        Ok((record, token))
+    }
+
+    pub fn pause_agent(
+        &mut self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<AgentInfo, KernelError> {
+        let info = self.sched.pause(agent_id, now_ms)?;
+        self.ipc
+            .publish("AgentPaused", Some(agent_id), serde_json::json!({}), now_ms);
+        Ok(info)
+    }
+
+    pub fn resume_agent(
+        &mut self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<AgentInfo, KernelError> {
+        let info = self.sched.resume(agent_id, now_ms)?;
+        self.ipc.publish(
+            "AgentResumed",
+            Some(agent_id),
+            serde_json::json!({}),
+            now_ms,
+        );
+        Ok(info)
+    }
+
+    /// Terminates `agent_id` and descendants, revokes all their capabilities (cascading),
+    /// refunds unused escrowed budget to surviving parents, and emits `AgentKilled`.
+    pub fn kill_agent(
+        &mut self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<KillAgentResult, KernelError> {
+        let cascade = self.sched.kill_cascade(agent_id, now_ms)?;
+        let revoked_caps = self.cap.revoke_all_for_agents(&cascade.terminated_agents);
+        if !cascade.terminated_agents.is_empty() {
+            tracing::debug!(
+                agent_id = %agent_id,
+                terminated = cascade.terminated_agents.len(),
+                revoked_caps = revoked_caps.len(),
+                "agent subtree killed"
+            );
+            self.ipc.publish(
+                "AgentKilled",
+                Some(agent_id),
+                serde_json::json!({
+                    "terminated_count": cascade.terminated_agents.len(),
+                    "revoked_caps_count": revoked_caps.len(),
+                }),
+                now_ms,
+            );
+        }
+        Ok(KillAgentResult {
+            terminated_agents: cascade.terminated_agents,
+            revoked_caps,
+            parent_refunds: cascade.parent_refunds,
+        })
+    }
+
+    pub fn transition_agent(
+        &mut self,
+        agent_id: AgentId,
+        to: AgentState,
+        now_ms: i64,
+    ) -> Result<AgentInfo, KernelError> {
+        self.sched.transition(agent_id, to, now_ms)
+    }
+
+    pub fn charge_tokens(
+        &mut self,
+        agent_id: AgentId,
+        tokens: u64,
+        now_ms: i64,
+    ) -> Result<u64, KernelError> {
+        self.sched.charge_tokens(agent_id, tokens, now_ms)
+    }
+
+    pub fn mark_preempted(
+        &mut self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<AgentInfo, KernelError> {
+        let info = self.sched.mark_preempted(agent_id, now_ms)?;
+        self.ipc.publish(
+            "BudgetPreempted",
+            Some(agent_id),
+            serde_json::json!({ "used": info.token_budget_used, "total": info.token_budget_total }),
+            now_ms,
+        );
+        Ok(info)
+    }
+
+    pub fn increment_turn(&mut self, agent_id: AgentId, now_ms: i64) -> Result<u64, KernelError> {
+        let turn = self.vcm.increment_turn(agent_id)?;
+        self.sched.set_current_turn(agent_id, turn, now_ms);
+        Ok(turn)
+    }
+
+    pub fn agent_turn_token(&self, agent_id: AgentId) -> Option<CancellationToken> {
+        self.sched.turn_token(agent_id)
+    }
+
+    pub fn agent_cap_token(&self, agent_id: AgentId) -> Option<CancellationToken> {
+        self.sched.cap_root_token(agent_id)
+    }
+
+    pub fn list_agents(&self) -> Vec<AgentInfo> {
+        self.sched.list()
+    }
+
+    pub fn get_agent(&self, agent_id: AgentId) -> Option<AgentInfo> {
+        self.sched.get(agent_id).cloned()
+    }
+
+    pub fn list_caps(&self, agent_id: Option<AgentId>) -> Vec<CapabilityRecord> {
+        match agent_id {
+            Some(aid) => self.cap.list_for_agent(aid),
+            None => self.cap.list_all(),
+        }
+    }
+
+    pub fn active_caps_for_agent(&self, agent_id: AgentId, now_ms: i64) -> Vec<CapabilityRecord> {
+        self.cap
+            .active_for_agent(agent_id, now_ms)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    pub fn inspect_agent(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<(AgentInfo, Vec<CapabilityRecord>, VcmInspectInfo), KernelError> {
+        let agent = self
+            .sched
+            .get(agent_id)
+            .cloned()
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        let caps = self.cap.list_for_agent(agent_id);
+        let vcm = self.vcm.inspect(agent_id)?;
+        Ok((agent, caps, vcm))
+    }
+
+    pub fn inspect_vcm(&self, agent_id: AgentId) -> Result<VcmInspectInfo, KernelError> {
+        self.vcm.inspect(agent_id)
+    }
+
+    pub fn append_history(
+        &mut self,
+        agent_id: AgentId,
+        role: MessageRole,
+        content: String,
+        opts: HistoryPageOptions,
+        now_ms: i64,
+    ) -> Result<(VcmPage, Vec<VcmPage>), KernelError> {
+        self.vcm
+            .append_history(agent_id, role, content, opts, now_ms)
+    }
+
+    pub fn push_ephemeral(
+        &mut self,
+        agent_id: AgentId,
+        content: String,
+        priority: u8,
+        now_ms: i64,
+    ) -> Result<VcmPage, KernelError> {
+        self.vcm.push_ephemeral(agent_id, content, priority, now_ms)
+    }
+
+    pub fn clear_ephemeral(&mut self, agent_id: AgentId) {
+        self.vcm.clear_ephemeral(agent_id);
+    }
+
+    pub fn assemble_messages(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<Vec<InferenceMessage>, KernelError> {
+        self.vcm.assemble_messages(agent_id)
+    }
+
+    pub fn fault_in_page(
+        &mut self,
+        agent_id: AgentId,
+        page_id: PageId,
+        swap: &dyn ContextSwapStore,
+        now_ms: i64,
+    ) -> Result<VcmPageInfo, KernelError> {
+        if self.sched.get(agent_id).is_none() {
+            return Err(KernelError::AgentNotFound(agent_id));
+        }
+        let info = self.vcm.fault_in(agent_id, page_id, swap, now_ms)?;
+        self.ipc.publish(
+            "VcmFaultedIn",
+            Some(agent_id),
+            serde_json::json!({ "source_page_id": page_id, "zone2_page_id": info.page_id }),
+            now_ms,
+        );
+        Ok(info)
+    }
+
+    pub fn insert_faulted_copy(
+        &mut self,
+        agent_id: AgentId,
+        source_page_id: PageId,
+        content: String,
+        now_ms: i64,
+    ) -> Result<(VcmPageInfo, u64), KernelError> {
+        if self.sched.get(agent_id).is_none() {
+            return Err(KernelError::AgentNotFound(agent_id));
+        }
+        let (info, turn) =
+            self.vcm
+                .insert_faulted_copy(agent_id, source_page_id, content, now_ms)?;
+        self.ipc.publish(
+            "VcmFaultedIn",
+            Some(agent_id),
+            serde_json::json!({ "source_page_id": source_page_id, "zone2_page_id": info.page_id }),
+            now_ms,
+        );
+        Ok((info, turn))
+    }
+
+    pub fn events_after(&self, after_seq: u64, limit: usize) -> (Vec<KernelEvent>, Option<u64>) {
+        self.ipc.events_after(after_seq, limit)
+    }
+
+    pub fn record_event(
+        &mut self,
+        kind: impl Into<String>,
+        agent_id: Option<AgentId>,
+        detail: serde_json::Value,
+        now_ms: i64,
+    ) -> KernelEvent {
+        self.ipc.publish(kind, agent_id, detail, now_ms)
+    }
+
+    /// Restores full in-memory kernel state from persisted `state.db` rows on daemon boot.
+    pub fn restore_state(
+        &mut self,
+        agents: Vec<AgentInfo>,
+        caps: Vec<CapabilityRecord>,
+        mut pages_by_agent: HashMap<AgentId, Vec<VcmPage>>,
+    ) {
+        for agent in agents {
+            let aid = agent.agent_id;
+            let max_ctx = agent.max_context_tokens;
+            let current_turn = agent.current_turn;
+            self.sched.restore_agent(agent);
+            let pages = pages_by_agent.remove(&aid).unwrap_or_default();
+            self.vcm
+                .restore_agent_pages(aid, max_ctx, current_turn, pages);
+        }
+        for cap in caps {
+            let owner_token = self
+                .sched
+                .cap_root_token(cap.owner_agent_id)
+                .unwrap_or_else(|| {
+                    let t = CancellationToken::new();
+                    t.cancel();
+                    t
+                });
+            self.cap.insert(cap, &owner_token);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aether_proto::VcmZone;
+
+    fn mk_spawn(
+        name: &str,
+        role: AgentRole,
+        parent_id: Option<AgentId>,
+        budget: u64,
+        scopes: Vec<CapabilityScope>,
+        path_bounds: Option<Vec<PathBuf>>,
+    ) -> SpawnAgentParams {
+        SpawnAgentParams {
+            name: name.into(),
+            role,
+            parent_id,
+            system_prompt: "system".into(),
+            token_budget: budget,
+            max_context_tokens: 1024,
+            priority: 100,
+            initial_scopes: scopes,
+            path_bounds,
+            ttl_secs: Some(3600),
+        }
+    }
+
+    #[test]
+    fn protected_path_overlap_denylist() {
+        let kernel = Kernel::new(vec![
+            PathBuf::from("/var/lib/aetherd"),
+            PathBuf::from("/run/aether/aetherd.sock"),
+        ]);
+
+        // Equal
+        assert!(matches!(
+            kernel.validate_protected_path(Path::new("/var/lib/aetherd")),
+            Err(KernelError::SandboxDenied(_))
+        ));
+        // Descendant
+        assert!(matches!(
+            kernel.validate_protected_path(Path::new("/var/lib/aetherd/state.db")),
+            Err(KernelError::SandboxDenied(_))
+        ));
+        // Ancestor
+        assert!(matches!(
+            kernel.validate_protected_path(Path::new("/var/lib")),
+            Err(KernelError::SandboxDenied(_))
+        ));
+        // Sibling prefix collision should NOT be denied
+        assert!(kernel
+            .validate_protected_path(Path::new("/var/lib/aetherd2"))
+            .is_ok());
+        // Normal workspace ok
+        assert!(kernel.validate_protected_path(Path::new("/tmp/ws")).is_ok());
+    }
+
+    #[test]
+    fn exec_allowed_bin_inside_rw_binds_rejected() {
+        let kernel = Kernel::new(vec![PathBuf::from("/tmp/state")]);
+        let scope = CapabilityScope::Exec {
+            allowed_bins: vec![PathBuf::from("/tmp/ws/bin/tool")],
+            workdir: PathBuf::from("/tmp/ws"),
+            ro_binds: vec![],
+            rw_binds: vec![PathBuf::from("/tmp/ws")],
+        };
+        assert!(matches!(
+            kernel.validate_scope(&scope),
+            Err(KernelError::SandboxDenied(_))
+        ));
+    }
+
+    #[test]
+    fn full_elephant_goldfish_spawn_matrix() {
+        let mut kernel = Kernel::new(vec![PathBuf::from("/tmp/state")]);
+        let now = 1_000;
+
+        // Goldfish without parent rejected
+        assert!(matches!(
+            kernel.spawn_agent(
+                mk_spawn("orphan", AgentRole::Goldfish, None, 10, vec![], None),
+                now
+            ),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // Elephant root gets all valid scopes
+        let (ele, ele_caps) = kernel
+            .spawn_agent(
+                mk_spawn(
+                    "ele",
+                    AgentRole::Elephant,
+                    None,
+                    500,
+                    vec![
+                        CapabilityScope::FsRead {
+                            root: PathBuf::from("/tmp/ws"),
+                        },
+                        CapabilityScope::FsWrite {
+                            root: PathBuf::from("/tmp/ws"),
+                        },
+                        CapabilityScope::Exec {
+                            allowed_bins: vec![PathBuf::from("/usr/bin/cat")],
+                            workdir: PathBuf::from("/tmp/ws"),
+                            ro_binds: vec![PathBuf::from("/tmp/ws")],
+                            rw_binds: vec![],
+                        },
+                        CapabilityScope::SemFsQuery {
+                            path_prefix: PathBuf::from("/tmp/ws"),
+                        },
+                        CapabilityScope::Infer {
+                            max_tokens_per_turn: 512,
+                        },
+                    ],
+                    None,
+                ),
+                now,
+            )
+            .unwrap();
+        assert_eq!(ele_caps.len(), 5);
+
+        // Give Elephant history before spawning Goldfish
+        kernel
+            .append_history(
+                ele.agent_id,
+                MessageRole::User,
+                "secret elephant memory".into(),
+                HistoryPageOptions::default(),
+                now + 1,
+            )
+            .unwrap();
+
+        // Goldfish with empty initial_scopes inherits attenuated read-only caps & empty Zone 1
+        let (gf1, gf1_caps) = kernel
+            .spawn_agent(
+                mk_spawn(
+                    "gf1",
+                    AgentRole::Goldfish,
+                    Some(ele.agent_id),
+                    100,
+                    vec![],
+                    Some(vec![PathBuf::from("/tmp/ws/public")]),
+                ),
+                now + 2,
+            )
+            .unwrap();
+        assert_eq!(gf1_caps.len(), 3); // FsRead, SemFsQuery, Infer
+        assert!(gf1_caps.iter().all(|c| is_goldfish_allowed_scope(&c.scope)));
+        assert_eq!(
+            kernel.get_agent(ele.agent_id).unwrap().token_budget_total,
+            400
+        );
+        let gf1_vcm = kernel.inspect_vcm(gf1.agent_id).unwrap();
+        assert_eq!(
+            gf1_vcm
+                .resident_pages
+                .iter()
+                .filter(|p| p.zone == VcmZone::AppendOnlyHistory)
+                .count(),
+            0
+        );
+
+        // Goldfish with non-empty FsWrite rejected
+        assert!(matches!(
+            kernel.spawn_agent(
+                mk_spawn(
+                    "gf_bad",
+                    AgentRole::Goldfish,
+                    Some(ele.agent_id),
+                    10,
+                    vec![CapabilityScope::FsWrite {
+                        root: PathBuf::from("/tmp/ws"),
+                    }],
+                    None,
+                ),
+                now + 3,
+            ),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+
+        // Goldfish parent cannot spawn Elephant child (no escalation)
+        assert!(matches!(
+            kernel.spawn_agent(
+                mk_spawn(
+                    "esc",
+                    AgentRole::Elephant,
+                    Some(gf1.agent_id),
+                    10,
+                    vec![],
+                    None,
+                ),
+                now + 4,
+            ),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+
+        // Post-spawn CapGrant of FsWrite to Goldfish rejected
+        assert!(matches!(
+            kernel.grant_cap(
+                gf1.agent_id,
+                CapabilityScope::FsWrite {
+                    root: PathBuf::from("/tmp/ws"),
+                },
+                60,
+                now + 5
+            ),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+
+        // Cross-agent replay of parent's FsWrite CapId denied
+        let ele_write_id = ele_caps
+            .iter()
+            .find(|c| matches!(c.scope, CapabilityScope::FsWrite { .. }))
+            .unwrap()
+            .cap_id;
+        assert!(matches!(
+            kernel.verify_agent_cap(gf1.agent_id, ele_write_id, now + 5),
+            Err(KernelError::CapabilityDenied(_))
+        ));
+
+        // Elephant child with valid subset succeeds; wider scope fails
+        let (ele_child, _) = kernel
+            .spawn_agent(
+                mk_spawn(
+                    "ele_child",
+                    AgentRole::Elephant,
+                    Some(ele.agent_id),
+                    50,
+                    vec![CapabilityScope::FsRead {
+                        root: PathBuf::from("/tmp/ws/sub"),
+                    }],
+                    None,
+                ),
+                now + 6,
+            )
+            .unwrap();
+        assert_eq!(ele_child.role, AgentRole::Elephant);
+        assert!(matches!(
+            kernel.spawn_agent(
+                mk_spawn(
+                    "ele_wide",
+                    AgentRole::Elephant,
+                    Some(ele.agent_id),
+                    10,
+                    vec![CapabilityScope::FsRead {
+                        root: PathBuf::from("/tmp/other"),
+                    }],
+                    None,
+                ),
+                now + 7,
+            ),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+
+        // Revoking Elephant's FsRead cascades to Goldfish's derived FsRead
+        let ele_read_id = ele_caps
+            .iter()
+            .find(|c| matches!(c.scope, CapabilityScope::FsRead { .. }))
+            .unwrap()
+            .cap_id;
+        let gf1_read_id = gf1_caps
+            .iter()
+            .find(|c| matches!(c.scope, CapabilityScope::FsRead { .. }))
+            .unwrap()
+            .cap_id;
+        let revoked = kernel.revoke_cap(ele_read_id, now + 8).unwrap();
+        assert!(revoked.contains(&gf1_read_id));
+        assert!(matches!(
+            kernel.verify_agent_cap(gf1.agent_id, gf1_read_id, now + 9),
+            Err(KernelError::CapabilityRevoked(_))
+        ));
+    }
+
+    #[test]
+    fn attenuate_from_expired_or_revoked_parent_rejected() {
+        let mut kernel = Kernel::new(vec![]);
+        let (ele, caps) = kernel
+            .spawn_agent(
+                mk_spawn(
+                    "ele",
+                    AgentRole::Elephant,
+                    None,
+                    100,
+                    vec![CapabilityScope::FsRead {
+                        root: PathBuf::from("/tmp/ws"),
+                    }],
+                    None,
+                ),
+                1_000,
+            )
+            .unwrap();
+        let parent_cap = caps[0].cap_id;
+
+        // Expired parent (ttl_secs=3600 -> expires at 3_601_000)
+        assert!(matches!(
+            kernel.attenuate_cap(
+                parent_cap,
+                ele.agent_id,
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws/a"),
+                },
+                60,
+                3_601_000
+            ),
+            Err(KernelError::CapabilityExpired(_))
+        ));
+
+        // Revoked parent
+        kernel.revoke_cap(parent_cap, 1_001).unwrap();
+        assert!(matches!(
+            kernel.attenuate_cap(
+                parent_cap,
+                ele.agent_id,
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws/a"),
+                },
+                60,
+                1_002
+            ),
+            Err(KernelError::CapabilityRevoked(_))
+        ));
+    }
+}

@@ -1,0 +1,462 @@
+use crate::vcm::{estimate_page_tokens, estimate_tokens};
+use crate::KernelError;
+use aether_proto::MessageRole;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters_schema: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallRequest {
+    pub call_id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceMessage {
+    pub role: MessageRole,
+    pub content: String,
+    pub tool_calls: Option<Vec<ToolCallRequest>>,
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FinishReason {
+    Stop,
+    ToolCalls,
+    Length,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceRequest {
+    pub model: String,
+    pub messages: Vec<InferenceMessage>,
+    pub tools: Vec<ToolDefinition>,
+    pub max_tokens: u32,
+    pub temperature: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InferenceResponse {
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCallRequest>,
+    pub prompt_tokens: u32,
+    pub completion_tokens: u32,
+    pub finish_reason: FinishReason,
+}
+
+pub trait InferenceProvider: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn complete<'a>(
+        &'a self,
+        req: InferenceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, KernelError>> + Send + 'a>>;
+}
+
+pub trait CassetteStore: Send + Sync {
+    fn load(&self, hash: &str) -> Result<Option<InferenceResponse>, KernelError>;
+    fn save(&self, hash: &str, resp: &InferenceResponse) -> Result<(), KernelError>;
+}
+
+/// Pure in-memory `CassetteStore` for offline testing.
+#[derive(Default)]
+pub struct InMemoryCassetteStore {
+    entries: Mutex<HashMap<String, InferenceResponse>>,
+}
+
+impl InMemoryCassetteStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl CassetteStore for InMemoryCassetteStore {
+    fn load(&self, hash: &str) -> Result<Option<InferenceResponse>, KernelError> {
+        let map = self
+            .entries
+            .lock()
+            .map_err(|_| KernelError::Storage("cassette store poisoned".to_string()))?;
+        Ok(map.get(hash).cloned())
+    }
+
+    fn save(&self, hash: &str, resp: &InferenceResponse) -> Result<(), KernelError> {
+        self.entries
+            .lock()
+            .map_err(|_| KernelError::Storage("cassette store poisoned".to_string()))?
+            .insert(hash.to_string(), resp.clone());
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CassetteMode {
+    Record,
+    Replay,
+}
+
+/// Computes canonical SHA-256 hex digest over `(model, messages, tools, max_tokens)`.
+pub fn compute_cassette_hash(req: &InferenceRequest) -> Result<String, KernelError> {
+    #[derive(Serialize)]
+    struct CanonicalKey<'a> {
+        model: &'a str,
+        messages: &'a [InferenceMessage],
+        tools: &'a [ToolDefinition],
+        max_tokens: u32,
+    }
+    let key = CanonicalKey {
+        model: &req.model,
+        messages: &req.messages,
+        tools: &req.tools,
+        max_tokens: req.max_tokens,
+    };
+    let json = serde_json::to_vec(&key)
+        .map_err(|e| KernelError::InferenceFailed(format!("cassette serialization error: {e}")))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&json);
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Wraps an `InferenceProvider` with record/replay cassette persistence.
+pub struct CassetteProvider {
+    inner: Arc<dyn InferenceProvider>,
+    store: Arc<dyn CassetteStore>,
+    mode: CassetteMode,
+}
+
+impl CassetteProvider {
+    pub fn new(
+        inner: Arc<dyn InferenceProvider>,
+        store: Arc<dyn CassetteStore>,
+        mode: CassetteMode,
+    ) -> Self {
+        Self { inner, store, mode }
+    }
+}
+
+impl InferenceProvider for CassetteProvider {
+    fn name(&self) -> &'static str {
+        "cassette"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        req: InferenceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let hash = compute_cassette_hash(&req)?;
+            match self.mode {
+                CassetteMode::Replay => self
+                    .store
+                    .load(&hash)?
+                    .ok_or(KernelError::CassetteMiss { hash }),
+                CassetteMode::Record => {
+                    let resp = self.inner.complete(req).await?;
+                    self.store.save(&hash, &resp)?;
+                    Ok(resp)
+                }
+            }
+        })
+    }
+}
+
+/// Parsed directives from the latest user message for `DeterministicProvider`.
+#[derive(Debug, Default, PartialEq)]
+struct ParsedDirectives {
+    sleep_ms: Option<u64>,
+    tokens: Option<u32>,
+    tool_call: Option<(String, serde_json::Value)>,
+}
+
+fn parse_simple_directive<T: std::str::FromStr>(text: &str, prefix: &str) -> Option<T> {
+    let start = text.find(prefix)?;
+    let rest = &text[start + prefix.len()..];
+    let end = rest.find("]]")?;
+    rest[..end].trim().parse::<T>().ok()
+}
+
+fn parse_tool_directive(text: &str) -> Option<(String, serde_json::Value)> {
+    const PREFIX: &str = "[[tool:";
+    let mut search_from = 0;
+    while let Some(rel) = text[search_from..].find(PREFIX) {
+        let start = search_from + rel + PREFIX.len();
+        let rest = &text[start..];
+        let colon_idx = rest.find(':')?;
+        let name = rest[..colon_idx].trim();
+        let after_colon = &rest[colon_idx + 1..];
+        let trimmed = after_colon.trim_start();
+        if !name.is_empty() && trimmed.starts_with('{') {
+            if let Some(end_offset) = find_balanced_json_object_end(trimmed) {
+                let json_str = &trimmed[..end_offset];
+                let trailing = trimmed[end_offset..].trim_start();
+                if trailing.starts_with("]]") {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str) {
+                        return Some((name.to_string(), val));
+                    }
+                }
+            }
+        }
+        search_from = start;
+    }
+    None
+}
+
+/// Finds the byte index just after the matching closing `}` of a JSON object starting at index 0.
+fn find_balanced_json_object_end(s: &str) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(idx + ch.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_directives(text: &str) -> ParsedDirectives {
+    ParsedDirectives {
+        sleep_ms: parse_simple_directive::<u64>(text, "[[sleep_ms:"),
+        tokens: parse_simple_directive::<u32>(text, "[[tokens:"),
+        tool_call: parse_tool_directive(text),
+    }
+}
+
+/// Offline deterministic inference engine supporting directive-based testing.
+#[derive(Debug, Default, Clone)]
+pub struct DeterministicProvider;
+
+impl DeterministicProvider {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl InferenceProvider for DeterministicProvider {
+    fn name(&self) -> &'static str {
+        "deterministic"
+    }
+
+    fn complete<'a>(
+        &'a self,
+        req: InferenceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, KernelError>> + Send + 'a>> {
+        Box::pin(async move {
+            let prompt_tokens = req.messages.iter().fold(0u32, |acc, m| {
+                acc.saturating_add(estimate_page_tokens(&m.content, m.tool_calls.as_deref()))
+            });
+
+            let latest_user_idx = req
+                .messages
+                .iter()
+                .rposition(|m| m.role == MessageRole::User);
+
+            let (directives, has_following_tool) = match latest_user_idx {
+                Some(idx) => {
+                    let has_tool = req.messages[idx + 1..]
+                        .iter()
+                        .any(|m| m.role == MessageRole::Tool);
+                    (parse_directives(&req.messages[idx].content), has_tool)
+                }
+                None => (ParsedDirectives::default(), false),
+            };
+
+            if let Some(ms) = directives.sleep_ms {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+
+            if let Some((name, arguments)) = directives.tool_call {
+                if !has_following_tool {
+                    return Ok(InferenceResponse {
+                        content: None,
+                        tool_calls: vec![ToolCallRequest {
+                            call_id: "det-call-1".to_string(),
+                            name,
+                            arguments,
+                        }],
+                        prompt_tokens,
+                        completion_tokens: directives.tokens.unwrap_or(16),
+                        finish_reason: FinishReason::ToolCalls,
+                    });
+                }
+            }
+
+            let reply = if let Some(idx) = latest_user_idx {
+                if has_following_tool {
+                    let tool_summary = req.messages[idx + 1..]
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == MessageRole::Tool)
+                        .map(|m| m.content.as_str())
+                        .unwrap_or("");
+                    format!("deterministic:tool_result:{tool_summary}")
+                } else {
+                    format!("deterministic:echo:{}", req.messages[idx].content)
+                }
+            } else if let Some(last) = req.messages.last() {
+                format!("deterministic:echo:{}", last.content)
+            } else {
+                "deterministic:empty".to_string()
+            };
+
+            let completion_tokens = directives
+                .tokens
+                .unwrap_or_else(|| estimate_tokens(&reply).max(1));
+
+            Ok(InferenceResponse {
+                content: Some(reply),
+                tool_calls: Vec::new(),
+                prompt_tokens,
+                completion_tokens,
+                finish_reason: FinishReason::Stop,
+            })
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_req(messages: Vec<InferenceMessage>) -> InferenceRequest {
+        InferenceRequest {
+            model: "det-v1".into(),
+            messages,
+            tools: Vec::new(),
+            max_tokens: 256,
+            temperature: 0.0,
+        }
+    }
+
+    #[tokio::test]
+    async fn balanced_brace_tool_directive_and_followup_answer() {
+        let provider = DeterministicProvider::new();
+        let user_msg = InferenceMessage {
+            role: MessageRole::User,
+            content: r#"please inspect [[tool:exec:{"bin":"/usr/bin/echo","meta":{"nested":"a}}b"},"args":["ok"]}]]"#.into(),
+            tool_calls: None,
+            tool_call_id: None,
+        };
+
+        let r1 = provider
+            .complete(mk_req(vec![user_msg.clone()]))
+            .await
+            .unwrap();
+        assert_eq!(r1.finish_reason, FinishReason::ToolCalls);
+        assert!(r1.content.is_none());
+        assert_eq!(r1.tool_calls.len(), 1);
+        assert_eq!(r1.tool_calls[0].call_id, "det-call-1");
+        assert_eq!(r1.tool_calls[0].name, "exec");
+        assert_eq!(r1.tool_calls[0].arguments["meta"]["nested"], "a}}b");
+
+        // After a Tool message follows the user message, emit final answer instead of looping.
+        let r2 = provider
+            .complete(mk_req(vec![
+                user_msg,
+                InferenceMessage {
+                    role: MessageRole::Assistant,
+                    content: String::new(),
+                    tool_calls: Some(r1.tool_calls),
+                    tool_call_id: None,
+                },
+                InferenceMessage {
+                    role: MessageRole::Tool,
+                    content: "file contents".into(),
+                    tool_calls: None,
+                    tool_call_id: Some("det-call-1".into()),
+                },
+            ]))
+            .await
+            .unwrap();
+        assert_eq!(r2.finish_reason, FinishReason::Stop);
+        assert!(r2.tool_calls.is_empty());
+        assert_eq!(
+            r2.content.as_deref(),
+            Some("deterministic:tool_result:file contents")
+        );
+    }
+
+    #[tokio::test]
+    async fn tokens_and_sleep_directives() {
+        let provider = DeterministicProvider::new();
+        let start = tokio::time::Instant::now();
+        let resp = provider
+            .complete(mk_req(vec![InferenceMessage {
+                role: MessageRole::User,
+                content: "[[sleep_ms:25]] [[tokens:60]] hello".into(),
+                tool_calls: None,
+                tool_call_id: None,
+            }]))
+            .await
+            .unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(20));
+        assert_eq!(resp.completion_tokens, 60);
+        assert_eq!(resp.finish_reason, FinishReason::Stop);
+    }
+
+    #[tokio::test]
+    async fn cassette_record_replay_and_miss() {
+        let inner = Arc::new(DeterministicProvider::new());
+        let store = Arc::new(InMemoryCassetteStore::new());
+
+        let recorder = CassetteProvider::new(inner.clone(), store.clone(), CassetteMode::Record);
+        let req = mk_req(vec![InferenceMessage {
+            role: MessageRole::User,
+            content: "hello cassette".into(),
+            tool_calls: None,
+            tool_call_id: None,
+        }]);
+        let recorded = recorder.complete(req.clone()).await.unwrap();
+        assert_eq!(store.len(), 1);
+
+        let replayer = CassetteProvider::new(inner, store, CassetteMode::Replay);
+        let replayed = replayer.complete(req).await.unwrap();
+        assert_eq!(replayed, recorded);
+
+        let miss = replayer
+            .complete(mk_req(vec![InferenceMessage {
+                role: MessageRole::User,
+                content: "never recorded".into(),
+                tool_calls: None,
+                tool_call_id: None,
+            }]))
+            .await;
+        assert!(matches!(miss, Err(KernelError::CassetteMiss { .. })));
+    }
+}
