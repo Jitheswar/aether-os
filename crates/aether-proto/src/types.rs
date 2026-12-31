@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 pub fn default_net_allowed_methods() -> Vec<HttpMethod> {
     vec![HttpMethod::Get, HttpMethod::Head]
@@ -158,6 +158,168 @@ impl std::fmt::Display for SwarmId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CheckpointId(pub Uuid);
+
+impl CheckpointId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for CheckpointId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for CheckpointId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct ApprovalId(pub Uuid);
+
+impl ApprovalId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for ApprovalId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for ApprovalId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct TriggerId(pub Uuid);
+
+impl TriggerId {
+    pub fn new() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+impl Default for TriggerId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Display for TriggerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointInfo {
+    pub checkpoint_id: CheckpointId,
+    pub agent_id: AgentId,
+    pub label: String,
+    pub cutoff_seq: u64,
+    pub current_turn: u64,
+    pub token_budget_used_at_cp: u64,
+    pub chars_per_token_milli: u32,
+    pub resident_page_count: usize,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VcmCompactResult {
+    pub agent_id: AgentId,
+    pub compacted: bool,
+    pub summary_page_id: Option<PageId>,
+    pub summary_covers_until_seq: Option<u64>,
+    pub source_pages_evicted: usize,
+    pub source_tokens: u32,
+    pub summary_tokens: u32,
+    pub tokens_charged: u64,
+    pub budget_remaining: u64,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+    Expired,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalDecision {
+    Approved,
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApprovalRecord {
+    pub approval_id: ApprovalId,
+    pub agent_id: AgentId,
+    pub cap_id: CapId,
+    pub tool_name: String,
+    pub action_summary: String,
+    pub args_sha256: String,
+    pub turn_gen: u64,
+    pub status: ApprovalStatus,
+    pub decision_note: Option<String>,
+    pub created_at_ms: i64,
+    pub expires_at_ms: i64,
+    pub decided_at_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerKind {
+    Interval {
+        interval_ms: u64,
+    },
+    OneShot {
+        delay_ms: u64,
+    },
+    SwarmMention {
+        swarm_id: SwarmId,
+        mention_tag: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TriggerState {
+    Active,
+    Paused,
+    Disabled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerInfo {
+    pub trigger_id: TriggerId,
+    pub agent_id: AgentId,
+    pub name: String,
+    pub kind: TriggerKind,
+    pub prompt: String,
+    pub state: TriggerState,
+    pub cooldown_ms: u64,
+    pub max_fires: u32,
+    pub fire_count: u32,
+    pub max_steps: u32,
+    pub consecutive_failures: u32,
+    pub last_fired_at_ms: Option<i64>,
+    pub next_fire_ms: Option<i64>,
+    pub last_seen_seq: u64,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -396,6 +558,26 @@ pub struct MetricsSnapshot {
     pub parallel_delegations_total: u64,
     #[serde(default)]
     pub turn_queue_depth: u64,
+    #[serde(default)]
+    pub checkpoints_total: u64,
+    #[serde(default)]
+    pub vcm_compactions_total: u64,
+    #[serde(default)]
+    pub approvals_pending: u64,
+    #[serde(default)]
+    pub approvals_approved_total: u64,
+    #[serde(default)]
+    pub approvals_denied_total: u64,
+    #[serde(default)]
+    pub approvals_expired_total: u64,
+    #[serde(default)]
+    pub triggers_active: u64,
+    #[serde(default)]
+    pub trigger_fires_total: u64,
+    #[serde(default)]
+    pub trigger_skips_total: u64,
+    #[serde(default)]
+    pub trigger_auto_pauses_total: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -423,6 +605,8 @@ pub struct CapabilityRecord {
     pub expires_at_ms: i64,
     pub revoked: bool,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub require_approval: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -436,6 +620,8 @@ pub struct VcmPageInfo {
     pub last_accessed_turn: u64,
     pub evicted: bool,
     pub content_preview: String,
+    #[serde(default)]
+    pub summary_covers_until_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,12 +797,13 @@ mod tests {
 
     #[test]
     fn roundtrip_v1_structs_and_legacy_defaults() {
-        assert_eq!(PROTOCOL_VERSION, 3);
+        assert_eq!(PROTOCOL_VERSION, 4);
         assert!(is_supported_protocol_version(1));
         assert!(is_supported_protocol_version(2));
         assert!(is_supported_protocol_version(3));
+        assert!(is_supported_protocol_version(4));
         assert!(!is_supported_protocol_version(0));
-        assert!(!is_supported_protocol_version(4));
+        assert!(!is_supported_protocol_version(5));
 
         // Legacy v1.0 Net scope without `allowed_methods` defaults to [Get, Head].
         let legacy_net = r#"{
@@ -725,6 +912,16 @@ mod tests {
         assert_eq!(lm.swarm_posts_total, 0);
         assert_eq!(lm.parallel_delegations_total, 0);
         assert_eq!(lm.turn_queue_depth, 0);
+        assert_eq!(lm.checkpoints_total, 0);
+        assert_eq!(lm.vcm_compactions_total, 0);
+        assert_eq!(lm.approvals_pending, 0);
+        assert_eq!(lm.approvals_approved_total, 0);
+        assert_eq!(lm.approvals_denied_total, 0);
+        assert_eq!(lm.approvals_expired_total, 0);
+        assert_eq!(lm.triggers_active, 0);
+        assert_eq!(lm.trigger_fires_total, 0);
+        assert_eq!(lm.trigger_skips_total, 0);
+        assert_eq!(lm.trigger_auto_pauses_total, 0);
 
         let metrics = MetricsSnapshot {
             uptime_ms: 500,
@@ -756,6 +953,16 @@ mod tests {
             swarm_posts_total: 4,
             parallel_delegations_total: 2,
             turn_queue_depth: 0,
+            checkpoints_total: 3,
+            vcm_compactions_total: 2,
+            approvals_pending: 1,
+            approvals_approved_total: 4,
+            approvals_denied_total: 1,
+            approvals_expired_total: 0,
+            triggers_active: 2,
+            trigger_fires_total: 5,
+            trigger_skips_total: 1,
+            trigger_auto_pauses_total: 0,
         };
         assert_eq!(
             metrics,
@@ -800,5 +1007,140 @@ mod tests {
             serde_json::to_string(&ErrorCode::UnsupportedProtocolVersion).unwrap(),
             "\"UnsupportedProtocolVersion\""
         );
+    }
+
+    #[test]
+    fn roundtrip_v3_types_and_legacy_defaults() {
+        // Legacy CapabilityRecord omitting require_approval defaults to false.
+        let legacy_cap = serde_json::json!({
+            "cap_id": CapId::new(),
+            "owner_agent_id": AgentId::new(),
+            "parent_cap_id": null,
+            "scope": { "Infer": { "max_tokens_per_turn": 128 } },
+            "expires_at_ms": 1000,
+            "revoked": false,
+            "created_at_ms": 100
+        });
+        let cap: CapabilityRecord = serde_json::from_value(legacy_cap).unwrap();
+        assert!(!cap.require_approval);
+
+        // Legacy VcmPageInfo omitting summary_covers_until_seq defaults to None.
+        let legacy_page = serde_json::json!({
+            "page_id": PageId::new(),
+            "zone": "AppendOnlyHistory",
+            "seq": 2,
+            "role": "User",
+            "token_count": 5,
+            "priority": 100,
+            "last_accessed_turn": 1,
+            "evicted": false,
+            "content_preview": "hi"
+        });
+        let page: VcmPageInfo = serde_json::from_value(legacy_page).unwrap();
+        assert_eq!(page.summary_covers_until_seq, None);
+
+        let cp = CheckpointInfo {
+            checkpoint_id: CheckpointId::new(),
+            agent_id: AgentId::new(),
+            label: "cp-1".into(),
+            cutoff_seq: 10,
+            current_turn: 3,
+            token_budget_used_at_cp: 250,
+            chars_per_token_milli: 3200,
+            resident_page_count: 8,
+            created_at_ms: 1234,
+        };
+        assert_eq!(
+            cp,
+            serde_json::from_str(&serde_json::to_string(&cp).unwrap()).unwrap()
+        );
+
+        let compact = VcmCompactResult {
+            agent_id: AgentId::new(),
+            compacted: true,
+            summary_page_id: Some(PageId::new()),
+            summary_covers_until_seq: Some(6),
+            source_pages_evicted: 4,
+            source_tokens: 400,
+            summary_tokens: 60,
+            tokens_charged: 90,
+            budget_remaining: 500,
+            reason: None,
+        };
+        assert_eq!(
+            compact,
+            serde_json::from_str(&serde_json::to_string(&compact).unwrap()).unwrap()
+        );
+
+        let approval = PendingApprovalRecord {
+            approval_id: ApprovalId::new(),
+            agent_id: AgentId::new(),
+            cap_id: CapId::new(),
+            tool_name: "fs_write".into(),
+            action_summary: "fs_write path=out.txt bytes=10".into(),
+            args_sha256: "abc123".into(),
+            turn_gen: 2,
+            status: ApprovalStatus::Pending,
+            decision_note: None,
+            created_at_ms: 1000,
+            expires_at_ms: 61_000,
+            decided_at_ms: None,
+        };
+        assert_eq!(
+            approval,
+            serde_json::from_str(&serde_json::to_string(&approval).unwrap()).unwrap()
+        );
+
+        for status in [
+            ApprovalStatus::Pending,
+            ApprovalStatus::Approved,
+            ApprovalStatus::Denied,
+            ApprovalStatus::Expired,
+            ApprovalStatus::Cancelled,
+        ] {
+            assert_eq!(
+                status,
+                serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap()
+            );
+        }
+        for decision in [ApprovalDecision::Approved, ApprovalDecision::Denied] {
+            assert_eq!(
+                decision,
+                serde_json::from_str(&serde_json::to_string(&decision).unwrap()).unwrap()
+            );
+        }
+
+        let kinds = vec![
+            TriggerKind::Interval { interval_ms: 5_000 },
+            TriggerKind::OneShot { delay_ms: 1_500 },
+            TriggerKind::SwarmMention {
+                swarm_id: SwarmId::new(),
+                mention_tag: "triage".into(),
+            },
+        ];
+        for kind in kinds {
+            let trig = TriggerInfo {
+                trigger_id: TriggerId::new(),
+                agent_id: AgentId::new(),
+                name: "trig".into(),
+                kind,
+                prompt: "check".into(),
+                state: TriggerState::Active,
+                cooldown_ms: 1_000,
+                max_fires: 5,
+                fire_count: 0,
+                max_steps: 4,
+                consecutive_failures: 0,
+                last_fired_at_ms: None,
+                next_fire_ms: Some(2_000),
+                last_seen_seq: 0,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            };
+            assert_eq!(
+                trig,
+                serde_json::from_str(&serde_json::to_string(&trig).unwrap()).unwrap()
+            );
+        }
     }
 }

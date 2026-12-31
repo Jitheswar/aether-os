@@ -3,17 +3,18 @@ pub mod infer;
 pub mod ipc;
 pub mod sched;
 pub mod swarm;
+pub mod trigger;
 pub mod vcm;
 
 use aether_proto::{
-    AgentId, AgentInfo, AgentRole, AgentState, CapId, CapabilityRecord, CapabilityScope, ErrorCode,
-    KernelEvent, MessageRole, PageId, SwarmId, SwarmInfo, SwarmMemberInfo, SwarmPostView,
-    VcmInspectInfo, VcmPageInfo,
+    AgentId, AgentInfo, AgentRole, AgentState, ApprovalId, CapId, CapabilityRecord,
+    CapabilityScope, CheckpointId, ErrorCode, KernelEvent, MessageRole, PageId, SwarmId, SwarmInfo,
+    SwarmMemberInfo, SwarmPostView, TriggerId, VcmInspectInfo, VcmPageInfo,
 };
 use cap::{
     attenuate_goldfish_readonly, is_goldfish_allowed_scope, scope_dir_paths, scope_is_subset,
     scope_matches_path_bounds, validate_abs_path, validate_scope_structure, validate_ttl_secs,
-    CapabilityTable, DEFAULT_TTL_SECS,
+    CapabilityTable, ResolvedToolCap, DEFAULT_TTL_SECS,
 };
 use infer::InferenceMessage;
 use ipc::KernelEventBus;
@@ -25,7 +26,12 @@ use swarm::SwarmManager;
 use thiserror::Error;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use vcm::{ContextSwapStore, HistoryPageOptions, PreparedVcmAppend, VcmManager, VcmPage};
+use uuid::Uuid;
+use vcm::{
+    CheckpointSnapshot, ContextSwapStore, ForkSnapshot, HistoryPageOptions,
+    PreparedCompactionCommit, PreparedCompactionPrefix, PreparedVcmAppend, VcmManager, VcmPage,
+    DEFAULT_CHARS_PER_TOKEN_MILLI,
+};
 
 #[derive(Debug, Error)]
 pub enum KernelError {
@@ -78,6 +84,18 @@ pub enum KernelError {
     MaxSwarmMembersReached { swarm_id: SwarmId, max_members: u32 },
     #[error("swarm {swarm_id} reached max_posts={max_posts}")]
     MaxSwarmPostsReached { swarm_id: SwarmId, max_posts: u32 },
+    #[error("checkpoint not found: {0}")]
+    CheckpointNotFound(CheckpointId),
+    #[error("max checkpoints per agent limit reached ({0})")]
+    MaxCheckpointsReached(usize),
+    #[error("approval not found: {0}")]
+    ApprovalNotFound(ApprovalId),
+    #[error("max pending approvals limit reached ({0})")]
+    MaxPendingApprovalsReached(usize),
+    #[error("trigger not found: {0}")]
+    TriggerNotFound(TriggerId),
+    #[error("max triggers limit reached ({0})")]
+    MaxTriggersReached(usize),
 }
 
 impl KernelError {
@@ -90,11 +108,17 @@ impl KernelError {
             | KernelError::SwarmClosed(_)
             | KernelError::MaxSwarmsReached(_)
             | KernelError::MaxSwarmMembersReached { .. }
-            | KernelError::MaxSwarmPostsReached { .. } => ErrorCode::InvalidRequest,
+            | KernelError::MaxSwarmPostsReached { .. }
+            | KernelError::MaxCheckpointsReached(_)
+            | KernelError::MaxPendingApprovalsReached(_)
+            | KernelError::MaxTriggersReached(_) => ErrorCode::InvalidRequest,
             KernelError::AgentNotFound(_)
             | KernelError::CapNotFound(_)
             | KernelError::PageNotFound(_)
-            | KernelError::SwarmNotFound(_) => ErrorCode::NotFound,
+            | KernelError::SwarmNotFound(_)
+            | KernelError::CheckpointNotFound(_)
+            | KernelError::ApprovalNotFound(_)
+            | KernelError::TriggerNotFound(_) => ErrorCode::NotFound,
             KernelError::CapabilityDenied(_) | KernelError::CapabilityExpired(_) => {
                 ErrorCode::CapabilityDenied
             }
@@ -125,6 +149,7 @@ pub struct SpawnAgentParams {
     pub initial_scopes: Vec<CapabilityScope>,
     pub path_bounds: Option<Vec<PathBuf>>,
     pub ttl_secs: Option<u64>,
+    pub require_approval: bool,
 }
 
 /// Validated spawn bundle ready for write-ahead persistence before `commit_spawn_agent`.
@@ -252,6 +277,7 @@ impl Kernel {
                         expires_at_ms,
                         revoked: false,
                         created_at_ms: now_ms,
+                        require_approval: params.require_approval,
                     })
                     .collect()
             }
@@ -260,15 +286,22 @@ impl Kernel {
                 let ttl_deadline = now_ms.saturating_add(ttl_ms);
                 let mut derived = Vec::with_capacity(params.initial_scopes.len());
                 for scope in params.initial_scopes {
-                    let parent_cap = parent_active
+                    let covering: Vec<&&CapabilityRecord> = parent_active
                         .iter()
-                        .find(|pc| scope_is_subset(&scope, &pc.scope))
-                        .ok_or_else(|| {
-                            KernelError::AttenuationViolation(
-                                "child Elephant scope is not a subset of any active parent capability"
-                                    .to_string(),
-                            )
-                        })?;
+                        .filter(|pc| scope_is_subset(&scope, &pc.scope))
+                        .collect();
+                    if covering.is_empty() {
+                        return Err(KernelError::AttenuationViolation(
+                            "child Elephant scope is not a subset of any active parent capability"
+                                .to_string(),
+                        ));
+                    }
+                    let any_gated = covering.iter().any(|pc| pc.require_approval);
+                    let parent_cap = covering
+                        .iter()
+                        .find(|pc| pc.require_approval)
+                        .copied()
+                        .unwrap_or(covering[0]);
                     derived.push(CapabilityRecord {
                         cap_id: CapId::new(),
                         owner_agent_id: agent_id,
@@ -277,6 +310,7 @@ impl Kernel {
                         expires_at_ms: parent_cap.expires_at_ms.min(ttl_deadline),
                         revoked: false,
                         created_at_ms: now_ms,
+                        require_approval: params.require_approval || any_gated,
                     });
                 }
                 derived
@@ -304,6 +338,7 @@ impl Kernel {
                         expires_at_ms: d.expires_at_ms,
                         revoked: false,
                         created_at_ms: now_ms,
+                        require_approval: params.require_approval || d.require_approval,
                     })
                     .collect()
                 } else {
@@ -325,15 +360,22 @@ impl Kernel {
                                 ));
                             }
                         }
-                        let parent_cap = parent_active
+                        let covering: Vec<&&CapabilityRecord> = parent_active
                             .iter()
-                            .find(|pc| scope_is_subset(&scope, &pc.scope))
-                            .ok_or_else(|| {
-                                KernelError::AttenuationViolation(
-                                    "requested Goldfish scope is not a subset of any active parent capability"
-                                        .to_string(),
-                                )
-                            })?;
+                            .filter(|pc| scope_is_subset(&scope, &pc.scope))
+                            .collect();
+                        if covering.is_empty() {
+                            return Err(KernelError::AttenuationViolation(
+                                "requested Goldfish scope is not a subset of any active parent capability"
+                                    .to_string(),
+                            ));
+                        }
+                        let any_gated = covering.iter().any(|pc| pc.require_approval);
+                        let parent_cap = covering
+                            .iter()
+                            .find(|pc| pc.require_approval)
+                            .copied()
+                            .unwrap_or(covering[0]);
                         derived.push(CapabilityRecord {
                             cap_id: CapId::new(),
                             owner_agent_id: agent_id,
@@ -342,6 +384,7 @@ impl Kernel {
                             expires_at_ms: parent_cap.expires_at_ms.min(ttl_deadline),
                             revoked: false,
                             created_at_ms: now_ms,
+                            require_approval: params.require_approval || any_gated,
                         });
                     }
                     derived
@@ -414,6 +457,7 @@ impl Kernel {
         agent_id: AgentId,
         scope: CapabilityScope,
         ttl_secs: u64,
+        require_approval: bool,
         now_ms: i64,
     ) -> Result<CapabilityRecord, KernelError> {
         let agent = self
@@ -442,6 +486,7 @@ impl Kernel {
             expires_at_ms: now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000)),
             revoked: false,
             created_at_ms: now_ms,
+            require_approval,
         })
     }
 
@@ -452,6 +497,7 @@ impl Kernel {
         target_agent_id: AgentId,
         scope: CapabilityScope,
         ttl_secs: u64,
+        require_approval: bool,
         now_ms: i64,
     ) -> Result<CapabilityRecord, KernelError> {
         let target = self
@@ -478,6 +524,12 @@ impl Kernel {
                 "attenuated scope is not a subset of parent capability scope".to_string(),
             ));
         }
+        if parent.require_approval && !require_approval {
+            return Err(KernelError::AttenuationViolation(
+                "cannot strip require_approval when attenuating a gated parent capability"
+                    .to_string(),
+            ));
+        }
         let ttl_deadline = now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000));
         Ok(CapabilityRecord {
             cap_id: CapId::new(),
@@ -487,6 +539,7 @@ impl Kernel {
             expires_at_ms: parent.expires_at_ms.min(ttl_deadline),
             revoked: false,
             created_at_ms: now_ms,
+            require_approval,
         })
     }
 
@@ -518,9 +571,10 @@ impl Kernel {
         agent_id: AgentId,
         scope: CapabilityScope,
         ttl_secs: u64,
+        require_approval: bool,
         now_ms: i64,
     ) -> Result<CapabilityRecord, KernelError> {
-        let record = self.prepare_grant_cap(agent_id, scope, ttl_secs, now_ms)?;
+        let record = self.prepare_grant_cap(agent_id, scope, ttl_secs, require_approval, now_ms)?;
         self.commit_cap(record.clone(), now_ms)?;
         Ok(record)
     }
@@ -531,10 +585,17 @@ impl Kernel {
         target_agent_id: AgentId,
         scope: CapabilityScope,
         ttl_secs: u64,
+        require_approval: bool,
         now_ms: i64,
     ) -> Result<CapabilityRecord, KernelError> {
-        let record =
-            self.prepare_attenuate_cap(parent_cap_id, target_agent_id, scope, ttl_secs, now_ms)?;
+        let record = self.prepare_attenuate_cap(
+            parent_cap_id,
+            target_agent_id,
+            scope,
+            ttl_secs,
+            require_approval,
+            now_ms,
+        )?;
         self.commit_cap(record.clone(), now_ms)?;
         Ok(record)
     }
@@ -596,6 +657,153 @@ impl Kernel {
             .token_for(cap_id)
             .ok_or(KernelError::CapNotFound(cap_id))?;
         Ok((record, token))
+    }
+
+    pub fn resolve_tool_cap_with_approval(
+        &self,
+        agent_id: AgentId,
+        tool_name: &str,
+        args: &serde_json::Value,
+        now_ms: i64,
+    ) -> Result<(ResolvedToolCap, CapabilityRecord, Vec<CancellationToken>), KernelError> {
+        if self.sched.get(agent_id).is_none() {
+            return Err(KernelError::AgentNotFound(agent_id));
+        }
+        let resolved = self
+            .cap
+            .resolve_tool_cap_with_approval(agent_id, tool_name, args, now_ms)?;
+        let record = self.cap.get_active(resolved.cap_id, now_ms)?.clone();
+        let mut tokens = Vec::with_capacity(resolved.watched_cap_ids.len());
+        for &cid in &resolved.watched_cap_ids {
+            let tok = self
+                .cap
+                .token_for(cid)
+                .ok_or(KernelError::CapNotFound(cid))?;
+            tokens.push(tok);
+        }
+        Ok((resolved, record, tokens))
+    }
+
+    pub fn resolve_infer_cap_with_approval(
+        &self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<(ResolvedToolCap, CapabilityRecord, Vec<CancellationToken>), KernelError> {
+        if self.sched.get(agent_id).is_none() {
+            return Err(KernelError::AgentNotFound(agent_id));
+        }
+        let resolved = self.cap.resolve_infer_cap_with_approval(agent_id, now_ms)?;
+        let record = self.cap.get_active(resolved.cap_id, now_ms)?.clone();
+        let mut tokens = Vec::with_capacity(resolved.watched_cap_ids.len());
+        for &cid in &resolved.watched_cap_ids {
+            let tok = self
+                .cap
+                .token_for(cid)
+                .ok_or(KernelError::CapNotFound(cid))?;
+            tokens.push(tok);
+        }
+        Ok((resolved, record, tokens))
+    }
+
+    pub fn start_turn(
+        &mut self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<(CancellationToken, u64), KernelError> {
+        self.sched.start_turn(agent_id, now_ms)
+    }
+
+    pub fn current_turn_gen(&self, agent_id: AgentId) -> Option<u64> {
+        self.sched.current_turn_gen(agent_id)
+    }
+
+    pub fn set_current_turn(&mut self, agent_id: AgentId, turn: u64, now_ms: i64) {
+        self.sched.set_current_turn(agent_id, turn, now_ms);
+        self.vcm.set_current_turn(agent_id, turn);
+    }
+
+    pub fn verify_tool_groups_complete(&self, agent_id: AgentId) -> Result<(), KernelError> {
+        self.vcm.verify_tool_groups_complete(agent_id)
+    }
+
+    pub fn missing_tool_call_ids_for_open_group(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<Option<(Uuid, Vec<String>)>, KernelError> {
+        self.vcm.missing_tool_call_ids_for_open_group(agent_id)
+    }
+
+    pub fn snapshot_checkpoint_data(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<CheckpointSnapshot, KernelError> {
+        self.vcm.snapshot_checkpoint_data(agent_id)
+    }
+
+    pub fn apply_rewind_pages(
+        &mut self,
+        agent_id: AgentId,
+        current_turn: u64,
+        chars_per_token_milli: u32,
+        pages: Vec<VcmPage>,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        self.vcm
+            .apply_rewind_pages(agent_id, current_turn, chars_per_token_milli, pages)?;
+        self.sched.set_current_turn(agent_id, current_turn, now_ms);
+        Ok(())
+    }
+
+    pub fn restore_agent_pages(
+        &mut self,
+        agent_id: AgentId,
+        max_context_tokens: u32,
+        current_turn: u64,
+        chars_per_token_milli: u32,
+        pages: Vec<VcmPage>,
+    ) {
+        self.vcm.restore_agent_pages(
+            agent_id,
+            max_context_tokens,
+            current_turn,
+            chars_per_token_milli,
+            pages,
+        );
+    }
+
+    pub fn snapshot_fork_pages(
+        &self,
+        agent_id: AgentId,
+        cutoff_seq: Option<u64>,
+    ) -> Result<ForkSnapshot, KernelError> {
+        self.vcm.snapshot_fork_pages(agent_id, cutoff_seq)
+    }
+
+    pub fn prepare_compaction_prefix(
+        &self,
+        agent_id: AgentId,
+        preserve_recent_pages: usize,
+    ) -> Result<Option<PreparedCompactionPrefix>, KernelError> {
+        self.vcm
+            .prepare_compaction_prefix(agent_id, preserve_recent_pages)
+    }
+
+    pub fn prepare_commit_compaction(
+        &self,
+        agent_id: AgentId,
+        prefix: &PreparedCompactionPrefix,
+        summary_content: String,
+        now_ms: i64,
+    ) -> Result<PreparedCompactionCommit, KernelError> {
+        self.vcm
+            .prepare_commit_compaction(agent_id, prefix, summary_content, now_ms)
+    }
+
+    pub fn commit_compaction(
+        &mut self,
+        prepared: PreparedCompactionCommit,
+    ) -> Result<(), KernelError> {
+        self.vcm.commit_compaction(prepared)
     }
 
     pub fn pause_agent(
@@ -947,6 +1155,7 @@ impl Kernel {
             expires_at_ms: now_ms.saturating_add((ttl_secs as i64).saturating_mul(1000)),
             revoked: false,
             created_at_ms: now_ms,
+            require_approval: false,
         };
         Ok((info, member, coord_cap))
     }
@@ -1071,15 +1280,20 @@ impl Kernel {
         agents: Vec<AgentInfo>,
         caps: Vec<CapabilityRecord>,
         mut pages_by_agent: HashMap<AgentId, Vec<VcmPage>>,
+        agent_calibrations: &HashMap<AgentId, u32>,
     ) {
         for agent in agents {
             let aid = agent.agent_id;
             let max_ctx = agent.max_context_tokens;
             let current_turn = agent.current_turn;
+            let chars_per_token_milli = agent_calibrations
+                .get(&aid)
+                .copied()
+                .unwrap_or(DEFAULT_CHARS_PER_TOKEN_MILLI);
             self.sched.restore_agent(agent);
             let pages = pages_by_agent.remove(&aid).unwrap_or_default();
             self.vcm
-                .restore_agent_pages(aid, max_ctx, current_turn, pages);
+                .restore_agent_pages(aid, max_ctx, current_turn, chars_per_token_milli, pages);
         }
         for cap in caps {
             let owner_token = self
@@ -1119,6 +1333,7 @@ mod tests {
             initial_scopes: scopes,
             path_bounds,
             ttl_secs: Some(3600),
+            require_approval: false,
         }
     }
 
@@ -1299,6 +1514,7 @@ mod tests {
                     root: PathBuf::from("/tmp/ws"),
                 },
                 60,
+                false,
                 now + 5
             ),
             Err(KernelError::AttenuationViolation(_))
@@ -1397,6 +1613,7 @@ mod tests {
                     root: PathBuf::from("/tmp/ws/a"),
                 },
                 60,
+                false,
                 3_601_000
             ),
             Err(KernelError::CapabilityExpired(_))
@@ -1412,9 +1629,149 @@ mod tests {
                     root: PathBuf::from("/tmp/ws/a"),
                 },
                 60,
+                false,
                 1_002
             ),
             Err(KernelError::CapabilityRevoked(_))
         ));
+    }
+
+    #[test]
+    fn require_approval_attenuation_monotonicity_and_spawn_or_inheritance() {
+        let mut kernel = Kernel::new(vec![PathBuf::from("/tmp/state")]);
+        let now = 1_000;
+        let mut spawn = mk_spawn(
+            "ele",
+            AgentRole::Elephant,
+            None,
+            500,
+            vec![CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/ws"),
+            }],
+            None,
+        );
+        spawn.require_approval = true;
+        let (ele, ele_caps) = kernel.spawn_agent(spawn, now).unwrap();
+        assert!(ele_caps[0].require_approval);
+        let parent_cap = ele_caps[0].cap_id;
+
+        // Dropping require_approval on CapAttenuate fails closed with AttenuationViolation.
+        assert!(matches!(
+            kernel.attenuate_cap(
+                parent_cap,
+                ele.agent_id,
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws/sub"),
+                },
+                60,
+                false,
+                now + 1
+            ),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+
+        // Preserving require_approval = true succeeds.
+        let att_ok = kernel
+            .attenuate_cap(
+                parent_cap,
+                ele.agent_id,
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws/sub"),
+                },
+                60,
+                true,
+                now + 2,
+            )
+            .unwrap();
+        assert!(att_ok.require_approval);
+
+        // Add an ungated narrower parent cap on /tmp/ws/sub.
+        let ungated = kernel
+            .grant_cap(
+                ele.agent_id,
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws/sub"),
+                },
+                60,
+                false,
+                now + 3,
+            )
+            .unwrap();
+        assert!(!ungated.require_approval);
+
+        // Spawn child with explicit scope covered by BOTH gated parent and ungated parent:
+        // must OR-inherit require_approval = true and attach gated parent_cap_id.
+        let (_child, child_caps) = kernel
+            .spawn_agent(
+                mk_spawn(
+                    "gf",
+                    AgentRole::Goldfish,
+                    Some(ele.agent_id),
+                    50,
+                    vec![CapabilityScope::FsRead {
+                        root: PathBuf::from("/tmp/ws/sub"),
+                    }],
+                    None,
+                ),
+                now + 4,
+            )
+            .unwrap();
+        assert!(child_caps[0].require_approval);
+        assert_eq!(child_caps[0].parent_cap_id, Some(parent_cap));
+
+        // Error codes for new v3 KernelError variants.
+        assert_eq!(
+            KernelError::CheckpointNotFound(CheckpointId::new()).to_error_code(),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            KernelError::MaxCheckpointsReached(32).to_error_code(),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            KernelError::ApprovalNotFound(ApprovalId::new()).to_error_code(),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            KernelError::MaxPendingApprovalsReached(64).to_error_code(),
+            ErrorCode::InvalidRequest
+        );
+        assert_eq!(
+            KernelError::TriggerNotFound(TriggerId::new()).to_error_code(),
+            ErrorCode::NotFound
+        );
+        assert_eq!(
+            KernelError::MaxTriggersReached(64).to_error_code(),
+            ErrorCode::InvalidRequest
+        );
+    }
+
+    #[test]
+    fn restore_state_wires_persisted_calibration() {
+        let mut kernel = Kernel::new(vec![]);
+        let aid = AgentId::new();
+        let agent = AgentInfo {
+            agent_id: aid,
+            name: "restored".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            state: AgentState::Ready,
+            priority: 128,
+            token_budget_total: 1000,
+            token_budget_used: 0,
+            max_context_tokens: 1024,
+            current_turn: 3,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let z0 = VcmManager::prepare_zone0(aid, "sys".into(), 1024, 1).unwrap();
+        let mut pages = HashMap::new();
+        pages.insert(aid, vec![z0]);
+        let mut calibrations = HashMap::new();
+        calibrations.insert(aid, 3200u32);
+
+        kernel.restore_state(vec![agent], vec![], pages, &calibrations);
+        assert_eq!(kernel.inspect_vcm(aid).unwrap().chars_per_token_milli, 3200);
+        assert_eq!(kernel.current_turn_gen(aid), Some(0));
     }
 }

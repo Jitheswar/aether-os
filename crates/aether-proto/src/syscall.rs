@@ -1,10 +1,11 @@
 use crate::types::{
     default_legacy_protocol_version, is_supported_protocol_version, AgentId, AgentInfo, AgentRole,
-    AskOutcome, AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupManifest,
-    BackupVerifyResult, CapId, CapabilityRecord, CapabilityScope, DaemonStatus, ErrorCode,
-    HealthReport, HttpMethod, KernelEvent, MetricsSnapshot, PageId, SemFsHit, SwarmId, SwarmInfo,
-    SwarmMemberInfo, SwarmPostView, SwarmTaskSpec, SwarmWorkerResult, VcmInspectInfo, VcmPageInfo,
-    PROTOCOL_VERSION,
+    ApprovalDecision, ApprovalId, ApprovalStatus, AskOutcome, AuditCheckpointRecord,
+    AuditEntryView, AuditVerifyResult, BackupManifest, BackupVerifyResult, CapId, CapabilityRecord,
+    CapabilityScope, CheckpointId, CheckpointInfo, DaemonStatus, ErrorCode, HealthReport,
+    HttpMethod, KernelEvent, MetricsSnapshot, PageId, PendingApprovalRecord, SemFsHit, SwarmId,
+    SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmTaskSpec, SwarmWorkerResult, TriggerId,
+    TriggerInfo, TriggerKind, VcmCompactResult, VcmInspectInfo, VcmPageInfo, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -127,6 +128,8 @@ pub enum SyscallRequest {
         initial_scopes: Vec<CapabilityScope>,
         path_bounds: Option<Vec<PathBuf>>,
         ttl_secs: Option<u64>,
+        #[serde(default)]
+        require_approval: bool,
     },
     ListAgents,
     InspectAgent {
@@ -152,12 +155,16 @@ pub enum SyscallRequest {
         agent_id: AgentId,
         scope: CapabilityScope,
         ttl_secs: Option<u64>,
+        #[serde(default)]
+        require_approval: bool,
     },
     CapAttenuate {
         parent_cap_id: CapId,
         target_agent_id: AgentId,
         scope: CapabilityScope,
         ttl_secs: Option<u64>,
+        #[serde(default)]
+        require_approval: bool,
     },
     CapRevoke {
         cap_id: CapId,
@@ -298,6 +305,65 @@ pub enum SyscallRequest {
     DaemonVerifyBackup {
         target_dir: PathBuf,
     },
+    AgentCheckpoint {
+        agent_id: AgentId,
+        label: String,
+    },
+    AgentCheckpointList {
+        agent_id: AgentId,
+    },
+    AgentCheckpointDelete {
+        agent_id: AgentId,
+        checkpoint_id: CheckpointId,
+    },
+    AgentRewind {
+        agent_id: AgentId,
+        checkpoint_id: CheckpointId,
+    },
+    AgentFork {
+        source_agent_id: AgentId,
+        checkpoint_id: Option<CheckpointId>,
+        name: String,
+        token_budget: u64,
+        priority: Option<u8>,
+        initial_scopes: Vec<CapabilityScope>,
+        ttl_secs: Option<u64>,
+        #[serde(default)]
+        require_approval: bool,
+    },
+    VcmCompact {
+        agent_id: AgentId,
+        preserve_recent_pages: Option<usize>,
+        max_summary_tokens: Option<u32>,
+    },
+    ApprovalList {
+        agent_id: Option<AgentId>,
+        status: Option<ApprovalStatus>,
+    },
+    ApprovalDecide {
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+        note: Option<String>,
+    },
+    TriggerCreate {
+        agent_id: AgentId,
+        name: String,
+        kind: TriggerKind,
+        prompt: String,
+        cooldown_ms: Option<u64>,
+        max_fires: Option<u32>,
+        max_steps: Option<u32>,
+    },
+    TriggerList {
+        agent_id: Option<AgentId>,
+    },
+    TriggerSetState {
+        trigger_id: TriggerId,
+        active: bool,
+    },
+    TriggerDelete {
+        trigger_id: TriggerId,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -412,6 +478,34 @@ pub enum ResponsePayload {
         results: Vec<SwarmWorkerResult>,
     },
     BackupVerified(BackupVerifyResult),
+    CheckpointCreated(CheckpointInfo),
+    CheckpointList(Vec<CheckpointInfo>),
+    CheckpointDeleted {
+        checkpoint_id: CheckpointId,
+    },
+    AgentRewound {
+        agent: AgentInfo,
+        checkpoint_id: CheckpointId,
+        deleted_pages: usize,
+        unevicted_pages: usize,
+        deleted_checkpoints: usize,
+    },
+    AgentForked {
+        agent: AgentInfo,
+        capabilities: Vec<CapabilityRecord>,
+        copied_pages: usize,
+        source_agent_id: AgentId,
+        checkpoint_id: Option<CheckpointId>,
+    },
+    VcmCompacted(VcmCompactResult),
+    ApprovalList(Vec<PendingApprovalRecord>),
+    ApprovalDecided(PendingApprovalRecord),
+    TriggerCreated(TriggerInfo),
+    TriggerList(Vec<TriggerInfo>),
+    TriggerUpdated(TriggerInfo),
+    TriggerDeleted {
+        trigger_id: TriggerId,
+    },
 }
 
 #[cfg(test)]
@@ -440,6 +534,7 @@ mod tests {
                 }],
                 path_bounds: Some(vec![PathBuf::from("/tmp/ws")]),
                 ttl_secs: Some(600),
+                require_approval: false,
             },
             SyscallRequest::ListAgents,
             SyscallRequest::InspectAgent { agent_id: aid },
@@ -459,6 +554,7 @@ mod tests {
                     root: PathBuf::from("/tmp/ws"),
                 },
                 ttl_secs: None,
+                require_approval: true,
             },
             SyscallRequest::CapAttenuate {
                 parent_cap_id: cid,
@@ -467,6 +563,7 @@ mod tests {
                     root: PathBuf::from("/tmp/ws/sub"),
                 },
                 ttl_secs: Some(120),
+                require_approval: true,
             },
             SyscallRequest::CapRevoke { cap_id: cid },
             SyscallRequest::CapList {
@@ -605,6 +702,67 @@ mod tests {
             SyscallRequest::DaemonVerifyBackup {
                 target_dir: PathBuf::from("/tmp/backup"),
             },
+            SyscallRequest::AgentCheckpoint {
+                agent_id: aid,
+                label: "before-compact".into(),
+            },
+            SyscallRequest::AgentCheckpointList { agent_id: aid },
+            SyscallRequest::AgentCheckpointDelete {
+                agent_id: aid,
+                checkpoint_id: CheckpointId::new(),
+            },
+            SyscallRequest::AgentRewind {
+                agent_id: aid,
+                checkpoint_id: CheckpointId::new(),
+            },
+            SyscallRequest::AgentFork {
+                source_agent_id: aid,
+                checkpoint_id: Some(CheckpointId::new()),
+                name: "forked".into(),
+                token_budget: 500,
+                priority: Some(128),
+                initial_scopes: vec![CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                }],
+                ttl_secs: Some(3600),
+                require_approval: true,
+            },
+            SyscallRequest::VcmCompact {
+                agent_id: aid,
+                preserve_recent_pages: Some(4),
+                max_summary_tokens: Some(128),
+            },
+            SyscallRequest::ApprovalList {
+                agent_id: Some(aid),
+                status: Some(ApprovalStatus::Pending),
+            },
+            SyscallRequest::ApprovalDecide {
+                approval_id: ApprovalId::new(),
+                decision: ApprovalDecision::Approved,
+                note: Some("lgtm".into()),
+            },
+            SyscallRequest::TriggerCreate {
+                agent_id: aid,
+                name: "triage".into(),
+                kind: TriggerKind::SwarmMention {
+                    swarm_id: SwarmId::new(),
+                    mention_tag: "triage".into(),
+                },
+                prompt: "handle mentions".into(),
+                cooldown_ms: Some(1_000),
+                max_fires: Some(5),
+                max_steps: Some(4),
+            },
+            SyscallRequest::TriggerList {
+                agent_id: Some(aid),
+            },
+            SyscallRequest::TriggerSetState {
+                trigger_id: TriggerId::new(),
+                active: false,
+            },
+            SyscallRequest::TriggerDelete {
+                trigger_id: TriggerId::new(),
+            },
         ];
 
         for syscall in requests {
@@ -632,6 +790,7 @@ mod tests {
                     last_accessed_turn: 3,
                     evicted: false,
                     content_preview: "preview".into(),
+                    summary_covers_until_seq: None,
                 },
             },
         );
@@ -725,6 +884,16 @@ mod tests {
                 swarm_posts_total: 0,
                 parallel_delegations_total: 0,
                 turn_queue_depth: 0,
+                checkpoints_total: 0,
+                vcm_compactions_total: 0,
+                approvals_pending: 0,
+                approvals_approved_total: 0,
+                approvals_denied_total: 0,
+                approvals_expired_total: 0,
+                triggers_active: 0,
+                trigger_fires_total: 0,
+                trigger_skips_total: 0,
+                trigger_auto_pauses_total: 0,
             }),
             ResponsePayload::BackupCompleted(BackupManifest {
                 aether_version: "1.0.0".into(),
@@ -772,6 +941,7 @@ mod tests {
                     expires_at_ms: 100,
                     revoked: false,
                     created_at_ms: 1,
+                    require_approval: false,
                 },
             },
             ResponsePayload::SwarmJoined(SwarmMemberInfo {
@@ -844,6 +1014,128 @@ mod tests {
                 audit_checkpoints_verified: 1,
                 detail: "ok".into(),
             }),
+            ResponsePayload::CheckpointCreated(CheckpointInfo {
+                checkpoint_id: CheckpointId::new(),
+                agent_id: AgentId::new(),
+                label: "cp".into(),
+                cutoff_seq: 4,
+                current_turn: 2,
+                token_budget_used_at_cp: 100,
+                chars_per_token_milli: 4000,
+                resident_page_count: 4,
+                created_at_ms: 1,
+            }),
+            ResponsePayload::CheckpointList(vec![]),
+            ResponsePayload::CheckpointDeleted {
+                checkpoint_id: CheckpointId::new(),
+            },
+            ResponsePayload::AgentRewound {
+                agent: AgentInfo {
+                    agent_id: AgentId::new(),
+                    name: "e".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: None,
+                    state: AgentState::Ready,
+                    priority: 128,
+                    token_budget_total: 1000,
+                    token_budget_used: 200,
+                    max_context_tokens: 4096,
+                    current_turn: 2,
+                    created_at_ms: 1,
+                    updated_at_ms: 2,
+                },
+                checkpoint_id: CheckpointId::new(),
+                deleted_pages: 4,
+                unevicted_pages: 2,
+                deleted_checkpoints: 1,
+            },
+            ResponsePayload::AgentForked {
+                agent: AgentInfo {
+                    agent_id: AgentId::new(),
+                    name: "fork".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: None,
+                    state: AgentState::Ready,
+                    priority: 128,
+                    token_budget_total: 500,
+                    token_budget_used: 0,
+                    max_context_tokens: 4096,
+                    current_turn: 2,
+                    created_at_ms: 3,
+                    updated_at_ms: 3,
+                },
+                capabilities: vec![],
+                copied_pages: 5,
+                source_agent_id: AgentId::new(),
+                checkpoint_id: Some(CheckpointId::new()),
+            },
+            ResponsePayload::VcmCompacted(VcmCompactResult {
+                agent_id: AgentId::new(),
+                compacted: true,
+                summary_page_id: Some(PageId::new()),
+                summary_covers_until_seq: Some(4),
+                source_pages_evicted: 4,
+                source_tokens: 200,
+                summary_tokens: 40,
+                tokens_charged: 60,
+                budget_remaining: 440,
+                reason: None,
+            }),
+            ResponsePayload::ApprovalList(vec![]),
+            ResponsePayload::ApprovalDecided(PendingApprovalRecord {
+                approval_id: ApprovalId::new(),
+                agent_id: AgentId::new(),
+                cap_id: CapId::new(),
+                tool_name: "fs_write".into(),
+                action_summary: "fs_write path=a.txt bytes=3".into(),
+                args_sha256: "deadbeef".into(),
+                turn_gen: 1,
+                status: ApprovalStatus::Approved,
+                decision_note: Some("ok".into()),
+                created_at_ms: 1,
+                expires_at_ms: 60_001,
+                decided_at_ms: Some(10),
+            }),
+            ResponsePayload::TriggerCreated(TriggerInfo {
+                trigger_id: TriggerId::new(),
+                agent_id: AgentId::new(),
+                name: "t".into(),
+                kind: TriggerKind::OneShot { delay_ms: 1_000 },
+                prompt: "go".into(),
+                state: crate::types::TriggerState::Active,
+                cooldown_ms: 1_000,
+                max_fires: 1,
+                fire_count: 0,
+                max_steps: 4,
+                consecutive_failures: 0,
+                last_fired_at_ms: None,
+                next_fire_ms: Some(2_000),
+                last_seen_seq: 0,
+                created_at_ms: 1_000,
+                updated_at_ms: 1_000,
+            }),
+            ResponsePayload::TriggerList(vec![]),
+            ResponsePayload::TriggerUpdated(TriggerInfo {
+                trigger_id: TriggerId::new(),
+                agent_id: AgentId::new(),
+                name: "t".into(),
+                kind: TriggerKind::Interval { interval_ms: 2_000 },
+                prompt: "go".into(),
+                state: crate::types::TriggerState::Paused,
+                cooldown_ms: 1_000,
+                max_fires: 100,
+                fire_count: 1,
+                max_steps: 4,
+                consecutive_failures: 0,
+                last_fired_at_ms: Some(2_000),
+                next_fire_ms: Some(4_000),
+                last_seen_seq: 0,
+                created_at_ms: 1_000,
+                updated_at_ms: 2_000,
+            }),
+            ResponsePayload::TriggerDeleted {
+                trigger_id: TriggerId::new(),
+            },
         ];
 
         for payload in payloads {
@@ -925,5 +1217,105 @@ mod tests {
         let bad_header: RawRequestHeader = serde_json::from_value(bad_syscall).unwrap();
         let err = bad_header.into_request_envelope().unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest);
+
+        // Protocol versions 1..=4 are all accepted; 0 and 5 are rejected.
+        for v in 1u16..=4 {
+            let env_json = serde_json::json!({
+                "protocol_version": v,
+                "request_id": req_id,
+                "syscall": "Ping"
+            });
+            let header: RawRequestHeader = serde_json::from_value(env_json).unwrap();
+            let env = header.into_request_envelope().unwrap();
+            assert_eq!(env.protocol_version, v);
+        }
+        let v5_json = serde_json::json!({
+            "protocol_version": 5,
+            "request_id": req_id,
+            "syscall": "Ping"
+        });
+        let v5_header: RawRequestHeader = serde_json::from_value(v5_json).unwrap();
+        assert_eq!(
+            v5_header.into_request_envelope().unwrap_err().code,
+            ErrorCode::UnsupportedProtocolVersion
+        );
+
+        // Legacy v1..v3 requests omitting require_approval default to false.
+        let legacy_grant = serde_json::json!({
+            "protocol_version": 3,
+            "request_id": req_id,
+            "syscall": {
+                "CapGrant": {
+                    "agent_id": AgentId::new(),
+                    "scope": { "Infer": { "max_tokens_per_turn": 64 } },
+                    "ttl_secs": 60
+                }
+            }
+        });
+        let grant_env = serde_json::from_value::<RawRequestHeader>(legacy_grant)
+            .unwrap()
+            .into_request_envelope()
+            .unwrap();
+        assert!(matches!(
+            grant_env.syscall,
+            SyscallRequest::CapGrant {
+                require_approval: false,
+                ..
+            }
+        ));
+
+        let legacy_att = serde_json::json!({
+            "protocol_version": 3,
+            "request_id": req_id,
+            "syscall": {
+                "CapAttenuate": {
+                    "parent_cap_id": CapId::new(),
+                    "target_agent_id": AgentId::new(),
+                    "scope": { "Infer": { "max_tokens_per_turn": 32 } },
+                    "ttl_secs": 30
+                }
+            }
+        });
+        let att_env = serde_json::from_value::<RawRequestHeader>(legacy_att)
+            .unwrap()
+            .into_request_envelope()
+            .unwrap();
+        assert!(matches!(
+            att_env.syscall,
+            SyscallRequest::CapAttenuate {
+                require_approval: false,
+                ..
+            }
+        ));
+
+        let legacy_spawn = serde_json::json!({
+            "protocol_version": 2,
+            "request_id": req_id,
+            "syscall": {
+                "SpawnAgent": {
+                    "name": "legacy",
+                    "role": "Elephant",
+                    "parent_id": null,
+                    "system_prompt": "sys",
+                    "token_budget": 100,
+                    "max_context_tokens": null,
+                    "priority": null,
+                    "initial_scopes": [],
+                    "path_bounds": null,
+                    "ttl_secs": null
+                }
+            }
+        });
+        let spawn_env = serde_json::from_value::<RawRequestHeader>(legacy_spawn)
+            .unwrap()
+            .into_request_envelope()
+            .unwrap();
+        assert!(matches!(
+            spawn_env.syscall,
+            SyscallRequest::SpawnAgent {
+                require_approval: false,
+                ..
+            }
+        ));
     }
 }

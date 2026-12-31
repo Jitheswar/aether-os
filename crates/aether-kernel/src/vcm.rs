@@ -18,6 +18,10 @@ pub const MIN_CHARS_PER_TOKEN_MILLI: u32 = 1000;
 pub const MAX_CHARS_PER_TOKEN_MILLI: u32 = 8000;
 pub const MIN_CALIBRATION_PROMPT_CHARS: usize = 200;
 
+pub const DEFAULT_COMPACT_PRESERVE_PAGES: usize = 4;
+pub const MIN_COMPACT_SOURCE_PAGES: usize = 2;
+pub const MIN_COMPACT_SUMMARY_TOKENS: u32 = 16;
+
 const TRUNCATE_SUFFIX: &str = "\n... [truncated]";
 const PREVIEW_CHARS: usize = 120;
 
@@ -120,9 +124,17 @@ pub struct VcmPage {
     pub last_accessed_turn: u64,
     pub evicted: bool,
     pub created_at_ms: i64,
+    #[serde(default)]
+    pub summary_covers_until_seq: Option<u64>,
 }
 
 impl VcmPage {
+    /// Uniform Zone 1 ordering key ensuring compacted summaries remain at their covered
+    /// chronological position even across repeated compactions.
+    pub fn order_key(&self) -> (u64, u64) {
+        (self.summary_covers_until_seq.unwrap_or(self.seq), self.seq)
+    }
+
     pub fn to_info(&self) -> VcmPageInfo {
         let content_preview: String = self.content.chars().take(PREVIEW_CHARS).collect();
         VcmPageInfo {
@@ -135,6 +147,7 @@ impl VcmPage {
             last_accessed_turn: self.last_accessed_turn,
             evicted: self.evicted,
             content_preview,
+            summary_covers_until_seq: self.summary_covers_until_seq,
         }
     }
 
@@ -293,6 +306,50 @@ pub struct PreparedVcmAppend {
     pub evicted: Vec<VcmPage>,
 }
 
+/// Snapshot metadata for creating an `agent_checkpoints` row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckpointSnapshot {
+    pub cutoff_seq: u64,
+    pub current_turn: u64,
+    pub chars_per_token_milli: u32,
+    pub resident_page_ids: Vec<PageId>,
+}
+
+/// Snapshot of in-memory pages and metadata for forking an agent.
+#[derive(Debug, Clone)]
+pub struct ForkSnapshot {
+    pub max_context_tokens: u32,
+    pub current_turn: u64,
+    pub chars_per_token_milli: u32,
+    pub cutoff_seq: u64,
+    pub zone0: VcmPage,
+    pub resident_zone1: Vec<VcmPage>,
+    pub evicted_page_ids: Vec<PageId>,
+}
+
+/// Selected oldest contiguous resident Zone 1 prefix eligible for compaction.
+#[derive(Debug, Clone)]
+pub struct PreparedCompactionPrefix {
+    pub source_pages: Vec<VcmPage>,
+    pub first_source_seq: u64,
+    pub last_source_seq: u64,
+    pub source_tokens: u32,
+    pub chars_per_token_milli: u32,
+    pub expected_next_seq: u64,
+}
+
+/// Prepared two-phase VCM compaction commit ready for persist-before-commit.
+#[derive(Debug, Clone)]
+pub struct PreparedCompactionCommit {
+    pub agent_id: AgentId,
+    pub expected_next_seq: u64,
+    pub evicted_pages: Vec<VcmPage>,
+    pub summary_page: VcmPage,
+    pub source_tokens: u32,
+    pub summary_tokens: u32,
+    updated_vcm: AgentVcm,
+}
+
 #[derive(Debug, Clone)]
 struct AgentVcm {
     max_context_tokens: u32,
@@ -330,7 +387,7 @@ impl AgentVcm {
             .iter()
             .enumerate()
             .filter(|(_, p)| protected_group.is_none() || p.tool_group_id != protected_group)
-            .min_by_key(|(_, p)| (p.priority, p.seq))
+            .min_by_key(|(_, p)| (p.priority, p.order_key()))
             .map(|(idx, _)| idx)
         else {
             return Vec::new();
@@ -435,6 +492,7 @@ impl VcmManager {
             last_accessed_turn: 0,
             evicted: false,
             created_at_ms: now_ms,
+            summary_covers_until_seq: None,
         })
     }
 
@@ -533,9 +591,11 @@ impl VcmManager {
             last_accessed_turn: state.current_turn,
             evicted: false,
             created_at_ms: now_ms,
+            summary_covers_until_seq: None,
         };
         state.next_seq = state.next_seq.saturating_add(1);
         state.zone1.push(page.clone());
+        state.zone1.sort_by_key(VcmPage::order_key);
 
         Ok(PreparedVcmAppend {
             agent_id,
@@ -636,6 +696,7 @@ impl VcmManager {
             last_accessed_turn: state.current_turn,
             evicted: false,
             created_at_ms: now_ms,
+            summary_covers_until_seq: None,
         };
         state.next_zone2_seq = state.next_zone2_seq.saturating_add(1);
         state.zone2.push(page.clone());
@@ -691,6 +752,7 @@ impl VcmManager {
             last_accessed_turn: current_turn,
             evicted: false,
             created_at_ms: now_ms,
+            summary_covers_until_seq: None,
         };
         state.next_zone2_seq = state.next_zone2_seq.saturating_add(1);
         let info = copy.to_info();
@@ -738,6 +800,7 @@ impl VcmManager {
             last_accessed_turn: turn,
             evicted: false,
             created_at_ms: now_ms,
+            summary_covers_until_seq: None,
         };
         state.next_zone2_seq = state.next_zone2_seq.saturating_add(1);
         let info = copy.to_info();
@@ -784,7 +847,9 @@ impl VcmManager {
                 msgs.push(z0.to_inference_message());
             }
         }
-        for p in &state.zone1 {
+        let mut zone1_refs: Vec<&VcmPage> = state.zone1.iter().collect();
+        zone1_refs.sort_by_key(|p| p.order_key());
+        for p in zone1_refs {
             msgs.push(p.to_inference_message());
         }
         for p in &state.zone2 {
@@ -794,17 +859,19 @@ impl VcmManager {
     }
 
     /// Restores persisted Zone 0 and Zone 1 pages on daemon restart.
-    /// Zone 2 always starts empty, and `next_seq` resumes strictly at `max(seq) + 1`.
+    /// Zone 2 always starts empty, `zone1` is sorted by `order_key()`, and `next_seq`
+    /// resumes strictly at `max(seq) + 1`.
     pub fn restore_agent_pages(
         &mut self,
         agent_id: AgentId,
         max_context_tokens: u32,
         current_turn: u64,
+        chars_per_token_milli: u32,
         pages: Vec<VcmPage>,
     ) {
         let mut zone0: Option<VcmPage> = None;
         let mut zone1: Vec<VcmPage> = Vec::new();
-        let mut evicted: Vec<(u64, VcmPageInfo)> = Vec::new();
+        let mut evicted: Vec<((u64, u64), VcmPageInfo)> = Vec::new();
         let mut max_seq: u64 = 0;
         let mut seen_ids = HashSet::new();
 
@@ -821,7 +888,7 @@ impl VcmManager {
                         max_seq = page.seq;
                     }
                     if page.evicted {
-                        evicted.push((page.seq, page.to_info()));
+                        evicted.push((page.order_key(), page.to_info()));
                     } else {
                         zone1.push(page);
                     }
@@ -832,8 +899,11 @@ impl VcmManager {
             }
         }
 
-        zone1.sort_by_key(|p| p.seq);
-        evicted.sort_by_key(|(seq, _)| *seq);
+        zone1.sort_by_key(VcmPage::order_key);
+        evicted.sort_by_key(|(key, _)| *key);
+
+        let clamped_milli =
+            chars_per_token_milli.clamp(MIN_CHARS_PER_TOKEN_MILLI, MAX_CHARS_PER_TOKEN_MILLI);
 
         self.agents.insert(
             agent_id,
@@ -843,13 +913,343 @@ impl VcmManager {
                 current_turn,
                 next_seq: max_seq.saturating_add(1).max(1),
                 next_zone2_seq: 1,
-                chars_per_token_milli: DEFAULT_CHARS_PER_TOKEN_MILLI,
+                chars_per_token_milli: clamped_milli,
                 zone0,
                 zone1,
                 zone2: Vec::new(),
                 evicted: evicted.into_iter().map(|(_, info)| info).collect(),
             },
         );
+    }
+
+    /// Validates that every resident `Assistant` page with non-empty `tool_calls`
+    /// has matching `Tool` replies for all `call_id`s within the same `tool_group_id`.
+    pub fn verify_tool_groups_complete(&self, agent_id: AgentId) -> Result<(), KernelError> {
+        let state = self
+            .agents
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        let mut replied: HashSet<(Uuid, &str)> = HashSet::new();
+        for p in &state.zone1 {
+            if p.role == MessageRole::Tool {
+                if let (Some(gid), Some(cid)) = (p.tool_group_id, p.tool_call_id.as_deref()) {
+                    replied.insert((gid, cid));
+                }
+            }
+        }
+        for p in &state.zone1 {
+            if p.role == MessageRole::Assistant {
+                if let Some(calls) = &p.tool_calls {
+                    if !calls.is_empty() {
+                        let gid = p.tool_group_id.ok_or_else(|| {
+                            KernelError::InvalidInput(format!(
+                                "incomplete tool group on seq {}: missing tool_group_id",
+                                p.seq
+                            ))
+                        })?;
+                        for call in calls {
+                            if !replied.contains(&(gid, call.call_id.as_str())) {
+                                return Err(KernelError::InvalidInput(format!(
+                                    "incomplete tool group {gid}: missing Tool reply for call_id '{}'",
+                                    call.call_id
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// If resident Zone 1 ends with an unclosed `Assistant(tool_calls)` group, returns
+    /// `Some((tool_group_id, missing_call_ids))` so `PauseAgent` can close it atomically
+    /// with synthetic cancelled `Tool` replies.
+    pub fn missing_tool_call_ids_for_open_group(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<Option<(Uuid, Vec<String>)>, KernelError> {
+        let state = self
+            .agents
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        let mut ordered: Vec<&VcmPage> = state.zone1.iter().collect();
+        ordered.sort_by_key(|p| p.order_key());
+        let Some(last_asst) = ordered.iter().rev().find(|p| {
+            p.role == MessageRole::Assistant
+                && p.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+        }) else {
+            return Ok(None);
+        };
+        let Some(gid) = last_asst.tool_group_id else {
+            return Ok(None);
+        };
+        let replied: HashSet<&str> = ordered
+            .iter()
+            .filter(|p| p.role == MessageRole::Tool && p.tool_group_id == Some(gid))
+            .filter_map(|p| p.tool_call_id.as_deref())
+            .collect();
+        let missing: Vec<String> = last_asst
+            .tool_calls
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter(|tc| !replied.contains(tc.call_id.as_str()))
+            .map(|tc| tc.call_id.clone())
+            .collect();
+        if missing.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((gid, missing)))
+        }
+    }
+
+    /// Captures checkpoint metadata from the current resident Zone 1 state.
+    pub fn snapshot_checkpoint_data(
+        &self,
+        agent_id: AgentId,
+    ) -> Result<CheckpointSnapshot, KernelError> {
+        let state = self
+            .agents
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        let mut ordered: Vec<&VcmPage> = state.zone1.iter().collect();
+        ordered.sort_by_key(|p| p.order_key());
+        Ok(CheckpointSnapshot {
+            cutoff_seq: state.next_seq.saturating_sub(1),
+            current_turn: state.current_turn,
+            chars_per_token_milli: state.chars_per_token_milli,
+            resident_page_ids: ordered.into_iter().map(|p| p.page_id).collect(),
+        })
+    }
+
+    /// Rehydrates an agent's VCM state after a persisted rewind transaction (clears Zone 2,
+    /// resets `next_seq = max_seq + 1`, restores `current_turn` and `chars_per_token_milli`).
+    pub fn apply_rewind_pages(
+        &mut self,
+        agent_id: AgentId,
+        current_turn: u64,
+        chars_per_token_milli: u32,
+        pages: Vec<VcmPage>,
+    ) -> Result<(), KernelError> {
+        let max_context_tokens = self
+            .agents
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?
+            .max_context_tokens;
+        self.restore_agent_pages(
+            agent_id,
+            max_context_tokens,
+            current_turn,
+            chars_per_token_milli,
+            pages,
+        );
+        Ok(())
+    }
+
+    /// Captures resident Zone 0 and Zone 1 pages up to `cutoff_seq` (defaults to current tip)
+    /// for creating an independent fork.
+    pub fn snapshot_fork_pages(
+        &self,
+        agent_id: AgentId,
+        cutoff_seq: Option<u64>,
+    ) -> Result<ForkSnapshot, KernelError> {
+        let state = self
+            .agents
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        let zone0 = state
+            .zone0
+            .clone()
+            .ok_or_else(|| KernelError::InvalidInput(format!("agent {agent_id} missing Zone 0")))?;
+        let cutoff = cutoff_seq.unwrap_or_else(|| state.next_seq.saturating_sub(1));
+        let mut resident_zone1: Vec<VcmPage> = state
+            .zone1
+            .iter()
+            .filter(|p| p.seq <= cutoff)
+            .cloned()
+            .collect();
+        resident_zone1.sort_by_key(VcmPage::order_key);
+        let evicted_page_ids = state
+            .evicted
+            .iter()
+            .filter(|p| p.seq <= cutoff)
+            .map(|p| p.page_id)
+            .collect();
+        Ok(ForkSnapshot {
+            max_context_tokens: state.max_context_tokens,
+            current_turn: state.current_turn,
+            chars_per_token_milli: state.chars_per_token_milli,
+            cutoff_seq: cutoff,
+            zone0,
+            resident_zone1,
+            evicted_page_ids,
+        })
+    }
+
+    /// Selects the maximal oldest contiguous resident Zone 1 prefix leaving at least
+    /// `preserve_recent_pages` resident without splitting any `tool_group_id`.
+    /// Returns `Ok(None)` if fewer than `MIN_COMPACT_SOURCE_PAGES` pages qualify.
+    pub fn prepare_compaction_prefix(
+        &self,
+        agent_id: AgentId,
+        preserve_recent_pages: usize,
+    ) -> Result<Option<PreparedCompactionPrefix>, KernelError> {
+        let state = self
+            .agents
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        let mut ordered: Vec<&VcmPage> = state.zone1.iter().collect();
+        ordered.sort_by_key(|p| p.order_key());
+        if ordered.len() <= preserve_recent_pages {
+            return Ok(None);
+        }
+        let mut candidate_end = ordered.len() - preserve_recent_pages;
+        // Walk backward so no tool_group_id crosses the prefix/suffix cut boundary.
+        while candidate_end > 0 {
+            let suffix_groups: HashSet<Uuid> = ordered[candidate_end..]
+                .iter()
+                .filter_map(|p| p.tool_group_id)
+                .collect();
+            if let Some(split_pos) = ordered[..candidate_end]
+                .iter()
+                .position(|p| p.tool_group_id.is_some_and(|g| suffix_groups.contains(&g)))
+            {
+                candidate_end = split_pos;
+            } else {
+                break;
+            }
+        }
+        if candidate_end < MIN_COMPACT_SOURCE_PAGES {
+            return Ok(None);
+        }
+        let source_pages: Vec<VcmPage> =
+            ordered[..candidate_end].iter().copied().cloned().collect();
+        let first_source_seq = source_pages
+            .iter()
+            .map(|p| p.order_key().0)
+            .min()
+            .unwrap_or(0);
+        let last_source_seq = source_pages
+            .iter()
+            .map(|p| p.order_key().0)
+            .max()
+            .unwrap_or(0);
+        let source_tokens = source_pages
+            .iter()
+            .fold(0u32, |acc, p| acc.saturating_add(p.token_count));
+        Ok(Some(PreparedCompactionPrefix {
+            source_pages,
+            first_source_seq,
+            last_source_seq,
+            source_tokens,
+            chars_per_token_milli: state.chars_per_token_milli,
+            expected_next_seq: state.next_seq,
+        }))
+    }
+
+    /// Prepares a two-phase compaction commit: evicts `prefix.source_pages`, appends a
+    /// summary page with `summary_covers_until_seq = Some(prefix.last_source_seq)`, enforces
+    /// strict token shrinkage (`summary_tokens < source_tokens`), and sorts `zone1` by
+    /// `order_key()`.
+    pub fn prepare_commit_compaction(
+        &self,
+        agent_id: AgentId,
+        prefix: &PreparedCompactionPrefix,
+        summary_content: String,
+        now_ms: i64,
+    ) -> Result<PreparedCompactionCommit, KernelError> {
+        let mut state = self
+            .agents
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?
+            .clone();
+        if state.next_seq != prefix.expected_next_seq {
+            return Err(KernelError::InvalidInput(format!(
+                "VCM compaction sequence conflict for agent {agent_id}: expected {}, found {}",
+                prefix.expected_next_seq, state.next_seq
+            )));
+        }
+        let summary_tokens =
+            estimate_tokens_with_milli(&summary_content, state.chars_per_token_milli);
+        if summary_tokens >= prefix.source_tokens {
+            return Err(KernelError::InvalidInput(format!(
+                "compaction summary ({summary_tokens} tokens) did not shrink source ({} tokens)",
+                prefix.source_tokens
+            )));
+        }
+
+        let source_ids: HashSet<PageId> = prefix.source_pages.iter().map(|p| p.page_id).collect();
+        let mut keep = Vec::with_capacity(state.zone1.len());
+        let mut evicted_pages = Vec::with_capacity(source_ids.len());
+        for mut page in state.zone1.drain(..) {
+            if source_ids.contains(&page.page_id) {
+                page.evicted = true;
+                state.evicted.push(page.to_info());
+                evicted_pages.push(page);
+            } else {
+                keep.push(page);
+            }
+        }
+        if evicted_pages.len() != source_ids.len() {
+            return Err(KernelError::InvalidInput(
+                "VCM compaction source pages changed concurrently".to_string(),
+            ));
+        }
+        state.zone1 = keep;
+        state
+            .evicted
+            .sort_by_key(|info| (info.summary_covers_until_seq.unwrap_or(info.seq), info.seq));
+
+        let summary_page = VcmPage {
+            page_id: PageId::new(),
+            agent_id,
+            zone: VcmZone::AppendOnlyHistory,
+            seq: state.next_seq,
+            role: MessageRole::User,
+            content: summary_content,
+            tool_calls: None,
+            tool_call_id: None,
+            tool_group_id: None,
+            token_count: summary_tokens,
+            priority: PRIORITY_USER,
+            last_accessed_turn: state.current_turn,
+            evicted: false,
+            created_at_ms: now_ms,
+            summary_covers_until_seq: Some(prefix.last_source_seq),
+        };
+        state.next_seq = state.next_seq.saturating_add(1);
+        state.zone1.push(summary_page.clone());
+        state.zone1.sort_by_key(VcmPage::order_key);
+
+        Ok(PreparedCompactionCommit {
+            agent_id,
+            expected_next_seq: prefix.expected_next_seq,
+            evicted_pages,
+            summary_page,
+            source_tokens: prefix.source_tokens,
+            summary_tokens,
+            updated_vcm: state,
+        })
+    }
+
+    /// Commits a previously prepared compaction after verifying `expected_next_seq` still matches.
+    pub fn commit_compaction(
+        &mut self,
+        prepared: PreparedCompactionCommit,
+    ) -> Result<(), KernelError> {
+        let state = self
+            .agents
+            .get_mut(&prepared.agent_id)
+            .ok_or(KernelError::AgentNotFound(prepared.agent_id))?;
+        if state.next_seq != prepared.expected_next_seq {
+            return Err(KernelError::InvalidInput(format!(
+                "VCM compaction sequence conflict for agent {}: expected {}, found {}",
+                prepared.agent_id, prepared.expected_next_seq, state.next_seq
+            )));
+        }
+        *state = prepared.updated_vcm;
+        Ok(())
     }
 
     /// Updates an agent's in-memory `chars_per_token_milli` EMA (alpha = 0.25) from live
@@ -912,7 +1312,9 @@ impl VcmManager {
         if let Some(z0) = &state.zone0 {
             resident_pages.push(z0.to_info());
         }
-        resident_pages.extend(state.zone1.iter().map(VcmPage::to_info));
+        let mut zone1_refs: Vec<&VcmPage> = state.zone1.iter().collect();
+        zone1_refs.sort_by_key(|p| p.order_key());
+        resident_pages.extend(zone1_refs.into_iter().map(VcmPage::to_info));
         resident_pages.extend(state.zone2.iter().map(VcmPage::to_info));
 
         Ok(VcmInspectInfo {
@@ -1206,6 +1608,7 @@ mod tests {
             last_accessed_turn: 0,
             evicted: true,
             created_at_ms: 2,
+            summary_covers_until_seq: None,
         };
         let p5 = VcmPage {
             page_id: PageId::new(),
@@ -1222,6 +1625,7 @@ mod tests {
             last_accessed_turn: 1,
             evicted: false,
             created_at_ms: 3,
+            summary_covers_until_seq: None,
         };
         let z2 = VcmPage {
             page_id: PageId::new(),
@@ -1238,13 +1642,15 @@ mod tests {
             last_accessed_turn: 1,
             evicted: false,
             created_at_ms: 4,
+            summary_covers_until_seq: None,
         };
 
-        vcm.restore_agent_pages(aid, 256, 4, vec![p5, z2, p1, z0]);
+        vcm.restore_agent_pages(aid, 256, 4, 3200, vec![p5, z2, p1, z0]);
         let info = vcm.inspect(aid).unwrap();
         assert_eq!(info.zone2_tokens, 0);
         assert_eq!(info.evicted_count, 1);
         assert_eq!(info.current_turn, 4);
+        assert_eq!(info.chars_per_token_milli, 3200);
 
         let (p_next, _) = vcm
             .append_history(
@@ -1462,5 +1868,170 @@ mod tests {
                 .count(),
             40
         );
+    }
+
+    #[test]
+    fn double_compaction_preserves_order_key_chronology() {
+        let mut vcm = VcmManager::new();
+        let aid = init(&mut vcm, "sys", 4096);
+        for i in 1..=14 {
+            vcm.append_history(
+                aid,
+                MessageRole::User,
+                format!("msg-{i:02}-{}", "x".repeat(80)),
+                HistoryPageOptions::default(),
+                i as i64,
+            )
+            .unwrap();
+        }
+
+        // First compaction: fold seq 1..=4 (preserving 10 recent) -> S1(seq=15, covers=4).
+        let p1 = vcm.prepare_compaction_prefix(aid, 10).unwrap().unwrap();
+        assert_eq!(p1.source_pages.len(), 4);
+        assert_eq!(p1.first_source_seq, 1);
+        assert_eq!(p1.last_source_seq, 4);
+        let c1 = vcm
+            .prepare_commit_compaction(aid, &p1, "S1".into(), 100)
+            .unwrap();
+        assert_eq!(c1.summary_page.seq, 15);
+        assert_eq!(c1.summary_page.summary_covers_until_seq, Some(4));
+        assert_eq!(c1.summary_page.order_key(), (4, 15));
+        vcm.commit_compaction(c1).unwrap();
+
+        // Second compaction: fold [S1, 5, 6] (preserving 8 recent) -> S2(seq=16, covers=6).
+        let p2 = vcm.prepare_compaction_prefix(aid, 8).unwrap().unwrap();
+        assert_eq!(p2.source_pages.len(), 3);
+        assert_eq!(p2.first_source_seq, 4);
+        assert_eq!(p2.last_source_seq, 6);
+        assert_eq!(p2.source_pages[0].seq, 15);
+        assert_eq!(p2.source_pages[1].seq, 5);
+        assert_eq!(p2.source_pages[2].seq, 6);
+        let c2 = vcm
+            .prepare_commit_compaction(aid, &p2, "S2".into(), 101)
+            .unwrap();
+        assert_eq!(c2.summary_page.seq, 16);
+        assert_eq!(c2.summary_page.summary_covers_until_seq, Some(6));
+        assert_eq!(c2.summary_page.order_key(), (6, 16));
+        vcm.commit_compaction(c2).unwrap();
+
+        // Verify resident Zone 1 order: [S2(6,16), 7, 8, 9, 10, 11, 12, 13, 14].
+        let info = vcm.inspect(aid).unwrap();
+        let z1_seqs: Vec<u64> = info
+            .resident_pages
+            .iter()
+            .filter(|p| p.zone == VcmZone::AppendOnlyHistory)
+            .map(|p| p.seq)
+            .collect();
+        assert_eq!(z1_seqs, vec![16, 7, 8, 9, 10, 11, 12, 13, 14]);
+        let msgs = vcm.assemble_messages(aid).unwrap();
+        assert_eq!(msgs[1].content, "S2");
+        assert!(msgs[2].content.starts_with("msg-07-"));
+
+        // Non-shrinking summary must be rejected.
+        let p3 = vcm.prepare_compaction_prefix(aid, 4).unwrap().unwrap();
+        let too_big = "y".repeat(p3.source_tokens as usize * 8);
+        assert!(matches!(
+            vcm.prepare_commit_compaction(aid, &p3, too_big, 102),
+            Err(KernelError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn compaction_never_splits_tool_group_and_open_group_helpers() {
+        let mut vcm = VcmManager::new();
+        let aid = init(&mut vcm, "sys", 4096);
+        vcm.append_history(
+            aid,
+            MessageRole::User,
+            "u1".into(),
+            HistoryPageOptions::default(),
+            1,
+        )
+        .unwrap();
+        let gid = Uuid::new_v4();
+        vcm.append_history(
+            aid,
+            MessageRole::Assistant,
+            "calling".into(),
+            HistoryPageOptions {
+                tool_calls: Some(vec![
+                    ToolCallRequest {
+                        call_id: "c1".into(),
+                        name: "fs_read".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                    ToolCallRequest {
+                        call_id: "c2".into(),
+                        name: "fs_read".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                ]),
+                tool_group_id: Some(gid),
+                ..Default::default()
+            },
+            2,
+        )
+        .unwrap();
+
+        // Missing both c1 and c2 -> incomplete & reported by open-group helper.
+        assert!(vcm.verify_tool_groups_complete(aid).is_err());
+        assert_eq!(
+            vcm.missing_tool_call_ids_for_open_group(aid).unwrap(),
+            Some((gid, vec!["c1".into(), "c2".into()]))
+        );
+
+        // Close c1 only.
+        vcm.append_history(
+            aid,
+            MessageRole::Tool,
+            "r1".into(),
+            HistoryPageOptions {
+                tool_call_id: Some("c1".into()),
+                tool_group_id: Some(gid),
+                ..Default::default()
+            },
+            3,
+        )
+        .unwrap();
+        assert!(vcm.verify_tool_groups_complete(aid).is_err());
+        assert_eq!(
+            vcm.missing_tool_call_ids_for_open_group(aid).unwrap(),
+            Some((gid, vec!["c2".into()]))
+        );
+
+        // Close c2 -> complete.
+        vcm.append_history(
+            aid,
+            MessageRole::Tool,
+            "r2".into(),
+            HistoryPageOptions {
+                tool_call_id: Some("c2".into()),
+                tool_group_id: Some(gid),
+                ..Default::default()
+            },
+            4,
+        )
+        .unwrap();
+        assert!(vcm.verify_tool_groups_complete(aid).is_ok());
+        assert_eq!(vcm.missing_tool_call_ids_for_open_group(aid).unwrap(), None);
+
+        // Total pages = 4: [u1, asst(gid), t1(gid), t2(gid)].
+        // Preserving 1 recent page would cut inside `gid`, so walking back leaves only [u1]
+        // (1 < MIN_COMPACT_SOURCE_PAGES = 2) -> Ok(None).
+        assert!(vcm.prepare_compaction_prefix(aid, 1).unwrap().is_none());
+
+        // Checkpoint + rewind clears Zone 2 and restores calibration & next_seq.
+        let cp = vcm.snapshot_checkpoint_data(aid).unwrap();
+        assert_eq!(cp.cutoff_seq, 4);
+        assert_eq!(cp.resident_page_ids.len(), 4);
+        vcm.push_ephemeral(aid, "ephemeral recall".into(), 50, 5)
+            .unwrap();
+        assert!(vcm.inspect(aid).unwrap().zone2_tokens > 0);
+        let fork = vcm.snapshot_fork_pages(aid, Some(cp.cutoff_seq)).unwrap();
+        assert_eq!(fork.resident_zone1.len(), 4);
+        vcm.apply_rewind_pages(aid, 0, 3100, fork.resident_zone1)
+            .unwrap();
+        assert_eq!(vcm.inspect(aid).unwrap().zone2_tokens, 0);
+        assert_eq!(vcm.inspect(aid).unwrap().chars_per_token_milli, 3100);
     }
 }

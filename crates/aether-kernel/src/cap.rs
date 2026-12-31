@@ -13,6 +13,16 @@ pub struct DerivedCapability {
     pub parent_cap_id: CapId,
     pub scope: CapabilityScope,
     pub expires_at_ms: i64,
+    pub require_approval: bool,
+}
+
+/// Resolution result for a tool or `Infer` capability check including fail-closed
+/// OR-aggregated `require_approval` and every participating `CapId` to watch for revocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedToolCap {
+    pub cap_id: CapId,
+    pub watched_cap_ids: Vec<CapId>,
+    pub require_approval: bool,
 }
 
 /// Goldfish agents may only hold read-only inspection, non-mutating network GET/HEAD,
@@ -452,20 +462,30 @@ pub fn attenuate_goldfish_readonly(
     let ttl_deadline = now_ms.saturating_add(ttl_ms);
     let mut out: Vec<DerivedCapability> = Vec::new();
 
-    let mut push_dedup = |parent_cap_id: CapId, scope: CapabilityScope, expires_at_ms: i64| {
+    let mut push_dedup = |parent_cap_id: CapId,
+                          scope: CapabilityScope,
+                          expires_at_ms: i64,
+                          require_approval: bool| {
         if expires_at_ms <= now_ms {
             return;
         }
         if let Some(existing) = out.iter_mut().find(|d| d.scope == scope) {
+            let prev_req = existing.require_approval;
+            existing.require_approval |= require_approval;
             if expires_at_ms > existing.expires_at_ms {
-                existing.parent_cap_id = parent_cap_id;
                 existing.expires_at_ms = expires_at_ms;
+                if require_approval || !prev_req {
+                    existing.parent_cap_id = parent_cap_id;
+                }
+            } else if require_approval && !prev_req {
+                existing.parent_cap_id = parent_cap_id;
             }
         } else {
             out.push(DerivedCapability {
                 parent_cap_id,
                 scope,
                 expires_at_ms,
+                require_approval,
             });
         }
     };
@@ -480,6 +500,7 @@ pub fn attenuate_goldfish_readonly(
                             cap.cap_id,
                             CapabilityScope::FsRead { root: narrowed },
                             expires_at_ms,
+                            cap.require_approval,
                         );
                     }
                 }
@@ -493,6 +514,7 @@ pub fn attenuate_goldfish_readonly(
                                 path_prefix: narrowed,
                             },
                             expires_at_ms,
+                            cap.require_approval,
                         );
                     }
                 }
@@ -523,13 +545,19 @@ pub fn attenuate_goldfish_readonly(
                             allowed_methods: ro_methods,
                         },
                         expires_at_ms,
+                        cap.require_approval,
                     );
                 }
             }
             // Do not silently grant BoardAccess to arbitrary Goldfish children;
             // DelegateSwarm attaches attenuated BoardAccess explicitly when swarm_id is specified.
             (CapabilityScope::BoardAccess { .. }, _) => {}
-            _ => push_dedup(cap.cap_id, cap.scope.clone(), expires_at_ms),
+            _ => push_dedup(
+                cap.cap_id,
+                cap.scope.clone(),
+                expires_at_ms,
+                cap.require_approval,
+            ),
         }
     }
 
@@ -700,19 +728,87 @@ impl CapabilityTable {
         args: &serde_json::Value,
         now_ms: i64,
     ) -> Result<CapId, KernelError> {
+        self.resolve_tool_cap_with_approval(agent_id, tool_name, args, now_ms)
+            .map(|r| r.cap_id)
+    }
+
+    /// Deterministically resolves the active `Infer` capability for an `Ask` turn:
+    /// selects the active `Infer` cap with highest `max_tokens_per_turn` (ties broken by
+    /// `require_approval = true`, then `cap_id` ascending). `require_approval` is the OR
+    /// across all active `Infer` caps and `watched_cap_ids` contains all of them.
+    pub fn resolve_infer_cap_with_approval(
+        &self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<ResolvedToolCap, KernelError> {
+        let matching: Vec<&CapabilityRecord> = self
+            .active_for_agent(agent_id, now_ms)
+            .into_iter()
+            .filter(|cap| matches!(cap.scope, CapabilityScope::Infer { .. }))
+            .collect();
+        if matching.is_empty() {
+            return Err(KernelError::CapabilityDenied(format!(
+                "agent {agent_id} holds no active Infer capability"
+            )));
+        }
+        let require_approval = matching.iter().any(|c| c.require_approval);
+        let primary = matching
+            .iter()
+            .copied()
+            .max_by_key(|c| match c.scope {
+                CapabilityScope::Infer {
+                    max_tokens_per_turn,
+                } => (
+                    max_tokens_per_turn,
+                    c.require_approval,
+                    std::cmp::Reverse(c.cap_id),
+                ),
+                _ => (0, false, std::cmp::Reverse(c.cap_id)),
+            })
+            .unwrap();
+        let mut watched_cap_ids = Vec::with_capacity(matching.len());
+        for cap in matching {
+            if !watched_cap_ids.contains(&cap.cap_id) {
+                watched_cap_ids.push(cap.cap_id);
+            }
+        }
+        Ok(ResolvedToolCap {
+            cap_id: primary.cap_id,
+            watched_cap_ids,
+            require_approval,
+        })
+    }
+
+    /// Resolves a tool invocation with fail-closed OR-aggregated `require_approval` across
+    /// all active matching/dual capabilities and records every participating `CapId` in
+    /// `watched_cap_ids` so revoking any of them cancels a pending HITL approval wait.
+    pub fn resolve_tool_cap_with_approval(
+        &self,
+        agent_id: AgentId,
+        tool_name: &str,
+        args: &serde_json::Value,
+        now_ms: i64,
+    ) -> Result<ResolvedToolCap, KernelError> {
         let active = self.active_for_agent(agent_id, now_ms);
+        let dedup_ids = |caps: &[&CapabilityRecord]| -> Vec<CapId> {
+            let mut ids = Vec::with_capacity(caps.len());
+            for c in caps {
+                if !ids.contains(&c.cap_id) {
+                    ids.push(c.cap_id);
+                }
+            }
+            ids
+        };
+
         match tool_name {
             "fs_read" | "fs_write" => {
                 let is_read = tool_name == "fs_read";
-                let matching: Vec<(CapId, &Path)> = active
+                let matching: Vec<(&CapabilityRecord, &Path)> = active
                     .iter()
+                    .copied()
                     .filter_map(|cap| match (&cap.scope, is_read) {
-                        (CapabilityScope::FsRead { root }, true) => {
-                            Some((cap.cap_id, root.as_path()))
-                        }
-                        (CapabilityScope::FsWrite { root }, false) => {
-                            Some((cap.cap_id, root.as_path()))
-                        }
+                        (CapabilityScope::FsRead { root }, true) => Some((cap, root.as_path())),
+                        (CapabilityScope::FsWrite { root }, false) => Some((cap, root.as_path())),
                         _ => None,
                     })
                     .collect();
@@ -722,6 +818,36 @@ impl CapabilityTable {
                         "agent {agent_id} holds no active {tool_name} capability"
                     )));
                 }
+
+                let resolve_covering =
+                    |target: &Path, label: &str| -> Result<ResolvedToolCap, KernelError> {
+                        let covering: Vec<(&CapabilityRecord, usize)> = matching
+                            .iter()
+                            .filter(|(_, cap_root)| target.starts_with(cap_root))
+                            .map(|(cap, cap_root)| (*cap, cap_root.components().count()))
+                            .collect();
+                        if covering.is_empty() {
+                            return Err(KernelError::CapabilityDenied(format!(
+                                "no active {tool_name} capability covers {label} {}",
+                                target.display()
+                            )));
+                        }
+                        let require_approval = covering.iter().any(|(c, _)| c.require_approval);
+                        let primary = covering
+                            .iter()
+                            .max_by_key(|(c, depth)| {
+                                (c.require_approval, *depth, std::cmp::Reverse(c.cap_id))
+                            })
+                            .map(|(c, _)| c.cap_id)
+                            .unwrap();
+                        let caps_only: Vec<&CapabilityRecord> =
+                            covering.into_iter().map(|(c, _)| c).collect();
+                        Ok(ResolvedToolCap {
+                            cap_id: primary,
+                            watched_cap_ids: dedup_ids(&caps_only),
+                            require_approval,
+                        })
+                    };
 
                 if let Some(root_str) = args.get("root").and_then(|v| v.as_str()) {
                     let target = Path::new(root_str);
@@ -734,36 +860,23 @@ impl CapabilityTable {
                             "invalid {tool_name} root argument: {root_str}"
                         )));
                     }
-                    return matching
-                        .into_iter()
-                        .filter(|(_, cap_root)| target.starts_with(cap_root))
-                        .max_by_key(|(_, cap_root)| cap_root.components().count())
-                        .map(|(id, _)| id)
-                        .ok_or_else(|| {
-                            KernelError::CapabilityDenied(format!(
-                                "no active {tool_name} capability covers root {root_str}"
-                            ))
-                        });
+                    return resolve_covering(target, "root");
                 }
 
                 if let Some(rel) = args.get("rel_path").and_then(|v| v.as_str()) {
                     let p = Path::new(rel);
                     if p.is_absolute() {
-                        return matching
-                            .into_iter()
-                            .filter(|(_, cap_root)| p.starts_with(cap_root))
-                            .max_by_key(|(_, cap_root)| cap_root.components().count())
-                            .map(|(id, _)| id)
-                            .ok_or_else(|| {
-                                KernelError::CapabilityDenied(format!(
-                                    "no active {tool_name} capability covers path {rel}"
-                                ))
-                            });
+                        return resolve_covering(p, "path");
                     }
                 }
 
                 if matching.len() == 1 {
-                    Ok(matching[0].0)
+                    let cap = matching[0].0;
+                    Ok(ResolvedToolCap {
+                        cap_id: cap.cap_id,
+                        watched_cap_ids: vec![cap.cap_id],
+                        require_approval: cap.require_approval,
+                    })
                 } else {
                     Err(KernelError::CapabilityDenied(format!(
                         "ambiguous {tool_name} target: agent holds multiple active capabilities; specify 'root'"
@@ -789,9 +902,10 @@ impl CapabilityTable {
                     }
                 };
 
-                active
+                let matching: Vec<&CapabilityRecord> = active
                     .iter()
-                    .find_map(|cap| match &cap.scope {
+                    .copied()
+                    .filter(|cap| match &cap.scope {
                         CapabilityScope::Exec {
                             allowed_bins,
                             workdir,
@@ -799,19 +913,27 @@ impl CapabilityTable {
                         } => {
                             let bin_ok = allowed_bins.iter().any(|b| b.as_path() == bin_path);
                             let wd_ok = workdir_arg.is_none_or(|w| w.starts_with(workdir));
-                            if bin_ok && wd_ok {
-                                Some(cap.cap_id)
-                            } else {
-                                None
-                            }
+                            bin_ok && wd_ok
                         }
-                        _ => None,
+                        _ => false,
                     })
-                    .ok_or_else(|| {
-                        KernelError::CapabilityDenied(format!(
-                            "no active Exec capability allows bin '{bin_str}'"
-                        ))
-                    })
+                    .collect();
+                if matching.is_empty() {
+                    return Err(KernelError::CapabilityDenied(format!(
+                        "no active Exec capability allows bin '{bin_str}'"
+                    )));
+                }
+                let require_approval = matching.iter().any(|c| c.require_approval);
+                let primary = matching
+                    .iter()
+                    .find(|c| c.require_approval)
+                    .copied()
+                    .unwrap_or(matching[0]);
+                Ok(ResolvedToolCap {
+                    cap_id: primary.cap_id,
+                    watched_cap_ids: dedup_ids(&matching),
+                    require_approval,
+                })
             }
             "http_fetch" => {
                 let scheme = args
@@ -866,9 +988,10 @@ impl CapabilityTable {
                     }
                 };
 
-                active
+                let matching: Vec<&CapabilityRecord> = active
                     .iter()
-                    .find_map(|cap| match &cap.scope {
+                    .copied()
+                    .filter(|cap| match &cap.scope {
                         CapabilityScope::Net {
                             allowed_hosts,
                             allowed_ports,
@@ -881,19 +1004,27 @@ impl CapabilityTable {
                             let host_ok =
                                 allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
                             let method_ok = allowed_methods.contains(&method);
-                            if scheme_ok && port_ok && host_ok && method_ok {
-                                Some(cap.cap_id)
-                            } else {
-                                None
-                            }
+                            scheme_ok && port_ok && host_ok && method_ok
                         }
-                        _ => None,
+                        _ => false,
                     })
-                    .ok_or_else(|| {
-                        KernelError::CapabilityDenied(format!(
-                            "no active Net capability allows {method_str} {scheme}://{host}:{port}"
-                        ))
-                    })
+                    .collect();
+                if matching.is_empty() {
+                    return Err(KernelError::CapabilityDenied(format!(
+                        "no active Net capability allows {method_str} {scheme}://{host}:{port}"
+                    )));
+                }
+                let require_approval = matching.iter().any(|c| c.require_approval);
+                let primary = matching
+                    .iter()
+                    .find(|c| c.require_approval)
+                    .copied()
+                    .unwrap_or(matching[0]);
+                Ok(ResolvedToolCap {
+                    cap_id: primary.cap_id,
+                    watched_cap_ids: dedup_ids(&matching),
+                    require_approval,
+                })
             }
             "semfs_index" => {
                 let root_str = args
@@ -907,30 +1038,70 @@ impl CapabilityTable {
                 let target = Path::new(root_str);
                 validate_abs_path(target, "semfs_index.root_path")?;
 
-                let has_fs_read = active.iter().any(|cap| match &cap.scope {
-                    CapabilityScope::FsRead { root } => target.starts_with(root),
-                    _ => false,
-                });
-                if !has_fs_read {
+                let fs_reads: Vec<&CapabilityRecord> = active
+                    .iter()
+                    .copied()
+                    .filter(|cap| match &cap.scope {
+                        CapabilityScope::FsRead { root } => target.starts_with(root),
+                        _ => false,
+                    })
+                    .collect();
+                if fs_reads.is_empty() {
                     return Err(KernelError::CapabilityDenied(format!(
                         "agent {agent_id} requires an active FsRead capability covering {root_str} for semfs_index"
                     )));
                 }
-                active
+                let semfs_writes: Vec<(&CapabilityRecord, usize)> = active
                     .iter()
+                    .copied()
                     .filter_map(|cap| match &cap.scope {
                         CapabilityScope::SemFsWrite { root } if target.starts_with(root) => {
-                            Some((cap.cap_id, root.components().count()))
+                            Some((cap, root.components().count()))
                         }
                         _ => None,
                     })
-                    .max_by_key(|(_, depth)| *depth)
-                    .map(|(id, _)| id)
-                    .ok_or_else(|| {
-                        KernelError::CapabilityDenied(format!(
-                            "agent {agent_id} requires an active SemFsWrite capability covering {root_str} for semfs_index"
-                        ))
+                    .collect();
+                if semfs_writes.is_empty() {
+                    return Err(KernelError::CapabilityDenied(format!(
+                        "agent {agent_id} requires an active SemFsWrite capability covering {root_str} for semfs_index"
+                    )));
+                }
+                let require_approval = fs_reads.iter().any(|c| c.require_approval)
+                    || semfs_writes.iter().any(|(c, _)| c.require_approval);
+                let primary = semfs_writes
+                    .iter()
+                    .filter(|(c, _)| c.require_approval)
+                    .max_by_key(|(c, depth)| (*depth, std::cmp::Reverse(c.cap_id)))
+                    .map(|(c, _)| c.cap_id)
+                    .or_else(|| {
+                        fs_reads
+                            .iter()
+                            .find(|c| c.require_approval)
+                            .map(|c| c.cap_id)
                     })
+                    .unwrap_or_else(|| {
+                        semfs_writes
+                            .iter()
+                            .max_by_key(|(c, depth)| (*depth, std::cmp::Reverse(c.cap_id)))
+                            .map(|(c, _)| c.cap_id)
+                            .unwrap()
+                    });
+                let mut watched_cap_ids = Vec::with_capacity(semfs_writes.len() + fs_reads.len());
+                for (c, _) in &semfs_writes {
+                    if !watched_cap_ids.contains(&c.cap_id) {
+                        watched_cap_ids.push(c.cap_id);
+                    }
+                }
+                for c in &fs_reads {
+                    if !watched_cap_ids.contains(&c.cap_id) {
+                        watched_cap_ids.push(c.cap_id);
+                    }
+                }
+                Ok(ResolvedToolCap {
+                    cap_id: primary,
+                    watched_cap_ids,
+                    require_approval,
+                })
             }
             "board_post" | "board_read" => {
                 let swarm_str = args
@@ -947,26 +1118,38 @@ impl CapabilityTable {
                 let target_swarm = aether_proto::SwarmId(swarm_uuid);
                 let need_post = tool_name == "board_post";
                 let need_read = tool_name == "board_read";
-                active
+                let matching: Vec<&CapabilityRecord> = active
                     .iter()
-                    .find_map(|cap| match &cap.scope {
+                    .copied()
+                    .filter(|cap| match &cap.scope {
                         CapabilityScope::BoardAccess {
                             swarm_id,
                             can_read,
                             can_post,
-                        } if *swarm_id == target_swarm
-                            && (!need_post || *can_post)
-                            && (!need_read || *can_read) =>
-                        {
-                            Some(cap.cap_id)
+                        } => {
+                            *swarm_id == target_swarm
+                                && (!need_post || *can_post)
+                                && (!need_read || *can_read)
                         }
-                        _ => None,
+                        _ => false,
                     })
-                    .ok_or_else(|| {
-                        KernelError::CapabilityDenied(format!(
-                            "no active BoardAccess capability allows {tool_name} on swarm {target_swarm}"
-                        ))
-                    })
+                    .collect();
+                if matching.is_empty() {
+                    return Err(KernelError::CapabilityDenied(format!(
+                        "no active BoardAccess capability allows {tool_name} on swarm {target_swarm}"
+                    )));
+                }
+                let require_approval = matching.iter().any(|c| c.require_approval);
+                let primary = matching
+                    .iter()
+                    .find(|c| c.require_approval)
+                    .copied()
+                    .unwrap_or(matching[0]);
+                Ok(ResolvedToolCap {
+                    cap_id: primary.cap_id,
+                    watched_cap_ids: dedup_ids(&matching),
+                    require_approval,
+                })
             }
             "delegate_swarm" => {
                 let task_count = args
@@ -1001,25 +1184,40 @@ impl CapabilityTable {
                         "no active Delegate capability allows Goldfish".to_string(),
                     ));
                 }
-                matching
+                let eligible: Vec<(&CapabilityRecord, u64)> = matching
                     .iter()
+                    .copied()
                     .filter_map(|cap| match &cap.scope {
                         CapabilityScope::Delegate {
                             max_children,
                             max_child_budget,
                             ..
-                        } if *max_children >= task_count && max_task_budget <= *max_child_budget => {
-                            Some((cap.cap_id, *max_child_budget))
+                        } if *max_children >= task_count
+                            && max_task_budget <= *max_child_budget =>
+                        {
+                            Some((cap, *max_child_budget))
                         }
                         _ => None,
                     })
-                    .min_by_key(|(_, max_b)| *max_b)
-                    .map(|(id, _)| id)
-                    .ok_or_else(|| {
-                        KernelError::AttenuationViolation(format!(
-                            "Delegate capability limits exceeded (task_count={task_count}, max_task_budget={max_task_budget})"
-                        ))
-                    })
+                    .collect();
+                if eligible.is_empty() {
+                    return Err(KernelError::AttenuationViolation(format!(
+                        "Delegate capability limits exceeded (task_count={task_count}, max_task_budget={max_task_budget})"
+                    )));
+                }
+                let require_approval = eligible.iter().any(|(c, _)| c.require_approval);
+                let primary = eligible
+                    .iter()
+                    .min_by_key(|(c, max_b)| (!c.require_approval, *max_b, c.cap_id))
+                    .map(|(c, _)| c.cap_id)
+                    .unwrap();
+                let caps_only: Vec<&CapabilityRecord> =
+                    eligible.into_iter().map(|(c, _)| c).collect();
+                Ok(ResolvedToolCap {
+                    cap_id: primary,
+                    watched_cap_ids: dedup_ids(&caps_only),
+                    require_approval,
+                })
             }
             "delegate_goldfish" => {
                 let budget = args
@@ -1047,42 +1245,75 @@ impl CapabilityTable {
                         "no active Delegate capability allows Goldfish".to_string(),
                     ));
                 }
-                matching
+                let eligible: Vec<(&CapabilityRecord, u64)> = matching
                     .iter()
+                    .copied()
                     .filter_map(|cap| match &cap.scope {
                         CapabilityScope::Delegate {
                             max_child_budget, ..
-                        } if budget <= *max_child_budget => Some((cap.cap_id, *max_child_budget)),
+                        } if budget <= *max_child_budget => Some((cap, *max_child_budget)),
                         _ => None,
                     })
-                    .min_by_key(|(_, max_b)| *max_b)
-                    .map(|(id, _)| id)
-                    .ok_or_else(|| {
-                        KernelError::AttenuationViolation(format!(
-                            "token_budget={budget} exceeds active Delegate max_child_budget"
-                        ))
-                    })
+                    .collect();
+                if eligible.is_empty() {
+                    return Err(KernelError::AttenuationViolation(format!(
+                        "token_budget={budget} exceeds active Delegate max_child_budget"
+                    )));
+                }
+                let require_approval = eligible.iter().any(|(c, _)| c.require_approval);
+                let primary = eligible
+                    .iter()
+                    .min_by_key(|(c, max_b)| (!c.require_approval, *max_b, c.cap_id))
+                    .map(|(c, _)| c.cap_id)
+                    .unwrap();
+                let caps_only: Vec<&CapabilityRecord> =
+                    eligible.into_iter().map(|(c, _)| c).collect();
+                Ok(ResolvedToolCap {
+                    cap_id: primary,
+                    watched_cap_ids: dedup_ids(&caps_only),
+                    require_approval,
+                })
             }
             "semfs_query" => {
-                let has_fs_read = active
+                let fs_reads: Vec<&CapabilityRecord> = active
                     .iter()
-                    .any(|cap| matches!(cap.scope, CapabilityScope::FsRead { .. }));
-                if !has_fs_read {
+                    .copied()
+                    .filter(|cap| matches!(cap.scope, CapabilityScope::FsRead { .. }))
+                    .collect();
+                if fs_reads.is_empty() {
                     return Err(KernelError::CapabilityDenied(format!(
                         "agent {agent_id} requires an active FsRead capability for semfs_query"
                     )));
                 }
-                active
+                let semfs_caps: Vec<&CapabilityRecord> = active
                     .iter()
-                    .find_map(|cap| match cap.scope {
-                        CapabilityScope::SemFsQuery { .. } => Some(cap.cap_id),
-                        _ => None,
-                    })
-                    .ok_or_else(|| {
-                        KernelError::CapabilityDenied(format!(
-                            "agent {agent_id} holds no active SemFsQuery capability"
-                        ))
-                    })
+                    .copied()
+                    .filter(|cap| matches!(cap.scope, CapabilityScope::SemFsQuery { .. }))
+                    .collect();
+                if semfs_caps.is_empty() {
+                    return Err(KernelError::CapabilityDenied(format!(
+                        "agent {agent_id} holds no active SemFsQuery capability"
+                    )));
+                }
+                let require_approval = fs_reads.iter().any(|c| c.require_approval)
+                    || semfs_caps.iter().any(|c| c.require_approval);
+                let primary = semfs_caps
+                    .iter()
+                    .find(|c| c.require_approval)
+                    .or_else(|| fs_reads.iter().find(|c| c.require_approval))
+                    .copied()
+                    .unwrap_or(semfs_caps[0]);
+                let mut watched_cap_ids = Vec::with_capacity(semfs_caps.len() + fs_reads.len());
+                for c in semfs_caps.into_iter().chain(fs_reads) {
+                    if !watched_cap_ids.contains(&c.cap_id) {
+                        watched_cap_ids.push(c.cap_id);
+                    }
+                }
+                Ok(ResolvedToolCap {
+                    cap_id: primary.cap_id,
+                    watched_cap_ids,
+                    require_approval,
+                })
             }
             _ => Err(KernelError::CapabilityDenied(format!(
                 "unknown tool '{tool_name}'"
@@ -1110,6 +1341,7 @@ mod tests {
             expires_at_ms,
             revoked: false,
             created_at_ms,
+            require_approval: false,
         }
     }
 
@@ -1818,5 +2050,139 @@ mod tests {
                 now,
             )
             .is_err());
+    }
+
+    #[test]
+    fn require_approval_or_merge_and_dual_cap_resolution() {
+        let agent = AgentId::new();
+        let now = 1_000;
+
+        // Goldfish readonly attenuation OR-merges require_approval when deduplicating identical scopes.
+        let mut ungated_fs = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/ws"),
+            },
+            10_000,
+            1,
+        );
+        ungated_fs.require_approval = false;
+        let mut gated_fs = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/ws"),
+            },
+            9_000,
+            2,
+        );
+        gated_fs.require_approval = true;
+        let derived =
+            attenuate_goldfish_readonly(&[ungated_fs, gated_fs.clone()], None, 20_000, now);
+        assert_eq!(derived.len(), 1);
+        assert!(derived[0].require_approval);
+        assert_eq!(derived[0].expires_at_ms, 10_000);
+        assert_eq!(derived[0].parent_cap_id, gated_fs.cap_id);
+
+        // Dual-cap OR aggregation: gated FsRead + ungated SemFsQuery -> require_approval = true
+        // and BOTH cap IDs are watched.
+        let mut table = CapabilityTable::new();
+        let tok = CancellationToken::new();
+        let mut fs_read = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/ws"),
+            },
+            10_000,
+            1,
+        );
+        fs_read.require_approval = true;
+        let semfs_q = mk_cap(
+            agent,
+            None,
+            CapabilityScope::SemFsQuery {
+                path_prefix: PathBuf::from("/tmp/ws"),
+            },
+            10_000,
+            2,
+        );
+        table.insert(fs_read.clone(), &tok);
+        table.insert(semfs_q.clone(), &tok);
+
+        let resolved = table
+            .resolve_tool_cap_with_approval(
+                agent,
+                "semfs_query",
+                &serde_json::json!({"query": "secret"}),
+                now,
+            )
+            .unwrap();
+        assert!(resolved.require_approval);
+        assert_eq!(resolved.cap_id, fs_read.cap_id);
+        assert!(resolved.watched_cap_ids.contains(&fs_read.cap_id));
+        assert!(resolved.watched_cap_ids.contains(&semfs_q.cap_id));
+
+        // Infer deterministic selection: highest max_tokens_per_turn, ties broken by
+        // require_approval = true, then cap_id asc; require_approval is OR across all active Infer caps.
+        let mut infer_high_ungated = mk_cap(
+            agent,
+            None,
+            CapabilityScope::Infer {
+                max_tokens_per_turn: 512,
+            },
+            10_000,
+            3,
+        );
+        infer_high_ungated.require_approval = false;
+        let mut infer_low_gated = mk_cap(
+            agent,
+            None,
+            CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+            },
+            10_000,
+            4,
+        );
+        infer_low_gated.require_approval = true;
+        table.insert(infer_high_ungated.clone(), &tok);
+        table.insert(infer_low_gated.clone(), &tok);
+
+        let infer_res = table.resolve_infer_cap_with_approval(agent, now).unwrap();
+        assert_eq!(infer_res.cap_id, infer_high_ungated.cap_id);
+        assert!(infer_res.require_approval);
+        assert!(infer_res
+            .watched_cap_ids
+            .contains(&infer_high_ungated.cap_id));
+        assert!(infer_res.watched_cap_ids.contains(&infer_low_gated.cap_id));
+
+        // Tie-breaker test on equal max_tokens_per_turn.
+        let mut t2 = CapabilityTable::new();
+        let mut i1 = mk_cap(
+            agent,
+            None,
+            CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+            },
+            10_000,
+            1,
+        );
+        i1.require_approval = false;
+        let mut i2 = mk_cap(
+            agent,
+            None,
+            CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+            },
+            10_000,
+            2,
+        );
+        i2.require_approval = true;
+        t2.insert(i1, &tok);
+        t2.insert(i2.clone(), &tok);
+        let tie_res = t2.resolve_infer_cap_with_approval(agent, now).unwrap();
+        assert_eq!(tie_res.cap_id, i2.cap_id);
+        assert!(tie_res.require_approval);
     }
 }

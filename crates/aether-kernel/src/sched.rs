@@ -244,6 +244,7 @@ pub struct KillCascadeResult {
 pub struct Scheduler {
     agents: HashMap<AgentId, AgentEntry>,
     children: HashMap<AgentId, Vec<AgentId>>,
+    turn_gens: HashMap<AgentId, u64>,
 }
 
 impl Scheduler {
@@ -388,6 +389,7 @@ impl Scheduler {
         let cap_root_token = CancellationToken::new();
         let turn_token = cap_root_token.child_token();
         let aid = info.agent_id;
+        self.turn_gens.insert(aid, 0);
         self.agents.insert(
             aid,
             AgentEntry {
@@ -413,6 +415,7 @@ impl Scheduler {
             cap_root_token.cancel();
         }
         let aid = info.agent_id;
+        self.turn_gens.insert(aid, 0);
         self.agents.insert(
             aid,
             AgentEntry {
@@ -422,6 +425,40 @@ impl Scheduler {
             },
         );
         cap_root_token
+    }
+
+    /// Transitions an agent from `Ready` to `Inferring`, increments its monotonic
+    /// `turn_gen`, and returns `(turn_token, turn_gen)`.
+    pub fn start_turn(
+        &mut self,
+        agent_id: AgentId,
+        now_ms: i64,
+    ) -> Result<(CancellationToken, u64), KernelError> {
+        let entry = self
+            .agents
+            .get_mut(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        let from = entry.info.state;
+        if from != AgentState::Ready {
+            return Err(KernelError::InvalidTransition {
+                from,
+                to: AgentState::Inferring,
+            });
+        }
+        entry.info.state = AgentState::Inferring;
+        entry.info.updated_at_ms = now_ms;
+        let gen = self.turn_gens.entry(agent_id).or_insert(0);
+        *gen = gen.saturating_add(1);
+        let turn_gen = *gen;
+        let token = entry.turn_token.clone();
+        Ok((token, turn_gen))
+    }
+
+    /// Returns the agent's current monotonic `turn_gen` (`None` if agent does not exist).
+    pub fn current_turn_gen(&self, agent_id: AgentId) -> Option<u64> {
+        self.agents
+            .contains_key(&agent_id)
+            .then(|| self.turn_gens.get(&agent_id).copied().unwrap_or(0))
     }
 
     /// Validates and executes a legal state transition.
@@ -870,5 +907,46 @@ mod tests {
             sched.check_spawn_eligibility(AgentRole::Elephant, parent_id, 10),
             Err(KernelError::AttenuationViolation(_))
         ));
+    }
+
+    #[test]
+    fn turn_gen_increments_on_start_turn_and_invalidates_stale_turns() {
+        let mut sched = Scheduler::new();
+        let unknown = AgentId::new();
+        assert_eq!(sched.current_turn_gen(unknown), None);
+
+        let ele = mk_agent(AgentRole::Elephant, None, 100);
+        let aid = ele.agent_id;
+        sched.insert_agent(ele, None);
+        assert_eq!(sched.current_turn_gen(aid), Some(0));
+
+        let (tok1, gen1) = sched.start_turn(aid, 1).unwrap();
+        assert_eq!(gen1, 1);
+        assert_eq!(sched.current_turn_gen(aid), Some(1));
+        assert_eq!(sched.get(aid).unwrap().state, AgentState::Inferring);
+
+        // Cannot start another turn while already Inferring.
+        assert!(matches!(
+            sched.start_turn(aid, 2),
+            Err(KernelError::InvalidTransition {
+                from: AgentState::Inferring,
+                to: AgentState::Inferring
+            })
+        ));
+
+        // Pause -> Resume -> Turn 2 produces a fresh token and strictly higher turn_gen.
+        sched.pause(aid, 3).unwrap();
+        assert!(tok1.is_cancelled());
+        sched.resume(aid, 4).unwrap();
+        let (tok2, gen2) = sched.start_turn(aid, 5).unwrap();
+        assert_eq!(gen2, 2);
+        assert_ne!(gen1, gen2);
+        assert!(!tok2.is_cancelled());
+        assert_eq!(sched.current_turn_gen(aid), Some(2));
+
+        // set_current_turn updates current_turn without resetting turn_gen.
+        sched.set_current_turn(aid, 9, 6);
+        assert_eq!(sched.get(aid).unwrap().current_turn, 9);
+        assert_eq!(sched.current_turn_gen(aid), Some(2));
     }
 }
