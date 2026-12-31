@@ -15,14 +15,92 @@ pub struct DerivedCapability {
     pub expires_at_ms: i64,
 }
 
-/// Goldfish agents may only hold read-only inspection and inference capabilities.
+/// Goldfish agents may only hold read-only inspection, network GET/HEAD, and inference capabilities.
 pub fn is_goldfish_allowed_scope(scope: &CapabilityScope) -> bool {
     matches!(
         scope,
         CapabilityScope::FsRead { .. }
             | CapabilityScope::SemFsQuery { .. }
             | CapabilityScope::Infer { .. }
+            | CapabilityScope::Net { .. }
     )
+}
+
+pub const MAX_NET_RESPONSE_BYTES: usize = 524_288;
+
+/// Validates a host entry for `CapabilityScope::Net`.
+/// Accepts only canonical `IpAddr` strings or strict RFC 1123 ASCII hostnames
+/// (no wildcards, trailing dots, brackets, or non-canonical numeric/octal/hex IPv4 aliases).
+pub fn validate_net_host(host: &str) -> Result<(), KernelError> {
+    if host.is_empty() {
+        return Err(KernelError::InvalidInput(
+            "Net.allowed_hosts entry cannot be empty".to_string(),
+        ));
+    }
+    if host.len() > 253 {
+        return Err(KernelError::InvalidInput(format!(
+            "Net.allowed_hosts entry exceeds 253 characters: {host}"
+        )));
+    }
+    if host.contains('*') || host.contains('[') || host.contains(']') || host.contains('/') {
+        return Err(KernelError::InvalidInput(format!(
+            "Net.allowed_hosts entry contains forbidden character: {host}"
+        )));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if host != ip.to_string() {
+            return Err(KernelError::InvalidInput(format!(
+                "Net.allowed_hosts IP address must be in canonical form ({ip}): {host}"
+            )));
+        }
+        return Ok(());
+    }
+    if host.contains(':') {
+        return Err(KernelError::InvalidInput(format!(
+            "Net.allowed_hosts entry is not a valid IPv6 address or hostname: {host}"
+        )));
+    }
+    if host.starts_with('.') || host.ends_with('.') {
+        return Err(KernelError::InvalidInput(format!(
+            "Net.allowed_hosts hostname must not have leading or trailing dot: {host}"
+        )));
+    }
+
+    let labels: Vec<&str> = host.split('.').collect();
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err(KernelError::InvalidInput(format!(
+                "Net.allowed_hosts hostname has invalid label length: {host}"
+            )));
+        }
+        let bytes = label.as_bytes();
+        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+            return Err(KernelError::InvalidInput(format!(
+                "Net.allowed_hosts hostname label must start and end with ASCII alphanumeric: {host}"
+            )));
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return Err(KernelError::InvalidInput(format!(
+                "Net.allowed_hosts hostname contains non-RFC-1123 character: {host}"
+            )));
+        }
+    }
+
+    // Reject non-canonical decimal, octal, hex, or shorthand IPv4 aliases (e.g. 2130706433, 0177.0.0.1, 0x7f000001, 127.1).
+    let last = labels[labels.len() - 1];
+    let last_is_numeric = last.bytes().all(|b| b.is_ascii_digit());
+    let last_is_hex = (last.starts_with("0x") || last.starts_with("0X"))
+        && last.len() > 2
+        && last.as_bytes()[2..].iter().all(|b| b.is_ascii_hexdigit());
+    if last_is_numeric || last_is_hex {
+        return Err(KernelError::InvalidInput(format!(
+            "Net.allowed_hosts rejects non-canonical numeric/octal/hex IPv4 alias: {host}"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates capability TTL seconds against `1..=MAX_TTL_SECS`.
@@ -83,7 +161,10 @@ pub fn scope_dir_paths(scope: &CapabilityScope) -> Vec<&Path> {
             paths
         }
         CapabilityScope::SemFsQuery { path_prefix } => vec![path_prefix.as_path()],
-        CapabilityScope::Infer { .. } => vec![],
+        CapabilityScope::SemFsWrite { root } => vec![root.as_path()],
+        CapabilityScope::Infer { .. }
+        | CapabilityScope::Net { .. }
+        | CapabilityScope::Delegate { .. } => vec![],
     }
 }
 
@@ -94,6 +175,67 @@ pub fn validate_scope_structure(scope: &CapabilityScope) -> Result<(), KernelErr
         CapabilityScope::FsWrite { root } => validate_abs_path(root, "FsWrite.root"),
         CapabilityScope::SemFsQuery { path_prefix } => {
             validate_abs_path(path_prefix, "SemFsQuery.path_prefix")
+        }
+        CapabilityScope::SemFsWrite { root } => validate_abs_path(root, "SemFsWrite.root"),
+        CapabilityScope::Net {
+            allowed_hosts,
+            allowed_ports,
+            max_response_bytes,
+            ..
+        } => {
+            if allowed_hosts.is_empty() {
+                return Err(KernelError::InvalidInput(
+                    "Net.allowed_hosts must not be empty".to_string(),
+                ));
+            }
+            for host in allowed_hosts {
+                validate_net_host(host)?;
+            }
+            if allowed_ports.is_empty() {
+                return Err(KernelError::InvalidInput(
+                    "Net.allowed_ports must not be empty".to_string(),
+                ));
+            }
+            for port in allowed_ports {
+                if *port == 0 {
+                    return Err(KernelError::InvalidInput(
+                        "Net.allowed_ports entries must be greater than 0".to_string(),
+                    ));
+                }
+            }
+            if *max_response_bytes == 0 || *max_response_bytes > MAX_NET_RESPONSE_BYTES {
+                return Err(KernelError::InvalidInput(format!(
+                    "Net.max_response_bytes must be within 1..={MAX_NET_RESPONSE_BYTES}, got {max_response_bytes}"
+                )));
+            }
+            Ok(())
+        }
+        CapabilityScope::Delegate {
+            max_children,
+            max_child_budget,
+            allow_roles,
+        } => {
+            if *max_children == 0 {
+                return Err(KernelError::InvalidInput(
+                    "Delegate.max_children must be greater than 0".to_string(),
+                ));
+            }
+            if *max_child_budget == 0 {
+                return Err(KernelError::InvalidInput(
+                    "Delegate.max_child_budget must be greater than 0".to_string(),
+                ));
+            }
+            if allow_roles.is_empty()
+                || allow_roles
+                    .iter()
+                    .any(|r| *r != aether_proto::AgentRole::Goldfish)
+            {
+                return Err(KernelError::InvalidInput(
+                    "Delegate.allow_roles must be non-empty and contain only Goldfish in v1.0"
+                        .to_string(),
+                ));
+            }
+            Ok(())
         }
         CapabilityScope::Infer {
             max_tokens_per_turn,
@@ -176,6 +318,41 @@ pub fn scope_is_subset(child: &CapabilityScope, parent: &CapabilityScope) -> boo
             CapabilityScope::SemFsQuery { path_prefix: c },
             CapabilityScope::SemFsQuery { path_prefix: p },
         ) => c.starts_with(p),
+        (CapabilityScope::SemFsWrite { root: c }, CapabilityScope::SemFsWrite { root: p }) => {
+            c.starts_with(p)
+        }
+        (
+            CapabilityScope::Net {
+                allowed_hosts: ch,
+                allowed_ports: cp,
+                allow_http: chttp,
+                max_response_bytes: cmax,
+            },
+            CapabilityScope::Net {
+                allowed_hosts: ph,
+                allowed_ports: pp,
+                allow_http: phttp,
+                max_response_bytes: pmax,
+            },
+        ) => {
+            ch.iter()
+                .all(|h| ph.iter().any(|p| h.eq_ignore_ascii_case(p)))
+                && cp.iter().all(|port| pp.contains(port))
+                && (!*chttp || *phttp)
+                && cmax <= pmax
+        }
+        (
+            CapabilityScope::Delegate {
+                max_children: cc,
+                max_child_budget: cb,
+                allow_roles: cr,
+            },
+            CapabilityScope::Delegate {
+                max_children: pc,
+                max_child_budget: pb,
+                allow_roles: pr,
+            },
+        ) => cc <= pc && cb <= pb && cr.iter().all(|r| pr.contains(r)),
         (
             CapabilityScope::Infer {
                 max_tokens_per_turn: c,
@@ -197,6 +374,7 @@ pub fn scope_matches_path_bounds(scope: &CapabilityScope, path_bounds: &[PathBuf
         CapabilityScope::SemFsQuery { path_prefix } => {
             path_bounds.iter().any(|b| path_prefix.starts_with(b))
         }
+        CapabilityScope::SemFsWrite { root } => path_bounds.iter().any(|b| root.starts_with(b)),
         CapabilityScope::Exec {
             workdir,
             ro_binds,
@@ -211,7 +389,9 @@ pub fn scope_matches_path_bounds(scope: &CapabilityScope, path_bounds: &[PathBuf
                     .iter()
                     .all(|p| path_bounds.iter().any(|b| p.starts_with(b)))
         }
-        CapabilityScope::Infer { .. } => true,
+        CapabilityScope::Infer { .. }
+        | CapabilityScope::Net { .. }
+        | CapabilityScope::Delegate { .. } => true,
     }
 }
 
@@ -527,7 +707,19 @@ impl CapabilityTable {
                     KernelError::CapabilityDenied("exec tool call missing 'bin' string".to_string())
                 })?;
                 let bin_path = Path::new(bin_str);
-                let workdir_arg = args.get("workdir").and_then(|v| v.as_str()).map(Path::new);
+                let workdir_arg = match args.get("workdir") {
+                    Some(serde_json::Value::Null) | None => None,
+                    Some(v) => {
+                        let w_str = v.as_str().ok_or_else(|| {
+                            KernelError::InvalidInput(
+                                "exec.workdir must be a string path".to_string(),
+                            )
+                        })?;
+                        let w_path = Path::new(w_str);
+                        validate_abs_path(w_path, "exec.workdir")?;
+                        Some(w_path)
+                    }
+                };
 
                 active
                     .iter()
@@ -550,6 +742,137 @@ impl CapabilityTable {
                     .ok_or_else(|| {
                         KernelError::CapabilityDenied(format!(
                             "no active Exec capability allows bin '{bin_str}'"
+                        ))
+                    })
+            }
+            "http_fetch" => {
+                let scheme = args
+                    .get("_scheme")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(
+                            "http_fetch tool call missing pre-normalized '_scheme'".to_string(),
+                        )
+                    })?;
+                if scheme != "http" && scheme != "https" {
+                    return Err(KernelError::CapabilityDenied(format!(
+                        "http_fetch unsupported scheme '{scheme}'"
+                    )));
+                }
+                let host = args.get("_host").and_then(|v| v.as_str()).ok_or_else(|| {
+                    KernelError::CapabilityDenied(
+                        "http_fetch tool call missing pre-normalized '_host'".to_string(),
+                    )
+                })?;
+                if host.is_empty() {
+                    return Err(KernelError::CapabilityDenied(
+                        "http_fetch '_host' cannot be empty".to_string(),
+                    ));
+                }
+                let port = args
+                    .get("_port")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|p| u16::try_from(p).ok())
+                    .filter(|p| *p > 0)
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(
+                            "http_fetch tool call missing valid pre-normalized '_port'".to_string(),
+                        )
+                    })?;
+
+                active
+                    .iter()
+                    .find_map(|cap| match &cap.scope {
+                        CapabilityScope::Net {
+                            allowed_hosts,
+                            allowed_ports,
+                            allow_http,
+                            ..
+                        } => {
+                            let scheme_ok = scheme == "https" || (scheme == "http" && *allow_http);
+                            let port_ok = allowed_ports.contains(&port);
+                            let host_ok =
+                                allowed_hosts.iter().any(|h| h.eq_ignore_ascii_case(host));
+                            if scheme_ok && port_ok && host_ok {
+                                Some(cap.cap_id)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(format!(
+                            "no active Net capability allows {scheme}://{host}:{port}"
+                        ))
+                    })
+            }
+            "semfs_index" => {
+                let root_str = args
+                    .get("root_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(
+                            "semfs_index tool call missing 'root_path' string".to_string(),
+                        )
+                    })?;
+                let target = Path::new(root_str);
+                validate_abs_path(target, "semfs_index.root_path")?;
+
+                let has_fs_read = active.iter().any(|cap| match &cap.scope {
+                    CapabilityScope::FsRead { root } => target.starts_with(root),
+                    _ => false,
+                });
+                if !has_fs_read {
+                    return Err(KernelError::CapabilityDenied(format!(
+                        "agent {agent_id} requires an active FsRead capability covering {root_str} for semfs_index"
+                    )));
+                }
+                active
+                    .iter()
+                    .filter_map(|cap| match &cap.scope {
+                        CapabilityScope::SemFsWrite { root } if target.starts_with(root) => {
+                            Some((cap.cap_id, root.components().count()))
+                        }
+                        _ => None,
+                    })
+                    .max_by_key(|(_, depth)| *depth)
+                    .map(|(id, _)| id)
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(format!(
+                            "agent {agent_id} requires an active SemFsWrite capability covering {root_str} for semfs_index"
+                        ))
+                    })
+            }
+            "delegate_goldfish" => {
+                let budget = args
+                    .get("token_budget")
+                    .and_then(|v| v.as_u64())
+                    .filter(|b| *b >= 1)
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(
+                            "delegate_goldfish tool call requires 'token_budget' >= 1".to_string(),
+                        )
+                    })?;
+                active
+                    .iter()
+                    .filter_map(|cap| match &cap.scope {
+                        CapabilityScope::Delegate {
+                            max_child_budget,
+                            allow_roles,
+                            ..
+                        } if allow_roles.contains(&aether_proto::AgentRole::Goldfish)
+                            && budget <= *max_child_budget =>
+                        {
+                            Some((cap.cap_id, *max_child_budget))
+                        }
+                        _ => None,
+                    })
+                    .min_by_key(|(_, max_b)| *max_b)
+                    .map(|(id, _)| id)
+                    .ok_or_else(|| {
+                        KernelError::CapabilityDenied(format!(
+                            "no active Delegate capability allows Goldfish with token_budget={budget}"
                         ))
                     })
             }
@@ -939,6 +1262,303 @@ mod tests {
                 "semfs_query",
                 &serde_json::json!({"query": "x"}),
                 now
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn v1_scopes_validation_subset_and_goldfish_rules() {
+        // Host validation
+        assert!(validate_net_host("api.example.com").is_ok());
+        assert!(validate_net_host("1.1.1.1").is_ok());
+        assert!(validate_net_host("2001:db8::1").is_ok());
+        assert!(validate_net_host("*.example.com").is_err());
+        assert!(validate_net_host("example.com.").is_err());
+        assert!(validate_net_host("2130706433").is_err());
+        assert!(validate_net_host("0177.0.0.1").is_err());
+        assert!(validate_net_host("0x7f000001").is_err());
+        assert!(validate_net_host("127.1").is_err());
+        assert!(validate_net_host("[::1]").is_err());
+        assert!(validate_net_host("2001:0db8::1").is_err());
+
+        let net_parent = CapabilityScope::Net {
+            allowed_hosts: vec!["api.example.com".into(), "docs.example.com".into()],
+            allowed_ports: vec![80, 443],
+            allow_http: true,
+            max_response_bytes: 100_000,
+        };
+        assert!(validate_scope_structure(&net_parent).is_ok());
+        assert!(is_goldfish_allowed_scope(&net_parent));
+
+        let net_child_ok = CapabilityScope::Net {
+            allowed_hosts: vec!["API.example.com".into()],
+            allowed_ports: vec![443],
+            allow_http: false,
+            max_response_bytes: 65_536,
+        };
+        assert!(scope_is_subset(&net_child_ok, &net_parent));
+        assert!(!scope_is_subset(&net_parent, &net_child_ok));
+
+        assert!(validate_scope_structure(&CapabilityScope::Net {
+            allowed_hosts: vec!["example.com".into()],
+            allowed_ports: vec![443],
+            allow_http: false,
+            max_response_bytes: MAX_NET_RESPONSE_BYTES + 1,
+        })
+        .is_err());
+
+        // SemFsWrite is Elephant-only and validates absolute path
+        let semfs_w = CapabilityScope::SemFsWrite {
+            root: PathBuf::from("/tmp/ws"),
+        };
+        assert!(validate_scope_structure(&semfs_w).is_ok());
+        assert!(!is_goldfish_allowed_scope(&semfs_w));
+        assert!(scope_is_subset(
+            &CapabilityScope::SemFsWrite {
+                root: PathBuf::from("/tmp/ws/sub")
+            },
+            &semfs_w
+        ));
+        assert!(!scope_is_subset(
+            &CapabilityScope::SemFsWrite {
+                root: PathBuf::from("/tmp/ws2")
+            },
+            &semfs_w
+        ));
+        assert!(scope_matches_path_bounds(
+            &semfs_w,
+            &[PathBuf::from("/tmp")]
+        ));
+        assert!(!scope_matches_path_bounds(
+            &semfs_w,
+            &[PathBuf::from("/var")]
+        ));
+
+        // Delegate is Elephant-only and Goldfish-only allow_roles in v1.0
+        let del_parent = CapabilityScope::Delegate {
+            max_children: 3,
+            max_child_budget: 200,
+            allow_roles: vec![aether_proto::AgentRole::Goldfish],
+        };
+        assert!(validate_scope_structure(&del_parent).is_ok());
+        assert!(!is_goldfish_allowed_scope(&del_parent));
+        assert!(validate_scope_structure(&CapabilityScope::Delegate {
+            max_children: 1,
+            max_child_budget: 100,
+            allow_roles: vec![aether_proto::AgentRole::Elephant],
+        })
+        .is_err());
+        assert!(scope_is_subset(
+            &CapabilityScope::Delegate {
+                max_children: 2,
+                max_child_budget: 150,
+                allow_roles: vec![aether_proto::AgentRole::Goldfish],
+            },
+            &del_parent
+        ));
+        assert!(!scope_is_subset(
+            &CapabilityScope::Delegate {
+                max_children: 4,
+                max_child_budget: 150,
+                allow_roles: vec![aether_proto::AgentRole::Goldfish],
+            },
+            &del_parent
+        ));
+
+        // Goldfish readonly attenuation preserves Net caps
+        let ele = AgentId::new();
+        let net_cap = mk_cap(ele, None, net_parent.clone(), 10_000, 1);
+        let sw_cap = mk_cap(ele, None, semfs_w, 10_000, 2);
+        let del_cap = mk_cap(ele, None, del_parent, 10_000, 3);
+        let derived = attenuate_goldfish_readonly(&[net_cap, sw_cap, del_cap], None, 5_000, 1_000);
+        assert_eq!(derived.len(), 1);
+        assert_eq!(derived[0].scope, net_parent);
+        assert_eq!(derived[0].expires_at_ms, 6_000);
+    }
+
+    #[test]
+    fn resolve_tool_cap_v1_and_n7_workdir() {
+        let mut table = CapabilityTable::new();
+        let agent = AgentId::new();
+        let tok = CancellationToken::new();
+        let now = 1_000;
+
+        let exec = mk_cap(
+            agent,
+            None,
+            CapabilityScope::Exec {
+                allowed_bins: vec![PathBuf::from("/usr/bin/echo")],
+                workdir: PathBuf::from("/tmp/ws"),
+                ro_binds: vec![PathBuf::from("/tmp/ws")],
+                rw_binds: vec![],
+            },
+            5_000,
+            1,
+        );
+        let net = mk_cap(
+            agent,
+            None,
+            CapabilityScope::Net {
+                allowed_hosts: vec!["api.example.com".into()],
+                allowed_ports: vec![443],
+                allow_http: false,
+                max_response_bytes: 4096,
+            },
+            5_000,
+            2,
+        );
+        let fs_read = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/ws"),
+            },
+            5_000,
+            3,
+        );
+        let semfs_write = mk_cap(
+            agent,
+            None,
+            CapabilityScope::SemFsWrite {
+                root: PathBuf::from("/tmp/ws/docs"),
+            },
+            5_000,
+            4,
+        );
+        let delegate = mk_cap(
+            agent,
+            None,
+            CapabilityScope::Delegate {
+                max_children: 2,
+                max_child_budget: 200,
+                allow_roles: vec![aether_proto::AgentRole::Goldfish],
+            },
+            5_000,
+            5,
+        );
+
+        for c in [&exec, &net, &fs_read, &semfs_write, &delegate] {
+            table.insert(c.clone(), &tok);
+        }
+
+        // N7: exec workdir validated with validate_abs_path
+        assert!(matches!(
+            table.resolve_tool_cap(
+                agent,
+                "exec",
+                &serde_json::json!({"bin": "/usr/bin/echo", "workdir": "/tmp/ws/../etc"}),
+                now,
+            ),
+            Err(KernelError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            table.resolve_tool_cap(
+                agent,
+                "exec",
+                &serde_json::json!({"bin": "/usr/bin/echo", "workdir": "relative/dir"}),
+                now,
+            ),
+            Err(KernelError::InvalidInput(_))
+        ));
+        assert_eq!(
+            table
+                .resolve_tool_cap(
+                    agent,
+                    "exec",
+                    &serde_json::json!({"bin": "/usr/bin/echo", "workdir": "/tmp/ws/sub"}),
+                    now,
+                )
+                .unwrap(),
+            exec.cap_id
+        );
+
+        // http_fetch pre-normalized args
+        assert_eq!(
+            table
+                .resolve_tool_cap(
+                    agent,
+                    "http_fetch",
+                    &serde_json::json!({"_scheme": "https", "_host": "api.example.com", "_port": 443}),
+                    now,
+                )
+                .unwrap(),
+            net.cap_id
+        );
+        assert!(table
+            .resolve_tool_cap(
+                agent,
+                "http_fetch",
+                &serde_json::json!({"_scheme": "http", "_host": "api.example.com", "_port": 443}),
+                now,
+            )
+            .is_err());
+        assert!(table
+            .resolve_tool_cap(
+                agent,
+                "http_fetch",
+                &serde_json::json!({"_scheme": "https", "_host": "evil.com", "_port": 443}),
+                now,
+            )
+            .is_err());
+
+        // semfs_index requires both FsRead and SemFsWrite covering root_path
+        assert_eq!(
+            table
+                .resolve_tool_cap(
+                    agent,
+                    "semfs_index",
+                    &serde_json::json!({"root_path": "/tmp/ws/docs/sub"}),
+                    now,
+                )
+                .unwrap(),
+            semfs_write.cap_id
+        );
+        assert!(table
+            .resolve_tool_cap(
+                agent,
+                "semfs_index",
+                &serde_json::json!({"root_path": "/tmp/ws/other"}),
+                now,
+            )
+            .is_err());
+
+        // delegate_goldfish checks token_budget
+        assert_eq!(
+            table
+                .resolve_tool_cap(
+                    agent,
+                    "delegate_goldfish",
+                    &serde_json::json!({"token_budget": 100}),
+                    now,
+                )
+                .unwrap(),
+            delegate.cap_id
+        );
+        assert!(table
+            .resolve_tool_cap(
+                agent,
+                "delegate_goldfish",
+                &serde_json::json!({"token_budget": 201}),
+                now,
+            )
+            .is_err());
+        assert!(table
+            .resolve_tool_cap(
+                agent,
+                "delegate_goldfish",
+                &serde_json::json!({"token_budget": 0}),
+                now,
+            )
+            .is_err());
+
+        // Revoking FsRead blocks semfs_index
+        table.revoke_cascade(fs_read.cap_id).unwrap();
+        assert!(table
+            .resolve_tool_cap(
+                agent,
+                "semfs_index",
+                &serde_json::json!({"root_path": "/tmp/ws/docs"}),
+                now,
             )
             .is_err());
     }

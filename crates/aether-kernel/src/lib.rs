@@ -18,9 +18,11 @@ use ipc::KernelEventBus;
 use sched::Scheduler;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use thiserror::Error;
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use vcm::{ContextSwapStore, HistoryPageOptions, VcmManager, VcmPage};
+use vcm::{ContextSwapStore, HistoryPageOptions, PreparedVcmAppend, VcmManager, VcmPage};
 
 #[derive(Debug, Error)]
 pub enum KernelError {
@@ -291,7 +293,7 @@ impl Kernel {
                     for scope in params.initial_scopes {
                         if !is_goldfish_allowed_scope(&scope) {
                             return Err(KernelError::AttenuationViolation(
-                                "Goldfish agents may only hold FsRead, SemFsQuery, or Infer capabilities"
+                                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, or Net capabilities"
                                     .to_string(),
                             ));
                         }
@@ -408,7 +410,7 @@ impl Kernel {
         self.validate_scope(&scope)?;
         if agent.role == AgentRole::Goldfish && !is_goldfish_allowed_scope(&scope) {
             return Err(KernelError::AttenuationViolation(
-                "Goldfish agents may only hold FsRead, SemFsQuery, or Infer capabilities"
+                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, or Net capabilities"
                     .to_string(),
             ));
         }
@@ -447,7 +449,7 @@ impl Kernel {
         self.validate_scope(&scope)?;
         if target.role == AgentRole::Goldfish && !is_goldfish_allowed_scope(&scope) {
             return Err(KernelError::AttenuationViolation(
-                "Goldfish agents may only hold FsRead, SemFsQuery, or Infer capabilities"
+                "Goldfish agents may only hold FsRead, SemFsQuery, Infer, or Net capabilities"
                     .to_string(),
             ));
         }
@@ -690,6 +692,10 @@ impl Kernel {
         self.sched.get(agent_id).cloned()
     }
 
+    pub fn active_children_count(&self, parent_id: AgentId) -> u32 {
+        self.sched.active_children_count(parent_id)
+    }
+
     pub fn list_caps(&self, agent_id: Option<AgentId>) -> Vec<CapabilityRecord> {
         match agent_id {
             Some(aid) => self.cap.list_for_agent(aid),
@@ -721,6 +727,43 @@ impl Kernel {
 
     pub fn inspect_vcm(&self, agent_id: AgentId) -> Result<VcmInspectInfo, KernelError> {
         self.vcm.inspect(agent_id)
+    }
+
+    pub fn prepare_append_history(
+        &self,
+        agent_id: AgentId,
+        role: MessageRole,
+        content: String,
+        opts: HistoryPageOptions,
+        now_ms: i64,
+    ) -> Result<PreparedVcmAppend, KernelError> {
+        self.vcm
+            .prepare_append_history(agent_id, role, content, opts, now_ms)
+    }
+
+    pub fn commit_append_history(
+        &mut self,
+        prepared: PreparedVcmAppend,
+    ) -> Result<(), KernelError> {
+        self.vcm.commit_append_history(prepared)
+    }
+
+    pub fn record_token_calibration(
+        &mut self,
+        agent_id: AgentId,
+        prompt_chars: usize,
+        actual_prompt_tokens: u32,
+    ) -> Result<u32, KernelError> {
+        self.vcm
+            .record_token_calibration(agent_id, prompt_chars, actual_prompt_tokens)
+    }
+
+    pub fn estimate_agent_message_tokens(
+        &self,
+        agent_id: AgentId,
+        messages: &[InferenceMessage],
+    ) -> Result<u32, KernelError> {
+        self.vcm.estimate_agent_message_tokens(agent_id, messages)
     }
 
     pub fn append_history(
@@ -800,6 +843,10 @@ impl Kernel {
 
     pub fn events_after(&self, after_seq: u64, limit: usize) -> (Vec<KernelEvent>, Option<u64>) {
         self.ipc.events_after(after_seq, limit)
+    }
+
+    pub fn event_notify(&self) -> Arc<Notify> {
+        self.ipc.notify_handle()
     }
 
     pub fn record_event(

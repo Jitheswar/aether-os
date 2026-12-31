@@ -58,6 +58,9 @@ pub struct InferenceResponse {
 
 pub trait InferenceProvider: Send + Sync {
     fn name(&self) -> &'static str;
+    fn is_circuit_open(&self) -> bool {
+        false
+    }
     fn complete<'a>(
         &'a self,
         req: InferenceRequest,
@@ -155,6 +158,10 @@ impl CassetteProvider {
 impl InferenceProvider for CassetteProvider {
     fn name(&self) -> &'static str {
         "cassette"
+    }
+
+    fn is_circuit_open(&self) -> bool {
+        self.inner.is_circuit_open()
     }
 
     fn complete<'a>(

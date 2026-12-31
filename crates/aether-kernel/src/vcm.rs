@@ -13,25 +13,51 @@ pub const PRIORITY_FAULTED_IN: u8 = 90;
 pub const PRIORITY_TOOL: u8 = 80;
 pub const PRIORITY_SEMFS_RECALL: u8 = 50;
 
+pub const DEFAULT_CHARS_PER_TOKEN_MILLI: u32 = 4000;
+pub const MIN_CHARS_PER_TOKEN_MILLI: u32 = 1000;
+pub const MAX_CHARS_PER_TOKEN_MILLI: u32 = 8000;
+pub const MIN_CALIBRATION_PROMPT_CHARS: usize = 200;
+
 const TRUNCATE_SUFFIX: &str = "\n... [truncated]";
 const PREVIEW_CHARS: usize = 120;
 
+/// Token estimator using an agent's chars-per-token ratio scaled by 1000.
+pub fn estimate_tokens_with_milli(text: &str, chars_per_token_milli: u32) -> u32 {
+    let chars = text.chars().count() as u64;
+    if chars == 0 {
+        return 0;
+    }
+    let milli =
+        chars_per_token_milli.clamp(MIN_CHARS_PER_TOKEN_MILLI, MAX_CHARS_PER_TOKEN_MILLI) as u64;
+    chars.saturating_mul(1000).div_ceil(milli) as u32
+}
+
 /// Deterministic offline token estimator: `ceil(chars / 4)`.
 pub fn estimate_tokens(text: &str) -> u32 {
-    (text.chars().count() as u64).div_ceil(4) as u32
+    estimate_tokens_with_milli(text, DEFAULT_CHARS_PER_TOKEN_MILLI)
 }
 
 /// Estimates token count for a page including any serialized assistant `tool_calls`.
-pub fn estimate_page_tokens(content: &str, tool_calls: Option<&[ToolCallRequest]>) -> u32 {
-    let mut total = estimate_tokens(content);
+pub fn estimate_page_tokens_with_milli(
+    content: &str,
+    tool_calls: Option<&[ToolCallRequest]>,
+    chars_per_token_milli: u32,
+) -> u32 {
+    let mut total = estimate_tokens_with_milli(content, chars_per_token_milli);
     if let Some(calls) = tool_calls {
         if !calls.is_empty() {
             if let Ok(json) = serde_json::to_string(calls) {
-                total = total.saturating_add(estimate_tokens(&json));
+                total =
+                    total.saturating_add(estimate_tokens_with_milli(&json, chars_per_token_milli));
             }
         }
     }
     total
+}
+
+/// Estimates token count for a page using the default `4.0` chars/token ratio.
+pub fn estimate_page_tokens(content: &str, tool_calls: Option<&[ToolCallRequest]>) -> u32 {
+    estimate_page_tokens_with_milli(content, tool_calls, DEFAULT_CHARS_PER_TOKEN_MILLI)
 }
 
 /// Effective context budget after reserving 12% safety headroom.
@@ -50,12 +76,18 @@ pub fn default_priority_for_role(role: MessageRole) -> u8 {
 }
 
 /// Deterministically truncates text at a char boundary so it stays within `max_tokens`
-/// (appending `"\n... [truncated]"` when truncated).
-pub fn truncate_to_tokens(text: &str, max_tokens: u32) -> String {
-    if estimate_tokens(text) <= max_tokens {
+/// under `chars_per_token_milli` (appending `"\n... [truncated]"` when truncated).
+pub fn truncate_to_tokens_with_milli(
+    text: &str,
+    max_tokens: u32,
+    chars_per_token_milli: u32,
+) -> String {
+    if estimate_tokens_with_milli(text, chars_per_token_milli) <= max_tokens {
         return text.to_string();
     }
-    let max_chars = (max_tokens as usize).saturating_mul(4);
+    let milli =
+        chars_per_token_milli.clamp(MIN_CHARS_PER_TOKEN_MILLI, MAX_CHARS_PER_TOKEN_MILLI) as u64;
+    let max_chars = ((max_tokens as u64).saturating_mul(milli) / 1000) as usize;
     let suffix_chars = TRUNCATE_SUFFIX.chars().count();
     if max_chars <= suffix_chars {
         return TRUNCATE_SUFFIX.chars().take(max_chars).collect();
@@ -64,6 +96,11 @@ pub fn truncate_to_tokens(text: &str, max_tokens: u32) -> String {
     let mut out: String = text.chars().take(keep).collect();
     out.push_str(TRUNCATE_SUFFIX);
     out
+}
+
+/// Deterministically truncates text at a char boundary using the default `4.0` chars/token ratio.
+pub fn truncate_to_tokens(text: &str, max_tokens: u32) -> String {
+    truncate_to_tokens_with_milli(text, max_tokens, DEFAULT_CHARS_PER_TOKEN_MILLI)
 }
 
 /// A single Virtual Context Memory page.
@@ -245,12 +282,25 @@ pub struct HistoryPageOptions {
     pub priority: Option<u8>,
 }
 
+/// Prepared two-phase VCM append (N8) computed on a cloned `AgentVcm` so DB persistence
+/// can fail without mutating in-memory Zone 1 state.
+#[derive(Debug, Clone)]
+pub struct PreparedVcmAppend {
+    pub agent_id: AgentId,
+    pub expected_next_seq: u64,
+    updated_vcm: AgentVcm,
+    pub page: VcmPage,
+    pub evicted: Vec<VcmPage>,
+}
+
+#[derive(Debug, Clone)]
 struct AgentVcm {
     max_context_tokens: u32,
     effective_limit: u32,
     current_turn: u64,
     next_seq: u64,
     next_zone2_seq: u64,
+    chars_per_token_milli: u32,
     zone0: Option<VcmPage>,
     zone1: Vec<VcmPage>,
     zone2: Vec<VcmPage>,
@@ -400,6 +450,7 @@ impl VcmManager {
                 current_turn: 0,
                 next_seq: 1,
                 next_zone2_seq: 1,
+                chars_per_token_milli: DEFAULT_CHARS_PER_TOKEN_MILLI,
                 zone0: Some(zone0),
                 zone1: Vec::new(),
                 zone2: Vec::new(),
@@ -408,31 +459,34 @@ impl VcmManager {
         );
     }
 
-    /// Appends a page to Zone 1 (`AppendOnlyHistory`), evicting lowest `(priority, seq)`
-    /// pages (and entire tool groups atomically) if Zone 0 + Zone 1 would exceed `effective_limit`.
-    /// Returns `(appended_page, newly_evicted_pages)`.
-    pub fn append_history(
-        &mut self,
+    /// Two-phase Zone 1 append (N8): clones that agent's `AgentVcm`, runs eviction/append on
+    /// the clone, and returns `PreparedVcmAppend` without mutating `VcmManager`.
+    pub fn prepare_append_history(
+        &self,
         agent_id: AgentId,
         role: MessageRole,
         mut content: String,
         opts: HistoryPageOptions,
         now_ms: i64,
-    ) -> Result<(VcmPage, Vec<VcmPage>), KernelError> {
-        let state = self
+    ) -> Result<PreparedVcmAppend, KernelError> {
+        let mut state = self
             .agents
-            .get_mut(&agent_id)
-            .ok_or(KernelError::AgentNotFound(agent_id))?;
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?
+            .clone();
+        let expected_next_seq = state.next_seq;
+        let milli = state.chars_per_token_milli;
 
         let z0_tokens = state.zone0_tokens();
         let avail_for_zone1 = state.effective_limit.saturating_sub(z0_tokens);
 
         if role == MessageRole::Tool {
             let max_tool_tokens = avail_for_zone1 / 2;
-            content = truncate_to_tokens(&content, max_tool_tokens);
+            content = truncate_to_tokens_with_milli(&content, max_tool_tokens, milli);
         }
 
-        let token_count = estimate_page_tokens(&content, opts.tool_calls.as_deref());
+        let token_count =
+            estimate_page_tokens_with_milli(&content, opts.tool_calls.as_deref(), milli);
         let protected_tokens: u32 = match opts.tool_group_id {
             Some(gid) => state
                 .zone1
@@ -449,7 +503,7 @@ impl VcmManager {
             });
         }
 
-        let mut newly_evicted = Vec::new();
+        let mut evicted = Vec::new();
         while z0_tokens
             .saturating_add(state.zone1_tokens())
             .saturating_add(token_count)
@@ -459,7 +513,7 @@ impl VcmManager {
             if batch.is_empty() {
                 break;
             }
-            newly_evicted.extend(batch);
+            evicted.extend(batch);
         }
 
         let page = VcmPage {
@@ -483,10 +537,54 @@ impl VcmManager {
         state.next_seq = state.next_seq.saturating_add(1);
         state.zone1.push(page.clone());
 
-        Ok((page, newly_evicted))
+        Ok(PreparedVcmAppend {
+            agent_id,
+            expected_next_seq,
+            updated_vcm: state,
+            page,
+            evicted,
+        })
     }
 
-    /// Convenience helper appending to Zone 1 and immediately persisting changes to `swap`.
+    /// Commits a previously prepared append after verifying `expected_next_seq` still matches.
+    pub fn commit_append_history(
+        &mut self,
+        prepared: PreparedVcmAppend,
+    ) -> Result<(), KernelError> {
+        let state = self
+            .agents
+            .get_mut(&prepared.agent_id)
+            .ok_or(KernelError::AgentNotFound(prepared.agent_id))?;
+        if state.next_seq != prepared.expected_next_seq {
+            return Err(KernelError::InvalidInput(format!(
+                "VCM sequence conflict for agent {}: expected {}, found {}",
+                prepared.agent_id, prepared.expected_next_seq, state.next_seq
+            )));
+        }
+        *state = prepared.updated_vcm;
+        Ok(())
+    }
+
+    /// Appends a page to Zone 1 (`AppendOnlyHistory`), evicting lowest `(priority, seq)`
+    /// pages (and entire tool groups atomically) if Zone 0 + Zone 1 would exceed `effective_limit`.
+    /// Returns `(appended_page, newly_evicted_pages)`.
+    pub fn append_history(
+        &mut self,
+        agent_id: AgentId,
+        role: MessageRole,
+        content: String,
+        opts: HistoryPageOptions,
+        now_ms: i64,
+    ) -> Result<(VcmPage, Vec<VcmPage>), KernelError> {
+        let prepared = self.prepare_append_history(agent_id, role, content, opts, now_ms)?;
+        let page = prepared.page.clone();
+        let evicted = prepared.evicted.clone();
+        self.commit_append_history(prepared)?;
+        Ok((page, evicted))
+    }
+
+    /// Convenience helper appending to Zone 1 and immediately persisting changes to `swap`
+    /// before committing in-memory state (N8).
     pub fn append_history_with_store(
         &mut self,
         agent_id: AgentId,
@@ -496,12 +594,15 @@ impl VcmManager {
         swap: &dyn ContextSwapStore,
         now_ms: i64,
     ) -> Result<(VcmPage, Vec<VcmPage>), KernelError> {
-        let (appended, evicted) = self.append_history(agent_id, role, content, opts, now_ms)?;
-        for ev in &evicted {
+        let prepared = self.prepare_append_history(agent_id, role, content, opts, now_ms)?;
+        for ev in &prepared.evicted {
             swap.mark_evicted(ev.page_id)?;
         }
-        swap.save_page(&appended)?;
-        Ok((appended, evicted))
+        swap.save_page(&prepared.page)?;
+        let page = prepared.page.clone();
+        let evicted = prepared.evicted.clone();
+        self.commit_append_history(prepared)?;
+        Ok((page, evicted))
     }
 
     /// Pushes an in-memory-only page into Zone 2 (`EphemeralRecall`), always with `role = System`.
@@ -517,7 +618,7 @@ impl VcmManager {
             .get_mut(&agent_id)
             .ok_or(KernelError::AgentNotFound(agent_id))?;
 
-        let token_count = estimate_tokens(&content);
+        let token_count = estimate_tokens_with_milli(&content, state.chars_per_token_milli);
         state.make_room_in_zone2(token_count)?;
 
         let page = VcmPage {
@@ -559,7 +660,8 @@ impl VcmManager {
                 .agents
                 .get_mut(&agent_id)
                 .ok_or(KernelError::AgentNotFound(agent_id))?;
-            let token_count = estimate_tokens(&evicted.content);
+            let token_count =
+                estimate_tokens_with_milli(&evicted.content, state.chars_per_token_milli);
             state.make_room_in_zone2(token_count)?;
             (state.current_turn, token_count, evicted.content)
         };
@@ -609,7 +711,7 @@ impl VcmManager {
             .agents
             .get_mut(&agent_id)
             .ok_or(KernelError::AgentNotFound(agent_id))?;
-        let token_count = estimate_tokens(&content);
+        let token_count = estimate_tokens_with_milli(&content, state.chars_per_token_milli);
         state.make_room_in_zone2(token_count)?;
 
         let turn = state.current_turn;
@@ -741,12 +843,62 @@ impl VcmManager {
                 current_turn,
                 next_seq: max_seq.saturating_add(1).max(1),
                 next_zone2_seq: 1,
+                chars_per_token_milli: DEFAULT_CHARS_PER_TOKEN_MILLI,
                 zone0,
                 zone1,
                 zone2: Vec::new(),
                 evicted: evicted.into_iter().map(|(_, info)| info).collect(),
             },
         );
+    }
+
+    /// Updates an agent's in-memory `chars_per_token_milli` EMA (alpha = 0.25) from live
+    /// provider usage. No-op when `prompt_chars < 200` or `actual_prompt_tokens == 0`.
+    pub fn record_token_calibration(
+        &mut self,
+        agent_id: AgentId,
+        prompt_chars: usize,
+        actual_prompt_tokens: u32,
+    ) -> Result<u32, KernelError> {
+        let state = self
+            .agents
+            .get_mut(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        if prompt_chars < MIN_CALIBRATION_PROMPT_CHARS || actual_prompt_tokens == 0 {
+            return Ok(state.chars_per_token_milli);
+        }
+        let observed = ((prompt_chars as u64).saturating_mul(1000) / (actual_prompt_tokens as u64))
+            .clamp(
+                MIN_CHARS_PER_TOKEN_MILLI as u64,
+                MAX_CHARS_PER_TOKEN_MILLI as u64,
+            ) as u32;
+        let old = state.chars_per_token_milli;
+        let updated = ((old as u64 * 3 + observed as u64) / 4).clamp(
+            MIN_CHARS_PER_TOKEN_MILLI as u64,
+            MAX_CHARS_PER_TOKEN_MILLI as u64,
+        ) as u32;
+        state.chars_per_token_milli = updated;
+        Ok(updated)
+    }
+
+    /// Estimates token count for `messages` using the agent's calibrated `chars_per_token_milli`.
+    pub fn estimate_agent_message_tokens(
+        &self,
+        agent_id: AgentId,
+        messages: &[InferenceMessage],
+    ) -> Result<u32, KernelError> {
+        let state = self
+            .agents
+            .get(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        let milli = state.chars_per_token_milli;
+        Ok(messages.iter().fold(0u32, |acc, m| {
+            acc.saturating_add(estimate_page_tokens_with_milli(
+                &m.content,
+                m.tool_calls.as_deref(),
+                milli,
+            ))
+        }))
     }
 
     pub fn inspect(&self, agent_id: AgentId) -> Result<VcmInspectInfo, KernelError> {
@@ -772,6 +924,7 @@ impl VcmManager {
             zone1_tokens: state.zone1_tokens(),
             zone2_tokens: state.zone2_tokens(),
             evicted_count: state.evicted.len() as u64,
+            chars_per_token_milli: state.chars_per_token_milli,
             resident_pages,
             evicted_pages: state.evicted.clone(),
         })
@@ -1224,5 +1377,90 @@ mod tests {
         assert!(resident_after.contains(&p_asst.page_id));
         assert!(resident_after.contains(&p_tool1.page_id));
         assert!(resident_after.contains(&p_tool2.page_id));
+    }
+
+    #[test]
+    fn n8_prepare_commit_rollback_and_sequence_conflict() {
+        let mut vcm = VcmManager::new();
+        let aid = init(&mut vcm, "sys", 100);
+        let prepared = vcm
+            .prepare_append_history(
+                aid,
+                MessageRole::User,
+                "u".repeat(200),
+                HistoryPageOptions::default(),
+                1,
+            )
+            .unwrap();
+        // Uncommitted prepare leaves Zone 1 untouched.
+        assert_eq!(vcm.inspect(aid).unwrap().zone1_tokens, 0);
+
+        // Dropping prepared simulates DB failure rollback.
+        drop(prepared);
+        assert_eq!(vcm.inspect(aid).unwrap().zone1_tokens, 0);
+
+        // Stale prepared append after a concurrent commit fails cleanly.
+        let stale = vcm
+            .prepare_append_history(
+                aid,
+                MessageRole::User,
+                "stale".into(),
+                HistoryPageOptions::default(),
+                2,
+            )
+            .unwrap();
+        vcm.append_history(
+            aid,
+            MessageRole::User,
+            "committed".into(),
+            HistoryPageOptions::default(),
+            3,
+        )
+        .unwrap();
+        assert!(matches!(
+            vcm.commit_append_history(stale),
+            Err(KernelError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn in_memory_token_calibration_ema_and_clamps() {
+        let mut vcm = VcmManager::new();
+        let aid = init(&mut vcm, "sys", 256);
+        assert_eq!(vcm.inspect(aid).unwrap().chars_per_token_milli, 4000);
+
+        // Ignored when prompt_chars < 200 or actual_prompt_tokens == 0
+        assert_eq!(vcm.record_token_calibration(aid, 100, 50).unwrap(), 4000);
+        assert_eq!(vcm.record_token_calibration(aid, 400, 0).unwrap(), 4000);
+
+        // Observed 2000 chars/tok (400 chars / 200 tokens): EMA = (4000*3 + 2000)/4 = 3500
+        assert_eq!(vcm.record_token_calibration(aid, 400, 200).unwrap(), 3500);
+        assert_eq!(vcm.inspect(aid).unwrap().chars_per_token_milli, 3500);
+
+        // Clamp upper bound at 8000, lower bound at 1000 (floor-division EMA approaches bounds asymptotically).
+        for _ in 0..20 {
+            let v = vcm.record_token_calibration(aid, 10_000, 10).unwrap();
+            assert!((1000..=8000).contains(&v));
+        }
+        assert!(vcm.inspect(aid).unwrap().chars_per_token_milli >= 7980);
+        for _ in 0..40 {
+            let v = vcm.record_token_calibration(aid, 200, 10_000).unwrap();
+            assert!((1000..=8000).contains(&v));
+        }
+        assert_eq!(vcm.inspect(aid).unwrap().chars_per_token_milli, 1000);
+
+        let msgs = vec![InferenceMessage {
+            role: MessageRole::User,
+            content: "a".repeat(10),
+            tool_calls: None,
+            tool_call_id: None,
+        }];
+        assert_eq!(vcm.estimate_agent_message_tokens(aid, &msgs).unwrap(), 10);
+        assert_eq!(
+            truncate_to_tokens_with_milli(&"a".repeat(100), 20, 2000)
+                .chars()
+                .count(),
+            40
+        );
     }
 }

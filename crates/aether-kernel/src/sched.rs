@@ -96,6 +96,21 @@ impl Scheduler {
             .count()
     }
 
+    pub fn active_children_count(&self, parent_id: AgentId) -> u32 {
+        self.children
+            .get(&parent_id)
+            .map(|kids| {
+                kids.iter()
+                    .filter(|kid_id| {
+                        self.agents
+                            .get(kid_id)
+                            .is_some_and(|e| e.info.state != AgentState::Terminated)
+                    })
+                    .count() as u32
+            })
+            .unwrap_or(0)
+    }
+
     pub fn get(&self, agent_id: AgentId) -> Option<&AgentInfo> {
         self.agents.get(&agent_id).map(|e| &e.info)
     }
@@ -373,17 +388,41 @@ impl Scheduler {
             terminated.push(id);
 
             if unused > 0 {
-                if let Some(pid) = parent_id {
-                    if !visited.contains(&pid) {
-                        if let Some(parent) = self.agents.get_mut(&pid) {
-                            if parent.info.state != AgentState::Terminated {
-                                parent.info.token_budget_total =
-                                    parent.info.token_budget_total.saturating_add(unused);
-                                parent.info.updated_at_ms = now_ms;
+                // N4: Walk upward through parent_id chain to refund unused tokens to the nearest
+                // surviving ancestor outside the killed subtree (skipping Terminated/Preempted).
+                let mut cursor = parent_id;
+                let mut seen_ancestors = HashSet::new();
+                while let Some(pid) = cursor {
+                    if !seen_ancestors.insert(pid) {
+                        break;
+                    }
+                    let (next_parent, eligible) = match self.agents.get(&pid) {
+                        Some(anc) => {
+                            let ok = !visited.contains(&pid)
+                                && !matches!(
+                                    anc.info.state,
+                                    AgentState::Terminated | AgentState::Preempted
+                                );
+                            (anc.info.parent_id, ok)
+                        }
+                        None => (None, false),
+                    };
+                    if eligible {
+                        if let Some(ancestor) = self.agents.get_mut(&pid) {
+                            ancestor.info.token_budget_total =
+                                ancestor.info.token_budget_total.saturating_add(unused);
+                            ancestor.info.updated_at_ms = now_ms;
+                            if let Some((_, total)) =
+                                refunds.iter_mut().find(|(rid, _)| *rid == pid)
+                            {
+                                *total = total.saturating_add(unused);
+                            } else {
                                 refunds.push((pid, unused));
                             }
                         }
+                        break;
                     }
+                    cursor = next_parent;
                 }
             }
         }
@@ -499,16 +538,17 @@ mod tests {
             Err(KernelError::BudgetPreempted { .. })
         ));
 
-        // Kill gf cascades to gc; refunds only gf's unused (40) to surviving Elephant
-        // (gc's parent is gf which is in the killed subtree, so gc's unused is dropped).
+        // Kill gf cascades to gc; N4 walks surviving ancestors so both gf (40) and gc (30)
+        // refund to the surviving Elephant (70 total -> 190).
         let kill = sched.kill_cascade(gf_id, 10).unwrap();
         assert_eq!(kill.terminated_agents.len(), 2);
         assert!(kill.terminated_agents.contains(&gf_id));
         assert!(kill.terminated_agents.contains(&gc_id));
         assert!(gf_tok.is_cancelled());
         assert!(gc_tok.is_cancelled());
-        assert_eq!(kill.parent_refunds, vec![(ele_id, 40)]);
-        assert_eq!(sched.get(ele_id).unwrap().token_budget_total, 160);
+        assert_eq!(kill.parent_refunds, vec![(ele_id, 70)]);
+        assert_eq!(sched.get(ele_id).unwrap().token_budget_total, 190);
+        assert_eq!(sched.active_children_count(ele_id), 0);
 
         // Idempotent kill on already terminated agent
         let kill2 = sched.kill_cascade(gf_id, 11).unwrap();

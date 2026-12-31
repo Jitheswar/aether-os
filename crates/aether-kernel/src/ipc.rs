@@ -1,5 +1,7 @@
 use aether_proto::{AgentId, KernelEvent};
 use std::collections::VecDeque;
+use std::sync::Arc;
+use tokio::sync::Notify;
 
 pub const DEFAULT_EVENT_CAPACITY: usize = 256;
 
@@ -9,6 +11,7 @@ pub struct KernelEventBus {
     capacity: usize,
     next_seq: u64,
     dropped_up_to_seq: u64,
+    notify: Arc<Notify>,
 }
 
 impl Default for KernelEventBus {
@@ -25,7 +28,12 @@ impl KernelEventBus {
             capacity: cap,
             next_seq: 1,
             dropped_up_to_seq: 0,
+            notify: Arc::new(Notify::new()),
         }
+    }
+
+    pub fn notify_handle(&self) -> Arc<Notify> {
+        self.notify.clone()
     }
 
     pub fn publish(
@@ -50,6 +58,7 @@ impl KernelEventBus {
             }
         }
         self.buffer.push_back(event.clone());
+        self.notify.notify_waiters();
         event
     }
 
@@ -109,5 +118,18 @@ mod tests {
         let (events3, dropped3) = bus.events_after(3, 1);
         assert_eq!(dropped3, None);
         assert_eq!(events3.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4]);
+    }
+
+    #[tokio::test]
+    async fn publish_wakes_notify_waiters() {
+        let mut bus = KernelEventBus::new(8);
+        let notify = bus.notify_handle();
+        let fut = notify.notified();
+        tokio::pin!(fut);
+        fut.as_mut().enable();
+        bus.publish("TurnStarted", None, serde_json::json!({}), 100);
+        tokio::time::timeout(std::time::Duration::from_millis(200), fut)
+            .await
+            .expect("publish must wake notified waiter");
     }
 }
