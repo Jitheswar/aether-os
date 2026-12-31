@@ -2,9 +2,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::thread;
 
-use aether_proto::{AgentId, AuditCheckpointRecord, AuditEntryView, AuditVerifyResult};
+use aether_proto::{
+    AgentId, AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, MAX_FRAME_BYTES,
+};
+use rusqlite::types::Value;
 use rusqlite::types::ValueRef;
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
@@ -41,6 +44,16 @@ pub struct AuditEntry {
     pub actor_uid: u32,
     pub event_type: String,
     pub payload: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AuditQueryParams {
+    pub agent_id: Option<AgentId>,
+    pub event_type: Option<String>,
+    pub since_ms: Option<i64>,
+    pub until_ms: Option<i64>,
+    pub after_seq: Option<i64>,
+    pub limit: usize,
 }
 
 /// Deterministic length-prefixed column SHA-256 hash per the AetherOS spec:
@@ -466,6 +479,21 @@ impl AuditActor {
             .map_err(|e| AuditError::Join(e.to_string()))?
     }
 
+    /// Executes a filtered read-only audit query with zero writes or chain mutations.
+    /// Callers are responsible for validating query parameters and calling `flush()` first.
+    pub async fn query_events(
+        &self,
+        params: AuditQueryParams,
+    ) -> Result<(Vec<AuditEntryView>, bool, Option<i64>), AuditError> {
+        if params.limit == 0 {
+            return Ok((Vec::new(), false, None));
+        }
+        let db_path = self.db_path.clone();
+        tokio::task::spawn_blocking(move || query_events_sync(&db_path, &params))
+            .await
+            .map_err(|e| AuditError::Join(e.to_string()))?
+    }
+
     pub async fn verify_chain(&self) -> Result<AuditVerifyResult, AuditError> {
         self.verify_chain_with_tip(None).await
     }
@@ -494,6 +522,33 @@ fn open_read_only(db_path: &Path) -> Result<Connection, AuditError> {
     Ok(conn)
 }
 
+fn row_to_audit_entry_view(row: &rusqlite::Row<'_>) -> Result<AuditEntryView, rusqlite::Error> {
+    let seq: i64 = row.get(0)?;
+    let timestamp_ms: i64 = row.get(1)?;
+    let agent_id_opt: Option<String> = row.get(2)?;
+    let actor_uid: u32 = row.get(3)?;
+    let event_type: String = row.get(4)?;
+    let payload_json: String = row.get(5)?;
+    let prev_hash: String = row.get(6)?;
+    let entry_hash: String = row.get(7)?;
+    let agent_id = agent_id_opt
+        .as_deref()
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .map(AgentId);
+    let payload = serde_json::from_str::<serde_json::Value>(&payload_json)
+        .unwrap_or(serde_json::Value::String(payload_json));
+    Ok(AuditEntryView {
+        seq,
+        timestamp_ms,
+        agent_id,
+        actor_uid,
+        event_type,
+        payload,
+        prev_hash,
+        entry_hash,
+    })
+}
+
 fn read_tail_sync(db_path: &Path, limit: i64) -> Result<Vec<AuditEntryView>, AuditError> {
     if limit <= 0 {
         return Ok(Vec::new());
@@ -507,54 +562,10 @@ fn read_tail_sync(db_path: &Path, limit: i64) -> Result<Vec<AuditEntryView>, Aud
              ORDER BY seq DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit], |row| {
-            let seq: i64 = row.get(0)?;
-            let timestamp_ms: i64 = row.get(1)?;
-            let agent_id_opt: Option<String> = row.get(2)?;
-            let actor_uid: u32 = row.get(3)?;
-            let event_type: String = row.get(4)?;
-            let payload_json: String = row.get(5)?;
-            let prev_hash: String = row.get(6)?;
-            let entry_hash: String = row.get(7)?;
-            Ok((
-                seq,
-                timestamp_ms,
-                agent_id_opt,
-                actor_uid,
-                event_type,
-                payload_json,
-                prev_hash,
-                entry_hash,
-            ))
-        })?;
+        let rows = stmt.query_map(params![limit], row_to_audit_entry_view)?;
         let mut entries = Vec::new();
         for row in rows {
-            let (
-                seq,
-                timestamp_ms,
-                agent_id_opt,
-                actor_uid,
-                event_type,
-                payload_json,
-                prev_hash,
-                entry_hash,
-            ) = row?;
-            let agent_id = agent_id_opt
-                .as_deref()
-                .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                .map(AgentId);
-            let payload = serde_json::from_str::<serde_json::Value>(&payload_json)
-                .unwrap_or(serde_json::Value::String(payload_json));
-            entries.push(AuditEntryView {
-                seq,
-                timestamp_ms,
-                agent_id,
-                actor_uid,
-                event_type,
-                payload,
-                prev_hash,
-                entry_hash,
-            });
+            entries.push(row?);
         }
         entries.reverse();
         Ok(entries)
@@ -590,30 +601,8 @@ fn export_jsonl_sync(
                 truncated = true;
                 break;
             }
-            let seq: i64 = row.get(0)?;
-            let timestamp_ms: i64 = row.get(1)?;
-            let agent_id_opt: Option<String> = row.get(2)?;
-            let actor_uid: u32 = row.get(3)?;
-            let event_type: String = row.get(4)?;
-            let payload_json: String = row.get(5)?;
-            let prev_hash: String = row.get(6)?;
-            let entry_hash: String = row.get(7)?;
-            let agent_id = agent_id_opt
-                .as_deref()
-                .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                .map(AgentId);
-            let payload = serde_json::from_str::<serde_json::Value>(&payload_json)
-                .unwrap_or(serde_json::Value::String(payload_json));
-            let view = AuditEntryView {
-                seq,
-                timestamp_ms,
-                agent_id,
-                actor_uid,
-                event_type,
-                payload,
-                prev_hash,
-                entry_hash,
-            };
+            let view = row_to_audit_entry_view(row)?;
+            let seq = view.seq;
             let line = serde_json::to_string(&view)?;
             let extra = line.len() + usize::from(!out.is_empty());
             if out.len().saturating_add(extra) > MAX_AUDIT_EXPORT_BYTES {
@@ -629,6 +618,95 @@ fn export_jsonl_sync(
         }
 
         Ok((out, count, last_seq, truncated))
+    })();
+    let _ = conn.execute_batch("COMMIT");
+    res
+}
+
+fn query_events_sync(
+    db_path: &Path,
+    query: &AuditQueryParams,
+) -> Result<(Vec<AuditEntryView>, bool, Option<i64>), AuditError> {
+    if query.limit == 0 {
+        return Ok((Vec::new(), false, None));
+    }
+    let max_single_bytes = MAX_FRAME_BYTES.saturating_sub(4096);
+    let conn = open_read_only(db_path)?;
+    conn.execute_batch("BEGIN DEFERRED")?;
+    let res = (|| -> Result<(Vec<AuditEntryView>, bool, Option<i64>), AuditError> {
+        let mut sql = String::from(
+            "SELECT seq, timestamp_ms, agent_id, actor_uid, event_type, payload_json, prev_hash, entry_hash
+             FROM audit_events",
+        );
+        let mut clauses: Vec<&'static str> = Vec::new();
+        let mut bind: Vec<Value> = Vec::new();
+
+        if let Some(aid) = query.agent_id {
+            clauses.push("agent_id = ?");
+            bind.push(Value::Text(aid.to_string()));
+        }
+        if let Some(ref et) = query.event_type {
+            clauses.push("event_type = ?");
+            bind.push(Value::Text(et.clone()));
+        }
+        if let Some(since) = query.since_ms {
+            clauses.push("timestamp_ms >= ?");
+            bind.push(Value::Integer(since));
+        }
+        if let Some(until) = query.until_ms {
+            clauses.push("timestamp_ms <= ?");
+            bind.push(Value::Integer(until));
+        }
+        if let Some(after) = query.after_seq {
+            clauses.push("seq > ?");
+            bind.push(Value::Integer(after));
+        }
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        sql.push_str(" ORDER BY seq ASC LIMIT ?");
+        let fetch_limit = (query.limit.min(i64::MAX as usize) as i64).saturating_add(1);
+        bind.push(Value::Integer(fetch_limit));
+
+        let mut stmt = conn.prepare(&sql)?;
+        let mut rows = stmt.query(params_from_iter(bind))?;
+
+        let mut entries = Vec::new();
+        let mut used_bytes = 0usize;
+        let mut last_seq: Option<i64> = None;
+        let mut truncated = false;
+
+        while let Some(row) = rows.next()? {
+            if entries.len() >= query.limit {
+                truncated = true;
+                break;
+            }
+            let view = row_to_audit_entry_view(row)?;
+            let seq = view.seq;
+            let serialized_len = serde_json::to_string(&view)?.len();
+            let extra = serialized_len.saturating_add(usize::from(!entries.is_empty()));
+            if used_bytes.saturating_add(extra) > MAX_AUDIT_EXPORT_BYTES {
+                if entries.is_empty() {
+                    if serialized_len <= max_single_bytes {
+                        last_seq = Some(seq);
+                        entries.push(view);
+                        truncated = true;
+                        break;
+                    }
+                    return Err(AuditError::Init(format!(
+                        "single audit entry seq {seq} exceeds max response frame size ({serialized_len} > {max_single_bytes})"
+                    )));
+                }
+                truncated = true;
+                break;
+            }
+            used_bytes = used_bytes.saturating_add(extra);
+            last_seq = Some(seq);
+            entries.push(view);
+        }
+
+        Ok((entries, truncated, last_seq))
     })();
     let _ = conn.execute_batch("COMMIT");
     res
@@ -1331,5 +1409,178 @@ mod tests {
         assert_eq!(h1, h2);
         let h3 = compute_entry_hash(GENESIS_HASH, 1, 100, None, 1000, "A", "B|c");
         assert_ne!(h1, h3);
+    }
+
+    #[tokio::test]
+    async fn query_events_filters_limit_pagination_and_preserves_chain() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("audit.db");
+        let actor = tokio::task::spawn_blocking({
+            let db = db.clone();
+            move || AuditActor::open(&db)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let a1 = AgentId::new();
+        let a2 = AgentId::new();
+        for (aid, ev, ts) in [
+            (Some(a1), "Spawn", 100),
+            (Some(a2), "Spawn", 200),
+            (Some(a1), "Exec", 300),
+            (None, "SecretStored", 400),
+            (Some(a1), "Exec", 500),
+        ] {
+            actor
+                .log_critical(AuditEntry {
+                    timestamp_ms: ts,
+                    agent_id: aid,
+                    actor_uid: 1000,
+                    event_type: ev.to_string(),
+                    payload: serde_json::json!({"ts": ts}),
+                })
+                .await
+                .unwrap();
+        }
+        actor.flush().await.unwrap();
+        let before = std::fs::read(&db).unwrap();
+
+        // limit == 0 returns empty immediately.
+        let (e0, t0, l0) = actor
+            .query_events(AuditQueryParams {
+                limit: 0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(e0.is_empty());
+        assert!(!t0);
+        assert_eq!(l0, None);
+
+        // Filter by agent_id + event_type + time window.
+        let (e1, t1, l1) = actor
+            .query_events(AuditQueryParams {
+                agent_id: Some(a1),
+                event_type: Some("Exec".into()),
+                since_ms: Some(250),
+                until_ms: Some(450),
+                after_seq: None,
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        assert_eq!(e1.len(), 1);
+        assert_eq!(e1[0].seq, 3);
+        assert!(!t1);
+        assert_eq!(l1, Some(3));
+
+        // Pagination via limit + after_seq.
+        let (p1, tp1, lp1) = actor
+            .query_events(AuditQueryParams {
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(p1.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![1, 2]);
+        assert!(tp1);
+        assert_eq!(lp1, Some(2));
+
+        let (p2, tp2, lp2) = actor
+            .query_events(AuditQueryParams {
+                after_seq: lp1,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(p2.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![3, 4, 5]);
+        assert!(!tp2);
+        assert_eq!(lp2, Some(5));
+
+        // Verify zero file mutation and intact hash chain.
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        let v = actor.verify_chain().await.unwrap();
+        assert!(v.valid);
+        assert_eq!(v.checked_entries, 5);
+        actor.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_events_byte_cap_and_oversized_first_row() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("audit.db");
+        let actor = tokio::task::spawn_blocking({
+            let db = db.clone();
+            move || AuditActor::open(&db)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        // Two 450 KiB entries: together exceed MAX_AUDIT_EXPORT_BYTES (768 KiB).
+        let medium = "x".repeat(450 * 1024);
+        actor
+            .log_critical(mk_entry("Big", serde_json::json!({"d": medium}), 10))
+            .await
+            .unwrap();
+        actor
+            .log_critical(mk_entry("Big", serde_json::json!({"d": medium}), 20))
+            .await
+            .unwrap();
+        // Single 800 KiB entry (> 768 KiB, <= MAX_FRAME_BYTES - 4096): admitted alone with truncated=true.
+        let large = "y".repeat(800 * 1024);
+        actor
+            .log_critical(mk_entry("Huge", serde_json::json!({"d": large}), 30))
+            .await
+            .unwrap();
+        // Single > (MAX_FRAME_BYTES - 4096) entry: returns AuditError.
+        let too_large = "z".repeat(MAX_FRAME_BYTES);
+        actor
+            .log_critical(mk_entry("TooHuge", serde_json::json!({"d": too_large}), 40))
+            .await
+            .unwrap();
+        actor.flush().await.unwrap();
+
+        let (e1, t1, l1) = actor
+            .query_events(AuditQueryParams {
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(e1.len(), 1);
+        assert_eq!(e1[0].seq, 1);
+        assert!(t1);
+        assert_eq!(l1, Some(1));
+
+        // Advancing past seq 2 hits the 800 KiB row as first row -> admitted with truncated=true.
+        let (e3, t3, l3) = actor
+            .query_events(AuditQueryParams {
+                after_seq: Some(2),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(e3.len(), 1);
+        assert_eq!(e3[0].seq, 3);
+        assert!(t3);
+        assert_eq!(l3, Some(3));
+
+        // Advancing past seq 3 hits the oversized row as first row -> AuditError.
+        let err = actor
+            .query_events(AuditQueryParams {
+                after_seq: Some(3),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .expect_err("row exceeding MAX_FRAME_BYTES - 4096 must error");
+        assert!(err.to_string().contains("exceeds max response frame size"));
+
+        assert!(actor.verify_chain().await.unwrap().valid);
+        actor.shutdown().await.unwrap();
     }
 }

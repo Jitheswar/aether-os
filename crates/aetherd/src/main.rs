@@ -4,9 +4,10 @@ use aether_kernel::infer::CassetteMode;
 use aether_sandbox::{CgroupMode, ResourceLimits, SeccompMode};
 use aetherd::backup::{restore_backup_dir, verify_backup_dir};
 use aetherd::config::{
-    init_logging, load_config_file, read_private_file_0600, FileConfig, LogFormat,
+    file_config_to_registry_config, init_logging, load_config_file, read_private_file_0600,
+    FileConfig, LogFormat,
 };
-use aetherd::{start_daemon, DaemonConfig, ProviderConfig};
+use aetherd::{start_daemon, DaemonConfig, ProviderConfig, ProviderRegistryConfig};
 use clap::{Parser, ValueEnum};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -43,7 +44,7 @@ enum CgroupModeArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "aetherd", version, about = "AetherOS v3.0 kernel daemon")]
+#[command(name = "aetherd", version, about = "AetherOS v4.0 kernel daemon")]
 struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,
@@ -357,13 +358,32 @@ async fn main() {
         .or_else(|| file_cfg.socket_path.clone())
         .unwrap_or_else(|| state_dir.join("aetherd.sock"));
 
-    let provider = match resolve_provider(&cli, &file_cfg, &state_dir) {
-        Ok(p) => p,
-        Err(msg) => {
-            tracing::error!(error = %msg, "invalid provider configuration");
-            std::process::exit(1);
-        }
-    };
+    let (provider, provider_registry): (ProviderConfig, Option<ProviderRegistryConfig>) =
+        if cli.provider.is_some() {
+            match resolve_provider(&cli, &file_cfg, &state_dir) {
+                Ok(p) => (p, None),
+                Err(msg) => {
+                    tracing::error!(error = %msg, "invalid provider configuration");
+                    std::process::exit(1);
+                }
+            }
+        } else if file_cfg.providers.as_ref().is_some_and(|m| !m.is_empty()) {
+            match file_config_to_registry_config(&file_cfg, &state_dir, |k| std::env::var(k).ok()) {
+                Ok(reg) => (ProviderConfig::Deterministic, Some(reg)),
+                Err(msg) => {
+                    tracing::error!(error = %msg, "invalid multi-provider configuration");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            match resolve_provider(&cli, &file_cfg, &state_dir) {
+                Ok(p) => (p, None),
+                Err(msg) => {
+                    tracing::error!(error = %msg, "invalid provider configuration");
+                    std::process::exit(1);
+                }
+            }
+        };
 
     let seccomp_mode = match cli.seccomp_mode {
         Some(SeccompModeArg::Required) => SeccompMode::Required,
@@ -417,6 +437,7 @@ async fn main() {
         state_dir,
         socket_path,
         provider,
+        provider_registry,
         max_concurrent_turns: cli
             .max_concurrent_turns
             .or(file_cfg.max_concurrent_turns)

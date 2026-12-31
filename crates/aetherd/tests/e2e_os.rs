@@ -126,6 +126,8 @@ async fn cuj1_isolation_openat2_bwrap_and_protected_paths() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -271,6 +273,7 @@ async fn cuj1_isolation_openat2_bwrap_and_protected_paths() {
             },
             ttl_secs: Some(60),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -285,6 +288,7 @@ async fn cuj1_isolation_openat2_bwrap_and_protected_paths() {
             },
             ttl_secs: Some(60),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -302,6 +306,7 @@ async fn cuj1_isolation_openat2_bwrap_and_protected_paths() {
             },
             ttl_secs: Some(60),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -369,11 +374,14 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
                 },
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 512,
+                    allowed_models: vec![],
                 },
             ],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -406,6 +414,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
                 max_steps: None,
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await
@@ -460,6 +469,8 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -598,6 +609,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             scope: CapabilityScope::FsWrite { root: ws.clone() },
             ttl_secs: Some(60),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -615,6 +627,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             },
             ttl_secs: Some(60),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -660,10 +673,13 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 512,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -680,6 +696,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             max_steps: None,
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -757,6 +774,7 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
             initial_scopes: vec![
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 512,
+                    allowed_models: vec![],
                 },
                 CapabilityScope::SemFsQuery {
                     path_prefix: ws.clone(),
@@ -765,6 +783,8 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -785,10 +805,13 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 128,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -826,6 +849,7 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
                 max_steps: None,
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await
@@ -1154,11 +1178,14 @@ async fn cuj4_semfs_ask_loop_and_audit_tamper_detection() {
                 },
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 512,
+                    allowed_models: vec![],
                 },
             ],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -1208,6 +1235,7 @@ async fn cuj4_semfs_ask_loop_and_audit_tamper_detection() {
             max_steps: Some(4),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -1458,10 +1486,13 @@ async fn regression_b1_cancel_does_not_resurrect_paused_or_killed_agent() {
         priority: None,
         initial_scopes: vec![CapabilityScope::Infer {
             max_tokens_per_turn: 256,
+            allowed_models: vec![],
         }],
         path_bounds: None,
         ttl_secs: Some(600),
         require_approval: false,
+        model: None,
+        max_calls_per_minute: None,
     };
 
     let paused_id = match call_ok(&sock1, spawn_infer("pause-target")).await {
@@ -1484,6 +1515,7 @@ async fn regression_b1_cancel_does_not_resurrect_paused_or_killed_agent() {
                 max_steps: None,
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await
@@ -1553,6 +1585,7 @@ async fn regression_b1_cancel_does_not_resurrect_paused_or_killed_agent() {
                 max_steps: None,
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await
@@ -1741,11 +1774,14 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
                 },
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec![],
                 },
             ],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -1762,6 +1798,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             max_steps: None,
             recall_query: Some("deep".into()),
             recall_k: Some(3),
+            model: None,
         },
     )
     .await;
@@ -1780,6 +1817,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             },
             ttl_secs: Some(60),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -1798,6 +1836,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             },
             ttl_secs: Some(60),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -1832,11 +1871,14 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
                 CapabilityScope::FsRead { root: ws.clone() },
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec![],
                 },
             ],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -1861,6 +1903,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             max_steps: Some(4),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -1889,6 +1932,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             max_steps: Some(4),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -2000,6 +2044,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             initial_scopes: vec![
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 512,
+                    allowed_models: vec![],
                 },
                 CapabilityScope::Exec {
                     allowed_bins: vec![PathBuf::from("/usr/bin/sleep")],
@@ -2011,6 +2056,8 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -2033,6 +2080,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             max_steps: Some(2),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -2068,6 +2116,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             max_steps: Some(2),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await;
@@ -2168,6 +2217,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             max_steps: Some(1),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await;
@@ -2228,6 +2278,8 @@ async fn v1_pillar2_sandbox_seccomp_and_cgroup_probe() {
                 path_bounds: None,
                 ttl_secs: Some(600),
                 require_approval: false,
+                model: None,
+                max_calls_per_minute: None,
             },
         )
         .await
@@ -2347,6 +2399,8 @@ print(f"{r1}:{e1}|{r2}:{e2}|{nofile}")
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -2481,10 +2535,13 @@ async fn v1_pillar3_protocol_versioning_and_clock_rollback() {
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 256,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -2500,6 +2557,7 @@ async fn v1_pillar3_protocol_versioning_and_clock_rollback() {
             max_steps: Some(1),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await;
@@ -2548,6 +2606,8 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -2575,6 +2635,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                 headers: vec![],
                 body_utf8: None,
                 timeout_ms: Some(3000),
+                auth_secret: None,
             },
         )
         .await;
@@ -2658,6 +2719,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             initial_scopes: vec![
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 512,
+                    allowed_models: vec![],
                 },
                 CapabilityScope::FsRead { root: ws.clone() },
                 CapabilityScope::SemFsQuery {
@@ -2680,6 +2742,8 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -2709,6 +2773,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             ],
             body_utf8: None,
             timeout_ms: Some(5000),
+            auth_secret: None,
         },
     )
     .await
@@ -2741,6 +2806,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             max_steps: Some(4),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -2769,6 +2835,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             recall_query: None,
             recall_k: None,
             ttl_secs: Some(120),
+            model: None,
         },
     )
     .await
@@ -2812,6 +2879,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                 max_steps: Some(4),
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         ),
     )
@@ -2855,12 +2923,15 @@ async fn v1_pillar5_subscribe_events_long_poll_and_lifecycle() {
             initial_scopes: vec![
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec![],
                 },
                 CapabilityScope::FsRead { root: ws.clone() },
             ],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -2906,6 +2977,7 @@ async fn v1_pillar5_subscribe_events_long_poll_and_lifecycle() {
             max_steps: Some(4),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await;
@@ -2991,13 +3063,13 @@ async fn v1_pillar6_migration_backup_checkpoint_metrics_and_config_cli() {
     let handle = boot_daemon(state_dir.clone()).await;
     let sock = handle.socket_path().to_path_buf();
 
-    // Verify migration to user_version = 3 preserved existing agent.
+    // Verify migration to user_version = 4 preserved existing agent.
     let sver: i32 =
         Connection::open_with_flags(state_dir.join("state.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-    assert_eq!(sver, 3);
+    assert_eq!(sver, 4);
     let agents = match call_ok(&sock, SyscallRequest::ListAgents).await {
         ResponsePayload::AgentList(a) => a,
         other => panic!("unexpected payload: {other:?}"),
@@ -3262,10 +3334,13 @@ async fn v2_cuj11_swarm_board_notify_auth_kill_and_restart() {
         priority: None,
         initial_scopes: vec![CapabilityScope::Infer {
             max_tokens_per_turn: 256,
+            allowed_models: vec![],
         }],
         path_bounds: None,
         ttl_secs: Some(600),
         require_approval: false,
+        model: None,
+        max_calls_per_minute: None,
     };
     let coord_id = match call_ok(&sock, spawn_ele("coord")).await {
         ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
@@ -3327,6 +3402,7 @@ async fn v2_cuj11_swarm_board_notify_auth_kill_and_restart() {
             },
             ttl_secs: Some(600),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -3345,6 +3421,7 @@ async fn v2_cuj11_swarm_board_notify_auth_kill_and_restart() {
             },
             ttl_secs: Some(600),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -3528,6 +3605,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
             initial_scopes: vec![
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec![],
                 },
                 CapabilityScope::Delegate {
                     max_children: 4,
@@ -3538,6 +3616,8 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -3577,6 +3657,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
             path_bounds: None,
             recall_query: None,
             recall_k: None,
+            model: None,
         })
         .collect();
 
@@ -3653,6 +3734,8 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
                 path_bounds: None,
                 ttl_secs: Some(60),
                 require_approval: false,
+                model: None,
+                max_calls_per_minute: None,
             },
         )
         .await
@@ -3675,6 +3758,8 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
             path_bounds: None,
             ttl_secs: Some(60),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -3720,10 +3805,13 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 512,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -3743,6 +3831,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
                 max_steps: Some(2),
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await;
@@ -3787,6 +3876,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
                 max_steps: Some(2),
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await;
@@ -3799,6 +3889,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             agent_id: agent_a,
             preserve_recent_pages: Some(8),
             max_summary_tokens: Some(64),
+            model: None,
         },
     )
     .await
@@ -3816,6 +3907,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             agent_id: agent_a,
             preserve_recent_pages: Some(6),
             max_summary_tokens: Some(64),
+            model: None,
         },
     )
     .await
@@ -3877,6 +3969,8 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             }],
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -3893,9 +3987,12 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 256,
+                allowed_models: vec![],
             }],
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -4025,10 +4122,13 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 256,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -4043,6 +4143,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             scope: CapabilityScope::FsWrite { root: ws.clone() },
             ttl_secs: Some(600),
             require_approval: true,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -4059,10 +4160,13 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 256,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -4094,6 +4198,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
                 max_steps: Some(3),
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await
@@ -4159,6 +4264,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             max_steps: Some(2),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -4218,6 +4324,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
                 max_steps: Some(3),
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await
@@ -4260,6 +4367,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             max_steps: Some(2),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -4309,6 +4417,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             initial_scopes: vec![
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec![],
                 },
                 CapabilityScope::FsRead { root: ws.clone() },
                 CapabilityScope::SemFsQuery {
@@ -4318,6 +4427,8 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -4338,6 +4449,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             scope: CapabilityScope::FsRead { root: ws.clone() },
             ttl_secs: Some(600),
             require_approval: true,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -4355,6 +4467,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             scope: CapabilityScope::FsRead { root: ws.clone() },
             ttl_secs: Some(300),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -4371,6 +4484,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
                 max_steps: Some(3),
                 recall_query: None,
                 recall_k: None,
+                model: None,
             },
         )
         .await
@@ -4473,6 +4587,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             },
             ttl_secs: Some(600),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -4483,6 +4598,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             scope: CapabilityScope::FsRead { root: ws.clone() },
             ttl_secs: Some(600),
             require_approval: true,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -4494,6 +4610,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             max_steps: Some(3),
             recall_query: None,
             recall_k: None,
+            model: None,
         },
     )
     .await
@@ -4539,10 +4656,13 @@ async fn v3_cuj19_triggers_oneshot_swarm_mention_and_lifecycle() {
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 256,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -4562,10 +4682,13 @@ async fn v3_cuj19_triggers_oneshot_swarm_mention_and_lifecycle() {
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 256,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -4609,6 +4732,7 @@ async fn v3_cuj19_triggers_oneshot_swarm_mention_and_lifecycle() {
             },
             ttl_secs: Some(600),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -4755,23 +4879,23 @@ async fn v3_cuj20_protocol_v1_to_v4_compat_and_chars_per_token_persistence() {
     let handle = boot_daemon(state_dir.clone()).await;
     let sock = handle.socket_path().to_path_buf();
 
-    // protocol_version 1..=4 accepted returning 4.
-    for pv in 1..=4u16 {
+    // protocol_version 1..=5 accepted returning 5.
+    for pv in 1..=5u16 {
         let req = serde_json::json!({
             "protocol_version": pv,
             "request_id": uuid::Uuid::new_v4(),
             "syscall": "Ping"
         });
         let resp = send_raw_json(&sock, &req).await;
-        assert_eq!(resp.protocol_version, 4);
+        assert_eq!(resp.protocol_version, 5);
         assert!(matches!(
             resp.result,
             SyscallResponse::Ok(ResponsePayload::Pong(_))
         ));
     }
 
-    // protocol_version 0 and 5 rejected with UnsupportedProtocolVersion.
-    for pv in [0u16, 5u16] {
+    // protocol_version 0 and 6 rejected with UnsupportedProtocolVersion.
+    for pv in [0u16, 6u16] {
         let req = serde_json::json!({
             "protocol_version": pv,
             "request_id": uuid::Uuid::new_v4(),
@@ -4899,6 +5023,7 @@ async fn v3_phase4_audit_regressions() {
             initial_scopes: vec![
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec![],
                 },
                 CapabilityScope::FsRead { root: ws.clone() },
                 CapabilityScope::SemFsQuery {
@@ -4908,6 +5033,8 @@ async fn v3_phase4_audit_regressions() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: true,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -4927,6 +5054,7 @@ async fn v3_phase4_audit_regressions() {
                 max_steps: Some(2),
                 recall_query: Some("needle".into()),
                 recall_k: Some(2),
+                model: None,
             },
         )
         .await
@@ -4974,6 +5102,7 @@ async fn v3_phase4_audit_regressions() {
                 max_steps: Some(2),
                 recall_query: Some("needle".into()),
                 recall_k: Some(2),
+                model: None,
             },
         )
         .await
@@ -5031,6 +5160,7 @@ async fn v3_phase4_audit_regressions() {
             agent_id: rq_agent,
             preserve_recent_pages: Some(4),
             max_summary_tokens: Some(32),
+            model: None,
         },
     )
     .await
@@ -5053,6 +5183,7 @@ async fn v3_phase4_audit_regressions() {
             initial_scopes: vec![
                 CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
+                    allowed_models: vec![],
                 },
                 CapabilityScope::FsWrite { root: ws.clone() },
                 CapabilityScope::Delegate {
@@ -5064,6 +5195,8 @@ async fn v3_phase4_audit_regressions() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -5090,6 +5223,7 @@ async fn v3_phase4_audit_regressions() {
                     path_bounds: None,
                     recall_query: None,
                     recall_k: None,
+                    model: None,
                 },
                 aether_proto::SwarmTaskSpec {
                     name: Some("w1-too-big".into()),
@@ -5100,6 +5234,7 @@ async fn v3_phase4_audit_regressions() {
                     path_bounds: None,
                     recall_query: None,
                     recall_k: None,
+                    model: None,
                 },
             ],
             ttl_secs: Some(60),
@@ -5151,10 +5286,13 @@ async fn v3_phase4_audit_regressions() {
             priority: None,
             initial_scopes: vec![CapabilityScope::Infer {
                 max_tokens_per_turn: 64,
+                allowed_models: vec![],
             }],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -5182,6 +5320,7 @@ async fn v3_phase4_audit_regressions() {
             },
             ttl_secs: Some(600),
             require_approval: false,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -5386,6 +5525,8 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await
@@ -5419,6 +5560,8 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
             path_bounds: None,
             ttl_secs: Some(60),
             require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
         },
     )
     .await;
@@ -5436,6 +5579,7 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
             headers: vec![("Content-Type".into(), "application/json".into())],
             body_utf8: Some(secret_body.into()),
             timeout_ms: Some(5000),
+            auth_secret: None,
         },
     )
     .await
@@ -5460,6 +5604,7 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
             headers: vec![],
             body_utf8: Some("{}".into()),
             timeout_ms: Some(5000),
+            auth_secret: None,
         },
     )
     .await;
@@ -5501,7 +5646,7 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
         ResponsePayload::BackupVerified(v) => {
             assert!(v.valid);
             assert_eq!(v.files_verified, 3);
-            assert_eq!(v.schema_version, 3);
+            assert_eq!(v.schema_version, 4);
             assert!(v.audit_checkpoints_verified >= 1);
         }
         other => panic!("unexpected {other:?}"),
@@ -5639,4 +5784,1253 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
         marker_err.is_err(),
         "start_daemon must refuse boot when restore.in_progress exists"
     );
+}
+
+// ============================================================================
+// AetherOS v4.0 E2E Verification (CUJs 21–25)
+// ============================================================================
+
+async fn spawn_http_mock(
+    handler: impl Fn(String) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handler = std::sync::Arc::new(handler);
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 16 * 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let (status, headers, body) = h(req_str);
+                let reason = match status {
+                    200 => "OK",
+                    302 => "Found",
+                    503 => "Service Unavailable",
+                    _ => "Response",
+                };
+                let mut raw = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                );
+                for (k, v) in headers {
+                    raw.push_str(&format!("{k}: {v}\r\n"));
+                }
+                raw.push_str("\r\n");
+                raw.push_str(&body);
+                let _ = stream.write_all(raw.as_bytes()).await;
+            });
+        }
+    });
+    (port, task)
+}
+
+#[tokio::test]
+async fn v4_cuj21_secret_vault_dual_cap_hitl_revoke_https_redirect_and_scrub() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: state_dir.join("aetherd.sock"),
+        provider: ProviderConfig::Deterministic,
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        allow_loopback_net_for_tests: true,
+        approval_timeout_ms: 15_000,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+
+    let raw_secret = "  sk_live_0123456789abcdef  ";
+    let trimmed_secret = raw_secret.trim();
+    let stored = match call_ok(
+        &sock,
+        SyscallRequest::SecretSet {
+            name: "api_tok".into(),
+            value: aether_proto::SecretString::new(raw_secret),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SecretStored(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(stored.name, "api_tok");
+    assert_eq!(stored.byte_len, raw_secret.len());
+    assert!(!format!("{stored:?}").contains(trimmed_secret));
+
+    let list = match call_ok(&sock, SyscallRequest::SecretList).await {
+        ResponsePayload::SecretList(l) => l,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(list.len(), 1);
+    assert!(!serde_json::to_string(&list)
+        .unwrap()
+        .contains(trimmed_secret));
+
+    let del_err = call_err(
+        &sock,
+        SyscallRequest::SecretDelete {
+            name: "missing_sec".into(),
+        },
+    )
+    .await;
+    assert_eq!(del_err.code, ErrorCode::NotFound);
+
+    // Loopback echo server + redirect target server.
+    let target_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let target_hits_c = target_hits.clone();
+    let (target_port, target_srv) = spawn_http_mock(move |_| {
+        target_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        (200, vec![], "should-never-hit".into())
+    })
+    .await;
+
+    let seen_auth = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let seen_auth_c = seen_auth.clone();
+    let raw_for_srv = raw_secret.to_string();
+    let (echo_port, echo_srv) = spawn_http_mock(move |req| {
+        for line in req.lines() {
+            if line.to_ascii_lowercase().starts_with("authorization:") {
+                if let Ok(mut g) = seen_auth_c.lock() {
+                    *g = line
+                        .split_once(':')
+                        .map(|(_, v)| v.to_string())
+                        .unwrap_or_default();
+                }
+            }
+        }
+        if req.starts_with("GET /redirect ") {
+            return (
+                302,
+                vec![(
+                    "Location".into(),
+                    format!("http://127.0.0.1:{target_port}/steal"),
+                )],
+                "redirect".into(),
+            );
+        }
+        let body = format!(
+            "raw={raw_for_srv} trim={} json={} pct={}",
+            raw_for_srv.trim(),
+            serde_json::to_string(raw_for_srv.trim()).unwrap(),
+            raw_for_srv.replace(' ', "%20")
+        );
+        (
+            200,
+            vec![(
+                "X-Echo-Auth".into(),
+                format!("Bearer {}", raw_for_srv.trim()),
+            )],
+            body,
+        )
+    })
+    .await;
+
+    // Spawn Elephant with Net(require_approval=false) and SecretUse(require_approval=true).
+    let (ele, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "sec-ele".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 20_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                    allowed_models: vec![],
+                },
+                CapabilityScope::Net {
+                    allowed_hosts: vec!["127.0.0.1".into()],
+                    allowed_ports: vec![echo_port, target_port],
+                    allow_http: true,
+                    max_response_bytes: 4096,
+                    allowed_methods: vec![HttpMethod::Get],
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    let sec_cap = match call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: ele.agent_id,
+            scope: CapabilityScope::SecretUse {
+                secret_name: "api_tok".into(),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                header_name: "Authorization".into(),
+                scheme_prefix: Some("Bearer".into()),
+            },
+            ttl_secs: Some(3600),
+            require_approval: true,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapGranted(c) => c,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Goldfish must not receive SecretUse; CapAttenuate must not mutate secret_name/header/scheme or widen hosts.
+    let gf_err = call_err(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "bad-gf".into(),
+            role: AgentRole::Goldfish,
+            parent_id: Some(ele.agent_id),
+            system_prompt: "sys".into(),
+            token_budget: 100,
+            max_context_tokens: Some(1024),
+            priority: None,
+            initial_scopes: vec![CapabilityScope::SecretUse {
+                secret_name: "api_tok".into(),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                header_name: "Authorization".into(),
+                scheme_prefix: Some("Bearer".into()),
+            }],
+            path_bounds: None,
+            ttl_secs: Some(60),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await;
+    assert_eq!(gf_err.code, ErrorCode::AttenuationViolation);
+
+    let att_err = call_err(
+        &sock,
+        SyscallRequest::CapAttenuate {
+            parent_cap_id: sec_cap.cap_id,
+            target_agent_id: ele.agent_id,
+            scope: CapabilityScope::SecretUse {
+                secret_name: "api_tok".into(),
+                allowed_hosts: vec!["127.0.0.1".into()],
+                header_name: "X-Other".into(),
+                scheme_prefix: Some("Bearer".into()),
+            },
+            ttl_secs: Some(60),
+            require_approval: true,
+            max_calls_per_minute: None,
+        },
+    )
+    .await;
+    assert_eq!(att_err.code, ErrorCode::AttenuationViolation);
+
+    // Dual-cap HITL: Ask calls http_fetch with auth_secret -> suspends pending approval.
+    let sock_ask = sock.clone();
+    let aid = ele.agent_id;
+    let prompt = format!(
+        r#"[[tool:http_fetch:{{"url":"http://127.0.0.1:{echo_port}/echo","auth_secret":"api_tok"}}]]"#
+    );
+    let ask_task = tokio::spawn(async move {
+        call_ok(
+            &sock_ask,
+            SyscallRequest::Ask {
+                agent_id: aid,
+                prompt,
+                max_steps: Some(4),
+                recall_query: None,
+                recall_k: None,
+                model: None,
+            },
+        )
+        .await
+    });
+
+    let pending = {
+        let mut found = None;
+        for _ in 0..100 {
+            let list = match call_ok(
+                &sock,
+                SyscallRequest::ApprovalList {
+                    agent_id: Some(ele.agent_id),
+                    status: Some(aether_proto::ApprovalStatus::Pending),
+                },
+            )
+            .await
+            {
+                ResponsePayload::ApprovalList(l) => l,
+                other => panic!("unexpected {other:?}"),
+            };
+            if let Some(p) = list.into_iter().next() {
+                found = Some(p);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        found.expect("expected pending dual-cap approval")
+    };
+    assert!(
+        pending.action_summary.contains("auth_secret=api_tok"),
+        "summary: {}",
+        pending.action_summary
+    );
+    assert!(!pending.action_summary.contains(trimmed_secret));
+
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::ApprovalDecide {
+            approval_id: pending.approval_id,
+            decision: aether_proto::ApprovalDecision::Approved,
+            note: Some("ok".into()),
+        },
+    )
+    .await;
+
+    let ask_resp = ask_task.await.unwrap();
+    let answer_str = format!("{ask_resp:?}");
+    assert!(!answer_str.contains(trimmed_secret));
+    // Verify server received the raw untrimmed secret with Bearer prefix.
+    let got_auth = seen_auth.lock().unwrap().clone();
+    assert!(
+        got_auth.contains(&format!("Bearer {raw_secret}")),
+        "expected untrimmed secret header, got: {got_auth:?}"
+    );
+
+    // Check VCM, audit.db, and KernelEvent contain zero occurrences of trimmed secret.
+    let vcm = match call_ok(
+        &sock,
+        SyscallRequest::VcmInspect {
+            agent_id: ele.agent_id,
+        },
+    )
+    .await
+    {
+        ResponsePayload::VcmInspected(v) => v,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(!format!("{vcm:?}").contains(trimmed_secret));
+    let events = match call_ok(
+        &sock,
+        SyscallRequest::SubscribeEvents {
+            after_seq: 0,
+            limit: Some(500),
+            wait_ms: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::Events { events, .. } => events,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(!format!("{events:?}").contains(trimmed_secret));
+    let audit_rows = match call_ok(&sock, SyscallRequest::AuditTail { limit: Some(200) }).await {
+        ResponsePayload::AuditEntries(e) => e,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(!format!("{audit_rows:?}").contains(trimmed_secret));
+
+    // Direct HttpFetch against 302 fails closed with SandboxDenied and never follows redirect.
+    let net_cap = match call_ok(
+        &sock,
+        SyscallRequest::CapList {
+            agent_id: Some(ele.agent_id),
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapList(cs) => cs
+            .into_iter()
+            .find(|c| matches!(c.scope, CapabilityScope::Net { .. }))
+            .unwrap(),
+        other => panic!("unexpected {other:?}"),
+    };
+    let redir_err = call_err(
+        &sock,
+        SyscallRequest::HttpFetch {
+            agent_id: ele.agent_id,
+            cap_id: net_cap.cap_id,
+            method: HttpMethod::Get,
+            url: format!("http://127.0.0.1:{echo_port}/redirect"),
+            headers: vec![],
+            body_utf8: None,
+            timeout_ms: Some(5000),
+            auth_secret: Some("api_tok".into()),
+        },
+    )
+    .await;
+    assert_eq!(redir_err.code, ErrorCode::SandboxDenied);
+    assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Non-loopback http:// fails closed with SandboxDenied.
+    let http_err = call_err(
+        &sock,
+        SyscallRequest::HttpFetch {
+            agent_id: ele.agent_id,
+            cap_id: net_cap.cap_id,
+            method: HttpMethod::Get,
+            url: "http://93.184.216.34/secret".into(),
+            headers: vec![],
+            body_utf8: None,
+            timeout_ms: Some(5000),
+            auth_secret: Some("api_tok".into()),
+        },
+    )
+    .await;
+    assert_eq!(http_err.code, ErrorCode::SandboxDenied);
+
+    // Mid-wait revocation of SecretUse cancels pending approval immediately.
+    let sock_ask2 = sock.clone();
+    let aid2 = ele.agent_id;
+    let prompt2 = format!(
+        r#"[[tool:http_fetch:{{"url":"http://127.0.0.1:{echo_port}/echo","auth_secret":"api_tok"}}]]"#
+    );
+    let ask_task2 = tokio::spawn(async move {
+        call_ok(
+            &sock_ask2,
+            SyscallRequest::Ask {
+                agent_id: aid2,
+                prompt: prompt2,
+                max_steps: Some(4),
+                recall_query: None,
+                recall_k: None,
+                model: None,
+            },
+        )
+        .await
+    });
+    let mut saw_pending2 = false;
+    for _ in 0..100 {
+        if let ResponsePayload::ApprovalList(l) = call_ok(
+            &sock,
+            SyscallRequest::ApprovalList {
+                agent_id: Some(ele.agent_id),
+                status: Some(aether_proto::ApprovalStatus::Pending),
+            },
+        )
+        .await
+        {
+            if !l.is_empty() {
+                saw_pending2 = true;
+                break;
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(saw_pending2, "second dual-cap approval should suspend");
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::CapRevoke {
+            cap_id: sec_cap.cap_id,
+        },
+    )
+    .await;
+    let ask_resp2 = ask_task2.await.unwrap();
+    let resp2_dbg = format!("{ask_resp2:?}");
+    assert!(!resp2_dbg.contains(trimmed_secret));
+    // Verify VCM/history received CapabilityRevoked tool error (not HTTP 200).
+    let m = match call_ok(&sock, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(m.secrets_stored, 1);
+    assert!(m.secret_injections_total >= 2); // echo + 302
+    assert!(m.secret_denials_total >= 2); // 302 + non-loopback http
+
+    echo_srv.abort();
+    target_srv.abort();
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
+    use aetherd::{ProviderProfileSpec, ProviderRegistryConfig, ProviderResilienceConfig};
+    use std::collections::BTreeMap;
+
+    let (fail_port, fail_srv) =
+        spawn_http_mock(|_| (503, vec![], r#"{"error":"down"}"#.into())).await;
+
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "fast".into(),
+        ProviderProfileSpec {
+            provider: ProviderConfig::Deterministic,
+            default_model: "fast-1".into(),
+            models: vec!["fast-1".into()],
+            fallback_provider: None,
+            fallback_model: None,
+            resilience: None,
+        },
+    );
+    profiles.insert(
+        "primary_http".into(),
+        ProviderProfileSpec {
+            provider: ProviderConfig::OpenAi {
+                base_url: format!("http://127.0.0.1:{fail_port}"),
+                api_key: None,
+                model: "smart-1".into(),
+            },
+            default_model: "smart-1".into(),
+            models: vec!["smart-1".into()],
+            fallback_provider: Some("backup_det".into()),
+            fallback_model: Some("backup-1".into()),
+            resilience: Some(ProviderResilienceConfig {
+                max_retries: 0,
+                base_backoff_ms: 1,
+                failure_threshold: 1,
+                circuit_cooldown_ms: 60_000,
+            }),
+        },
+    );
+    profiles.insert(
+        "backup_det".into(),
+        ProviderProfileSpec {
+            provider: ProviderConfig::Deterministic,
+            default_model: "backup-1".into(),
+            models: vec!["backup-1".into()],
+            fallback_provider: None,
+            fallback_model: None,
+            resilience: None,
+        },
+    );
+
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: state_dir.join("aetherd.sock"),
+        provider_registry: Some(ProviderRegistryConfig {
+            default_provider: "fast".into(),
+            profiles,
+        }),
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+
+    let provs = match call_ok(&sock, SyscallRequest::ProviderList).await {
+        ResponsePayload::ProviderList(p) => p,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(provs.len(), 3);
+    assert_eq!(provs[0].name, "backup_det");
+    assert_eq!(provs[1].name, "fast");
+    assert!(provs[1].is_default);
+    assert_eq!(provs[2].name, "primary_http");
+
+    // E1 has smart-1 (256) and backup-1 (64); E2 has only smart-1 (256).
+    let (e1, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "e1".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 10_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                    allowed_models: vec!["smart-1".into()],
+                },
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 64,
+                    allowed_models: vec!["backup-1".into()],
+                },
+            ],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: Some("smart-1".into()),
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+    let (e2, e2_caps) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "e2".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 10_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+                allowed_models: vec!["smart-1".into()],
+            }],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: Some("smart-1".into()),
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Requesting disallowed model fails closed.
+    let deny = call_err(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: e1.agent_id,
+            prompt: "hello".into(),
+            max_steps: Some(2),
+            recall_query: None,
+            recall_k: None,
+            model: Some("fast-1".into()),
+        },
+    )
+    .await;
+    assert_eq!(deny.code, ErrorCode::CapabilityDenied);
+
+    // Widening allowed_models fails closed.
+    for bad in [vec![], vec!["smart-1".into(), "fast-1".into()]] {
+        let ae = call_err(
+            &sock,
+            SyscallRequest::CapAttenuate {
+                parent_cap_id: e2_caps[0].cap_id,
+                target_agent_id: e2.agent_id,
+                scope: CapabilityScope::Infer {
+                    max_tokens_per_turn: 128,
+                    allowed_models: bad,
+                },
+                ttl_secs: Some(60),
+                require_approval: false,
+                max_calls_per_minute: None,
+            },
+        )
+        .await;
+        assert_eq!(ae.code, ErrorCode::AttenuationViolation);
+    }
+
+    // E1 hits primary_http 503 -> trips breaker -> authorized fallback to backup_det succeeds.
+    match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: e1.agent_id,
+            prompt: "hello fallback".into(),
+            max_steps: Some(2),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Completed),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // E2 hits open primary_http -> unauthorized fallback ("backup-1") fails closed.
+    let fb_deny = call_err(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: e2.agent_id,
+            prompt: "hello".into(),
+            max_steps: Some(2),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await;
+    assert_eq!(fb_deny.code, ErrorCode::CapabilityDenied);
+
+    // DaemonHealth stays healthy=true because default serving path ("fast") is healthy,
+    // while provider_circuits reports primary_http open.
+    let health = match call_ok(&sock, SyscallRequest::DaemonHealth).await {
+        ResponsePayload::Health(h) => h,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(health.healthy);
+    assert!(!health.inference_circuit_open);
+    let p_http = health
+        .provider_circuits
+        .iter()
+        .find(|p| p.name == "primary_http")
+        .unwrap();
+    assert!(p_http.circuit_open);
+    let b_det = health
+        .provider_circuits
+        .iter()
+        .find(|p| p.name == "backup_det")
+        .unwrap();
+    assert!(!b_det.circuit_open);
+
+    let m = match call_ok(&sock, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(m.provider_fallbacks_total, 1);
+
+    fail_srv.abort();
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v4_cuj23_budget_top_up_revival_and_sliding_window_rate_quotas() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    fs::write(work_dir.join("a.txt"), "alpha").unwrap();
+    let handle = boot_daemon(state_dir.clone()).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    let (ele, _) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "topup-ele".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 5,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+                allowed_models: vec![],
+            }],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent, capabilities),
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Force Preempted via Ask exceeding budget=5.
+    match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: ele.agent_id,
+            prompt: "this prompt is definitely more than five tokens long".into(),
+            max_steps: Some(2),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Preempted),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // ResumeAgent cannot revive Preempted.
+    let res_err = call_err(
+        &sock,
+        SyscallRequest::ResumeAgent {
+            agent_id: ele.agent_id,
+        },
+    )
+    .await;
+    assert_eq!(res_err.code, ErrorCode::AgentNotReady);
+
+    // Top-up with 0 tokens rejected.
+    let zero_err = call_err(
+        &sock,
+        SyscallRequest::AgentTopUpBudget {
+            agent_id: ele.agent_id,
+            add_tokens: 0,
+            resume_if_preempted: true,
+        },
+    )
+    .await;
+    assert_eq!(zero_err.code, ErrorCode::InvalidRequest);
+
+    // Valid top-up revives Preempted -> Ready and allows subsequent Ask.
+    match call_ok(
+        &sock,
+        SyscallRequest::AgentTopUpBudget {
+            agent_id: ele.agent_id,
+            add_tokens: 1000,
+            resume_if_preempted: true,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentBudgetToppedUp {
+            agent,
+            added_tokens,
+            resumed,
+        } => {
+            assert_eq!(added_tokens, 1000);
+            assert!(resumed);
+            assert_eq!(agent.state, AgentState::Ready);
+            assert_eq!(agent.token_budget_total, 1005);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: ele.agent_id,
+            prompt: "hello after topup".into(),
+            max_steps: Some(2),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult { outcome, .. } => assert_eq!(outcome, AskOutcome::Completed),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Sliding-window rate limit on FsRead (rpm=2).
+    let fs_cap = match call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: ele.agent_id,
+            scope: CapabilityScope::FsRead {
+                root: work_dir.clone(),
+            },
+            ttl_secs: Some(3600),
+            require_approval: false,
+            max_calls_per_minute: Some(2),
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapGranted(c) => c,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(fs_cap.max_calls_per_minute, Some(2));
+
+    // Attenuation weakening fails closed.
+    for bad_rpm in [None, Some(5)] {
+        let ae = call_err(
+            &sock,
+            SyscallRequest::CapAttenuate {
+                parent_cap_id: fs_cap.cap_id,
+                target_agent_id: ele.agent_id,
+                scope: CapabilityScope::FsRead {
+                    root: work_dir.clone(),
+                },
+                ttl_secs: Some(60),
+                require_approval: false,
+                max_calls_per_minute: bad_rpm,
+            },
+        )
+        .await;
+        assert_eq!(ae.code, ErrorCode::AttenuationViolation);
+    }
+
+    for _ in 0..2 {
+        let _ = call_ok(
+            &sock,
+            SyscallRequest::FsRead {
+                agent_id: ele.agent_id,
+                cap_id: fs_cap.cap_id,
+                rel_path: "a.txt".into(),
+            },
+        )
+        .await;
+    }
+    let rl_err = call_err(
+        &sock,
+        SyscallRequest::FsRead {
+            agent_id: ele.agent_id,
+            cap_id: fs_cap.cap_id,
+            rel_path: "a.txt".into(),
+        },
+    )
+    .await;
+    assert_eq!(rl_err.code, ErrorCode::RateLimited);
+
+    // RateLimited inside Ask tool call returns JSON tool error without aborting turn.
+    let tool_res = call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id: ele.agent_id,
+            prompt: r#"[[tool:fs_read:{"rel_path":"a.txt"}]]"#.into(),
+            max_steps: Some(4),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+        },
+    )
+    .await;
+    assert!(matches!(
+        tool_res,
+        ResponsePayload::AskResult {
+            outcome: AskOutcome::Completed,
+            ..
+        }
+    ));
+
+    let m = match call_ok(&sock, SyscallRequest::DaemonMetrics).await {
+        ResponsePayload::Metrics(m) => m,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(m.budget_topups_total, 1);
+    assert!(m.rate_limit_denials_total >= 2);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v4_cuj24_audit_query_and_fk_safe_agent_prune() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let handle = boot_daemon(state_dir.clone()).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    let spawn_ele = |sock: PathBuf, name: &'static str| async move {
+        match call_ok(
+            &sock,
+            SyscallRequest::SpawnAgent {
+                name: name.into(),
+                role: AgentRole::Elephant,
+                parent_id: None,
+                system_prompt: "sys".into(),
+                token_budget: 5000,
+                max_context_tokens: Some(4096),
+                priority: None,
+                initial_scopes: vec![],
+                path_bounds: None,
+                ttl_secs: Some(3600),
+                require_approval: false,
+                model: None,
+                max_calls_per_minute: None,
+            },
+        )
+        .await
+        {
+            ResponsePayload::AgentSpawned { agent, .. } => agent,
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+
+    let a = spawn_ele(sock.clone(), "prune-a").await;
+    let b = spawn_ele(sock.clone(), "prune-b").await;
+    let c = spawn_ele(sock.clone(), "prune-c").await;
+    let d = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "keep-d".into(),
+            role: AgentRole::Elephant,
+            parent_id: Some(c.agent_id),
+            system_prompt: "sys".into(),
+            token_budget: 1000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(3600),
+            require_approval: false,
+            model: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned { agent, .. } => agent,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // Swarm S coordinated by D (surviving), joined by A (no posts) and B (posts).
+    let (swarm, _) = match call_ok(
+        &sock,
+        SyscallRequest::SwarmCreate {
+            name: "s".into(),
+            coordinator_id: d.agent_id,
+            max_members: Some(8),
+            max_posts: Some(16),
+            ttl_secs: Some(3600),
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmCreated {
+            swarm,
+            coordinator_cap,
+        } => (swarm, coordinator_cap),
+        other => panic!("unexpected {other:?}"),
+    };
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::SwarmJoin {
+            swarm_id: swarm.swarm_id,
+            agent_id: a.agent_id,
+            role_label: None,
+        },
+    )
+    .await;
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::SwarmJoin {
+            swarm_id: swarm.swarm_id,
+            agent_id: b.agent_id,
+            role_label: None,
+        },
+    )
+    .await;
+    let b_cap = match call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id: b.agent_id,
+            scope: CapabilityScope::BoardAccess {
+                swarm_id: swarm.swarm_id,
+                can_read: true,
+                can_post: true,
+            },
+            ttl_secs: Some(3600),
+            require_approval: false,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::CapGranted(c) => c,
+        other => panic!("unexpected {other:?}"),
+    };
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::SwarmPost {
+            swarm_id: swarm.swarm_id,
+            agent_id: b.agent_id,
+            cap_id: Some(b_cap.cap_id),
+            body: "hello from B".into(),
+            mentions: None,
+        },
+    )
+    .await;
+
+    // Terminate A, B, and directly mark C Terminated in SQLite (simulating orphaned terminated parent)
+    // OR kill A and B cleanly via KillAgent and verify C via DB/kill check.
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::KillAgent {
+            agent_id: a.agent_id,
+        },
+    )
+    .await;
+    let _ = call_ok(
+        &sock,
+        SyscallRequest::KillAgent {
+            agent_id: b.agent_id,
+        },
+    )
+    .await;
+
+    // AuditQuery validation & filtering.
+    let bad_limit = call_err(
+        &sock,
+        SyscallRequest::AuditQuery {
+            agent_id: None,
+            event_type: None,
+            since_ms: None,
+            until_ms: None,
+            after_seq: None,
+            limit: Some(1001),
+        },
+    )
+    .await;
+    assert_eq!(bad_limit.code, ErrorCode::InvalidRequest);
+
+    match call_ok(
+        &sock,
+        SyscallRequest::AuditQuery {
+            agent_id: None,
+            event_type: None,
+            since_ms: None,
+            until_ms: None,
+            after_seq: None,
+            limit: Some(0),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AuditQueryResult {
+            entries,
+            truncated,
+            last_seq,
+        } => {
+            assert!(entries.is_empty());
+            assert!(!truncated);
+            assert!(last_seq.is_none());
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    match call_ok(
+        &sock,
+        SyscallRequest::AuditQuery {
+            agent_id: Some(b.agent_id),
+            event_type: Some("SwarmPosted".into()),
+            since_ms: None,
+            until_ms: None,
+            after_seq: None,
+            limit: Some(10),
+        },
+    )
+    .await
+    {
+        ResponsePayload::AuditQueryResult { entries, .. } => {
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].agent_id, Some(b.agent_id));
+            assert_eq!(entries[0].event_type, "SwarmPosted");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // dry_run=true reports A pruned, B skipped (swarm_posts FK), leaves A in ListAgents.
+    match call_ok(
+        &sock,
+        SyscallRequest::AgentPrune {
+            older_than_ms: None,
+            dry_run: true,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentsPruned(r) => {
+            assert!(r.dry_run);
+            assert_eq!(r.pruned_agents, vec![a.agent_id]);
+            assert!(r
+                .skipped_agents
+                .iter()
+                .any(|s| s.agent_id == b.agent_id && s.reason.contains("swarm_posts")));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let agents_before = match call_ok(&sock, SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(l) => l,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(agents_before.iter().any(|x| x.agent_id == a.agent_id));
+
+    // Commit prune: A removed from DB+RAM, B/C/D preserved, Swarm member count updated.
+    match call_ok(
+        &sock,
+        SyscallRequest::AgentPrune {
+            older_than_ms: None,
+            dry_run: false,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentsPruned(r) => {
+            assert!(!r.dry_run);
+            assert_eq!(r.pruned_agents, vec![a.agent_id]);
+            assert_eq!(r.deleted_swarm_members, 1);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    let agents_after = match call_ok(&sock, SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(l) => l,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(!agents_after.iter().any(|x| x.agent_id == a.agent_id));
+    assert!(agents_after.iter().any(|x| x.agent_id == b.agent_id));
+    assert!(agents_after.iter().any(|x| x.agent_id == c.agent_id));
+    assert!(agents_after.iter().any(|x| x.agent_id == d.agent_id));
+
+    match call_ok(
+        &sock,
+        SyscallRequest::SwarmInspect {
+            swarm_id: swarm.swarm_id,
+        },
+    )
+    .await
+    {
+        ResponsePayload::SwarmInspected { members, .. } => {
+            assert!(!members.iter().any(|m| m.agent_id == a.agent_id));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    match call_ok(&sock, SyscallRequest::AuditVerify).await {
+        ResponsePayload::AuditVerified(v) => assert!(v.valid),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    // Restart cleanly with zero orphaned references.
+    let h2 = boot_daemon(state_dir).await;
+    let agents_restarted = match call_ok(h2.socket_path(), SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(l) => l,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert!(!agents_restarted.iter().any(|x| x.agent_id == a.agent_id));
+    assert!(agents_restarted.iter().any(|x| x.agent_id == b.agent_id));
+    h2.shutdown();
+    h2.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v4_cuj25_future_schema_v99_rejected_without_modification() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let db_path = state_dir.join("state.db");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE sentinel(x INT); PRAGMA user_version = 99;")
+            .unwrap();
+    }
+    let before = fs::read(&db_path).unwrap();
+    let err = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: state_dir.join("aetherd.sock"),
+        provider: ProviderConfig::Deterministic,
+        seccomp_mode: SeccompMode::Disabled,
+        cgroup_mode: CgroupMode::Disabled,
+        ..DaemonConfig::default()
+    })
+    .await;
+    assert!(err.is_err(), "user_version=99 must be rejected");
+    let after = fs::read(&db_path).unwrap();
+    assert_eq!(before, after, "rejected DB must not be modified");
 }

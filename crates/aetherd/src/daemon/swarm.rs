@@ -116,8 +116,8 @@ pub(crate) async fn execute_swarm_post(
     let _mutation = ctx.mutation_lock.lock().await;
     let now = read_now_ms(ctx, actor_uid);
     let post = match (|| -> Result<aether_proto::SwarmPostView, ProtocolError> {
-        let k = lock_kernel(&ctx.kernel)?;
-        if let Some(cid) = cap_id {
+        let mut k = lock_kernel(&ctx.kernel)?;
+        let cap_ids = if let Some(cid) = cap_id {
             let (cap, _) = k
                 .verify_agent_cap(agent_id, cid, now)
                 .map_err(map_kernel_err)?;
@@ -126,7 +126,7 @@ pub(crate) async fn execute_swarm_post(
                     swarm_id: cs,
                     can_post: true,
                     ..
-                } if cs == swarm_id => {}
+                } if cs == swarm_id => vec![cap.cap_id],
                 _ => {
                     return Err(proto_err(
                         ErrorCode::CapabilityDenied,
@@ -135,16 +135,22 @@ pub(crate) async fn execute_swarm_post(
                 }
             }
         } else {
-            k.resolve_tool_cap(
-                agent_id,
-                "board_post",
-                &json!({ "swarm_id": swarm_id.to_string() }),
-                now,
-            )
+            let (resolved, _, _) = k
+                .resolve_tool_cap_with_approval(
+                    agent_id,
+                    "board_post",
+                    &json!({ "swarm_id": swarm_id.to_string() }),
+                    now,
+                )
+                .map_err(map_kernel_err)?;
+            resolved.watched_cap_ids
+        };
+        let post = k
+            .prepare_swarm_post(swarm_id, agent_id, body, mentions, now)
             .map_err(map_kernel_err)?;
-        }
-        k.prepare_swarm_post(swarm_id, agent_id, body, mentions, now)
-            .map_err(map_kernel_err)
+        k.check_and_record_rate_limits(&cap_ids, now)
+            .map_err(map_kernel_err)?;
+        Ok(post)
     })() {
         Ok(p) => p,
         Err(pe) => {
@@ -197,38 +203,55 @@ pub(crate) async fn execute_swarm_read(
     let clamped_limit = limit.min(MAX_SWARM_READ_LIMIT);
     let clamped_wait = wait_ms.min(MAX_SUBSCRIBE_WAIT_MS);
 
-    let check_cap = |now: i64| -> Result<Option<CancellationToken>, ProtocolError> {
-        let Some(aid) = agent_id else {
-            return Ok(None);
-        };
-        let k = lock_kernel(&ctx.kernel)?;
-        if let Some(cid) = cap_id {
-            let (cap, tok) = k.verify_agent_cap(aid, cid, now).map_err(map_kernel_err)?;
-            match cap.scope {
-                CapabilityScope::BoardAccess {
-                    swarm_id: cs,
-                    can_read: true,
-                    ..
-                } if cs == swarm_id => Ok(Some(tok)),
-                _ => Err(proto_err(
-                    ErrorCode::CapabilityDenied,
-                    format!("capability {cid} does not grant board_read on swarm {swarm_id}"),
-                )),
+    let check_cap =
+        |now: i64, charge_rate: bool| -> Result<Option<CancellationToken>, ProtocolError> {
+            let Some(aid) = agent_id else {
+                return Ok(None);
+            };
+            let mut k = lock_kernel(&ctx.kernel)?;
+            if let Some(cid) = cap_id {
+                let (cap, tok) = k.verify_agent_cap(aid, cid, now).map_err(map_kernel_err)?;
+                match cap.scope {
+                    CapabilityScope::BoardAccess {
+                        swarm_id: cs,
+                        can_read: true,
+                        ..
+                    } if cs == swarm_id => {
+                        if charge_rate {
+                            k.check_and_record_rate_limits(&[cap.cap_id], now)
+                                .map_err(map_kernel_err)?;
+                        }
+                        Ok(Some(tok))
+                    }
+                    _ => Err(proto_err(
+                        ErrorCode::CapabilityDenied,
+                        format!("capability {cid} does not grant board_read on swarm {swarm_id}"),
+                    )),
+                }
+            } else {
+                let (resolved, _, toks) = k
+                    .resolve_tool_cap_with_approval(
+                        aid,
+                        "board_read",
+                        &json!({ "swarm_id": swarm_id.to_string() }),
+                        now,
+                    )
+                    .map_err(map_kernel_err)?;
+                if charge_rate {
+                    k.check_and_record_rate_limits(&resolved.watched_cap_ids, now)
+                        .map_err(map_kernel_err)?;
+                }
+                let primary_tok = resolved
+                    .watched_cap_ids
+                    .iter()
+                    .position(|id| *id == resolved.cap_id)
+                    .and_then(|idx| toks.get(idx).cloned())
+                    .or_else(|| toks.into_iter().next());
+                Ok(primary_tok)
             }
-        } else {
-            let (_, tok) = k
-                .resolve_tool_cap(
-                    aid,
-                    "board_read",
-                    &json!({ "swarm_id": swarm_id.to_string() }),
-                    now,
-                )
-                .map_err(map_kernel_err)?;
-            Ok(Some(tok))
-        }
-    };
+        };
 
-    let cap_tok = match check_cap(read_now_ms(ctx, actor_uid)) {
+    let cap_tok = match check_cap(read_now_ms(ctx, actor_uid), true) {
         Ok(t) => t,
         Err(pe) => {
             audit_if_sandbox_denied(ctx, actor_uid, agent_id, "SwarmRead", &pe).await;
@@ -277,7 +300,8 @@ pub(crate) async fn execute_swarm_read(
         drop(combined);
 
         // Re-verify capability on wake so revoked/expired caps never read newly posted messages.
-        let _ = check_cap(read_now_ms(ctx, actor_uid))?;
+        // Do NOT re-charge sliding-window rate limits on long-poll wakeup.
+        let _ = check_cap(read_now_ms(ctx, actor_uid), false)?;
         let closed_now = lock_kernel(&ctx.kernel)?.get_swarm(swarm_id).is_none();
         let st = ctx.state.clone();
         let posts = tokio::task::spawn_blocking(move || {

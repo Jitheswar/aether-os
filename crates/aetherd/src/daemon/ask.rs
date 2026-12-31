@@ -257,7 +257,11 @@ pub(crate) async fn handle_ask_inner(
     recall_k: usize,
     acquire_turn_gate: bool,
     extra_cancel: Vec<CancellationToken>,
+    requested_model: Option<String>,
 ) -> Result<ResponsePayload, ProtocolError> {
+    if let Some(m) = requested_model.as_deref() {
+        aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
+    }
     let mut turn_permit = if acquire_turn_gate {
         let priority = lock_kernel(&ctx.kernel)?
             .get_agent(agent_id)
@@ -273,11 +277,21 @@ pub(crate) async fn handle_ask_inner(
         None
     };
 
-    let (turn_token, turn_gen, agent_priority, resolved_infer, infer_max_tokens, current_turn_num) = {
+    let (
+        turn_token,
+        turn_gen,
+        agent_priority,
+        resolved_infer,
+        infer_max_tokens,
+        current_turn_num,
+        effective_model,
+    ) = {
         let _mut = ctx.mutation_lock.lock().await;
         let now = read_now_ms(ctx, actor_uid);
-        let pre =
-            (|| -> Result<(u8, aether_kernel::cap::ResolvedToolCap, u32, u64), ProtocolError> {
+        let pre = (|| -> Result<
+            (u8, aether_kernel::cap::ResolvedToolCap, u32, u64, String),
+            ProtocolError,
+        > {
                 let k = lock_kernel(&ctx.kernel)?;
                 let agent = k
                     .get_agent(agent_id)
@@ -288,12 +302,17 @@ pub(crate) async fn handle_ask_inner(
                         state: agent.state,
                     }));
                 }
+                let effective_model = requested_model
+                    .clone()
+                    .or_else(|| agent.model.clone())
+                    .unwrap_or_else(|| ctx.provider_registry.default_model().to_string());
                 let (resolved_infer, infer_cap, _) = k
-                    .resolve_infer_cap_with_approval(agent_id, now)
+                    .resolve_infer_cap_for_model(agent_id, &effective_model, now)
                     .map_err(map_kernel_err)?;
                 let infer_max = match infer_cap.scope {
                     CapabilityScope::Infer {
                         max_tokens_per_turn,
+                        ..
                     } => max_tokens_per_turn,
                     _ => 256,
                 };
@@ -311,9 +330,10 @@ pub(crate) async fn handle_ask_inner(
                     resolved_infer,
                     infer_max,
                     agent.current_turn,
+                    effective_model,
                 ))
             })();
-        let (prio, res_infer, infer_max, cur_turn) = match pre {
+        let (prio, res_infer, infer_max, cur_turn, eff_model) = match pre {
             Ok(v) => v,
             Err(pe) => {
                 audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "Ask", &pe).await;
@@ -338,7 +358,7 @@ pub(crate) async fn handle_ask_inner(
             json!({ "max_steps": max_steps.max(1), "turn_gen": tgen }),
             now,
         );
-        (tok, tgen, prio, res_infer, infer_max, cur_turn)
+        (tok, tgen, prio, res_infer, infer_max, cur_turn, eff_model)
     };
 
     let _active_turn = ActiveTurnGuard::new(ctx.metrics.clone());
@@ -371,8 +391,9 @@ pub(crate) async fn handle_ask_inner(
                 canonical_args: json!({
                     "turn": current_turn_num,
                     "max_tokens": infer_max_tokens,
+                    "model": effective_model,
                 }),
-                resolve_args: json!({}),
+                resolve_args: json!({ "model": effective_model }),
                 resolved: resolved_infer,
                 turn_token: &combined_cancel.0,
                 agent_priority,
@@ -506,7 +527,7 @@ pub(crate) async fn handle_ask_inner(
     for step in 0..max_steps.max(1) {
         let req_res: Result<Option<InferenceRequest>, ProtocolError> = (|| {
             let now = read_now_ms(ctx, actor_uid);
-            let k = lock_kernel(&ctx.kernel)?;
+            let mut k = lock_kernel(&ctx.kernel)?;
             let agent = k
                 .get_agent(agent_id)
                 .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
@@ -526,29 +547,26 @@ pub(crate) async fn handle_ask_inner(
             if agent.token_budget_used.saturating_add(est_prompt) > agent.token_budget_total {
                 Ok(None)
             } else {
-                let infer_max = k
-                    .active_caps_for_agent(agent_id, now)
-                    .into_iter()
-                    .filter_map(|c| match c.scope {
-                        CapabilityScope::Infer {
-                            max_tokens_per_turn,
-                        } => Some(max_tokens_per_turn),
-                        _ => None,
-                    })
-                    .max()
-                    .ok_or_else(|| {
-                        proto_err(
-                            ErrorCode::CapabilityDenied,
-                            format!("agent {agent_id} Infer capability revoked or expired"),
-                        )
-                    })?;
+                // Per-step model-scoped Infer resolution + sliding-window rate charge.
+                let (step_resolved, step_cap, _) = k
+                    .resolve_infer_cap_for_model(agent_id, &effective_model, now)
+                    .map_err(map_kernel_err)?;
+                let infer_max = match step_cap.scope {
+                    CapabilityScope::Infer {
+                        max_tokens_per_turn,
+                        ..
+                    } => max_tokens_per_turn,
+                    _ => 256,
+                };
+                k.check_and_record_rate_limits(&step_resolved.watched_cap_ids, now)
+                    .map_err(map_kernel_err)?;
 
                 let remaining = agent
                     .token_budget_total
                     .saturating_sub(agent.token_budget_used);
                 let max_tokens = infer_max.min(remaining.max(1).min(u32::MAX as u64) as u32);
                 Ok(Some(InferenceRequest {
-                    model: ctx.provider_model.clone(),
+                    model: effective_model.clone(),
                     messages,
                     tools: tools.clone(),
                     max_tokens,
@@ -628,15 +646,28 @@ pub(crate) async fn handle_ask_inner(
                     budget_remaining,
                 });
             }
-            res = ctx.provider.complete(req) => res.map_err(map_kernel_err)?,
+            res = ctx.provider_registry.complete_routed(req, |fb_model| {
+                authorize_infer_fallback(ctx, agent_id, fb_model, true, read_now_ms(ctx, actor_uid))
+            }) => match res {
+                Ok(v) => v,
+                Err(e) => {
+                    let pe = map_kernel_err(e);
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "Ask", &pe).await;
+                    return Err(pe);
+                }
+            },
         };
+        let (resp, routed) = resp;
+        if routed.used_fallback {
+            record_provider_fallback(ctx, actor_uid, agent_id, &effective_model, &routed).await;
+        }
         ctx.metrics
             .inference_latency
             .record_ms(inf_start.elapsed().as_millis() as u64);
 
         // Adaptive token calibration for live OpenAI or Cassette providers:
         // persist to state.db under mutation_lock strictly BEFORE committing in Kernel.
-        if matches!(ctx.provider.name(), "openai" | "cassette")
+        if matches!(routed.provider_kind, "openai" | "cassette")
             && resp.prompt_tokens > 0
             && prompt_chars >= MIN_CALIBRATION_PROMPT_CHARS
         {

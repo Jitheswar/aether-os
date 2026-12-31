@@ -3,14 +3,16 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use aether_kernel::infer::ToolCallRequest;
+use aether_kernel::secret::MAX_SECRETS;
 use aether_kernel::trigger::{MAX_TRIGGERS, MAX_TRIGGERS_PER_AGENT};
 use aether_kernel::vcm::{ContextSwapStore, VcmPage, DEFAULT_CHARS_PER_TOKEN_MILLI};
 use aether_kernel::{KernelError, KillAgentResult, PreparedSpawn};
 use aether_proto::{
-    AgentId, AgentInfo, AgentRole, AgentState, ApprovalDecision, ApprovalId, ApprovalStatus, CapId,
-    CapabilityRecord, CapabilityScope, CheckpointId, CheckpointInfo, MessageRole, PageId,
-    PendingApprovalRecord, SwarmId, SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmState,
-    TriggerId, TriggerInfo, TriggerKind, TriggerState, VcmZone,
+    AgentId, AgentInfo, AgentPruneResult, AgentRole, AgentState, ApprovalDecision, ApprovalId,
+    ApprovalStatus, CapId, CapabilityRecord, CapabilityScope, CheckpointId, CheckpointInfo,
+    MessageRole, PageId, PendingApprovalRecord, PruneSkippedAgent, SecretMetadata, SecretString,
+    SwarmId, SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmState, TriggerId, TriggerInfo,
+    TriggerKind, TriggerState, VcmZone,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use uuid::Uuid;
@@ -160,8 +162,8 @@ fn insert_agent_row(
         "INSERT INTO agents (
             agent_id, name, role, parent_id, state, priority,
             token_budget_total, token_budget_used, max_context_tokens,
-            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli, model
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
          ON CONFLICT(agent_id) DO UPDATE SET
             name = excluded.name,
             role = excluded.role,
@@ -172,7 +174,8 @@ fn insert_agent_row(
             token_budget_used = excluded.token_budget_used,
             max_context_tokens = excluded.max_context_tokens,
             current_turn = excluded.current_turn,
-            updated_at_ms = excluded.updated_at_ms
+            updated_at_ms = excluded.updated_at_ms,
+            model = excluded.model
          WHERE agents.state NOT IN ('Terminated', 'Preempted')",
         params![
             agent.agent_id.to_string(),
@@ -188,6 +191,7 @@ fn insert_agent_row(
             agent.created_at_ms,
             agent.updated_at_ms,
             clamped,
+            agent.model,
         ],
     )
     .map_err(db_err)?;
@@ -200,15 +204,16 @@ fn insert_cap_row(conn: &Connection, cap: &CapabilityRecord) -> Result<(), Kerne
     conn.execute(
         "INSERT INTO capabilities (
             cap_id, owner_agent_id, parent_cap_id, scope_json,
-            expires_at_ms, revoked, created_at_ms, require_approval
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            expires_at_ms, revoked, created_at_ms, require_approval, max_calls_per_minute
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
          ON CONFLICT(cap_id) DO UPDATE SET
             owner_agent_id = excluded.owner_agent_id,
             parent_cap_id = excluded.parent_cap_id,
             scope_json = excluded.scope_json,
             expires_at_ms = excluded.expires_at_ms,
             revoked = excluded.revoked,
-            require_approval = excluded.require_approval",
+            require_approval = excluded.require_approval,
+            max_calls_per_minute = excluded.max_calls_per_minute",
         params![
             cap.cap_id.to_string(),
             cap.owner_agent_id.to_string(),
@@ -218,6 +223,7 @@ fn insert_cap_row(conn: &Connection, cap: &CapabilityRecord) -> Result<(), Kerne
             i32::from(cap.revoked),
             cap.created_at_ms,
             i32::from(cap.require_approval),
+            cap.max_calls_per_minute.map(i64::from),
         ],
     )
     .map_err(db_err)?;
@@ -853,7 +859,7 @@ impl StateStore {
                 .prepare(
                     "SELECT agent_id, name, role, parent_id, state, priority,
                             token_budget_total, token_budget_used, max_context_tokens,
-                            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli
+                            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli, model
                      FROM agents
                      ORDER BY created_at_ms ASC, agent_id ASC",
                 )
@@ -873,6 +879,7 @@ impl StateStore {
                 let created_at_ms: i64 = row.get(10).map_err(db_err)?;
                 let updated_at_ms: i64 = row.get(11).map_err(db_err)?;
                 let chars_per_token_milli: u32 = row.get(12).map_err(db_err)?;
+                let model: Option<String> = row.get(13).map_err(db_err)?;
                 let agent_id = AgentId(parse_uuid(&aid_s, "agent_id")?);
                 agent_calibrations.insert(agent_id, chars_per_token_milli.clamp(1000, 8000));
 
@@ -892,6 +899,7 @@ impl StateStore {
                     current_turn: current_turn.max(0) as u64,
                     created_at_ms,
                     updated_at_ms,
+                    model,
                 });
             }
             drop(rows);
@@ -901,7 +909,7 @@ impl StateStore {
             let mut stmt = conn
                 .prepare(
                     "SELECT cap_id, owner_agent_id, parent_cap_id, scope_json,
-                            expires_at_ms, revoked, created_at_ms, require_approval
+                            expires_at_ms, revoked, created_at_ms, require_approval, max_calls_per_minute
                      FROM capabilities
                      ORDER BY created_at_ms ASC, cap_id ASC",
                 )
@@ -916,6 +924,23 @@ impl StateStore {
                 let revoked_i: i32 = row.get(5).map_err(db_err)?;
                 let created_at_ms: i64 = row.get(6).map_err(db_err)?;
                 let require_approval_i: i32 = row.get(7).map_err(db_err)?;
+                let mcpm_opt: Option<i64> = row.get(8).map_err(db_err)?;
+                let max_calls_per_minute = match mcpm_opt {
+                    None => None,
+                    Some(v) if v >= 1 => {
+                        let u = u32::try_from(v).map_err(|_| {
+                            KernelError::Storage(format!(
+                                "max_calls_per_minute out of u32 range: {v}"
+                            ))
+                        })?;
+                        Some(u)
+                    }
+                    Some(v) => {
+                        return Err(KernelError::Storage(format!(
+                            "invalid max_calls_per_minute (must be >= 1): {v}"
+                        )));
+                    }
+                };
                 let scope: CapabilityScope = serde_json::from_str(&scope_json)
                     .map_err(|e| KernelError::Storage(format!("parse scope_json: {e}")))?;
 
@@ -931,6 +956,7 @@ impl StateStore {
                     revoked: revoked_i != 0,
                     created_at_ms,
                     require_approval: require_approval_i != 0,
+                    max_calls_per_minute,
                 });
             }
             drop(rows);
@@ -2416,6 +2442,536 @@ impl StateStore {
             Ok(changed)
         })
     }
+
+    // ---- v4.0 Secret Broker CRUD ----
+
+    /// Atomically inserts or updates a brokered secret, preserving `created_at_ms` on update.
+    /// `MAX_SECRETS` is enforced only when inserting a new secret name.
+    pub fn upsert_secret(
+        &self,
+        name: &str,
+        value: &str,
+        sha256_fingerprint: &str,
+        byte_len: usize,
+        now_ms: i64,
+    ) -> Result<SecretMetadata, KernelError> {
+        let byte_len_i64 = i64::try_from(byte_len)
+            .map_err(|_| KernelError::InvalidInput("secret byte_len exceeds i64::MAX".into()))?;
+        self.with_tx(now_ms, |conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM secrets WHERE name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if exists.is_none() {
+                let count: i64 = conn
+                    .query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0))
+                    .map_err(db_err)?;
+                if count >= MAX_SECRETS as i64 {
+                    return Err(KernelError::MaxSecretsReached(MAX_SECRETS));
+                }
+            }
+            conn.execute(
+                "INSERT INTO secrets (
+                    name, value, sha256_fingerprint, byte_len, created_at_ms, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+                 ON CONFLICT(name) DO UPDATE SET
+                    value = excluded.value,
+                    sha256_fingerprint = excluded.sha256_fingerprint,
+                    byte_len = excluded.byte_len,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![name, value, sha256_fingerprint, byte_len_i64, now_ms],
+            )
+            .map_err(db_err)?;
+            conn.query_row(
+                "SELECT name, sha256_fingerprint, byte_len, created_at_ms, updated_at_ms
+                 FROM secrets
+                 WHERE name = ?1",
+                params![name],
+                row_to_secret_metadata,
+            )
+            .map_err(db_err)
+        })
+    }
+
+    /// Lists secret metadata ordered by `name ASC`. The SQL query never selects `value`.
+    pub fn list_secret_metadata(&self) -> Result<Vec<SecretMetadata>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT name, sha256_fingerprint, byte_len, created_at_ms, updated_at_ms
+                 FROM secrets
+                 ORDER BY name ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt.query_map([], row_to_secret_metadata).map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    /// Loads a raw secret value wrapped in `SecretString` for immediate outbound injection.
+    pub fn load_secret_value(&self, name: &str) -> Result<Option<SecretString>, KernelError> {
+        let conn = self.lock_conn()?;
+        let val: Option<String> = conn
+            .query_row(
+                "SELECT value FROM secrets WHERE name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(db_err)?;
+        Ok(val.map(SecretString::new))
+    }
+
+    /// Deletes a secret by name, returning `true` if a row was removed.
+    pub fn delete_secret(&self, name: &str, now_ms: i64) -> Result<bool, KernelError> {
+        self.with_tx(now_ms, |conn| {
+            let changed = conn
+                .execute("DELETE FROM secrets WHERE name = ?1", params![name])
+                .map_err(db_err)?;
+            Ok(changed > 0)
+        })
+    }
+
+    pub fn count_secrets(&self) -> Result<u64, KernelError> {
+        let conn = self.lock_conn()?;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM secrets", [], |r| r.get(0))
+            .map_err(db_err)?;
+        Ok(count.max(0) as u64)
+    }
+
+    // ---- v4.0 Budget Top-Up ----
+
+    /// Dedicated transactional `UPDATE` for `AgentTopUpBudget` (never calls `insert_agent_row`).
+    /// Permits only quiescent states (`Ready`, `Paused`, `Interrupted`, `Preempted`).
+    pub fn persist_budget_top_up(
+        &self,
+        agent_id: AgentId,
+        add_tokens: u64,
+        resumed: bool,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        let add_i64 = i64::try_from(add_tokens)
+            .map_err(|_| KernelError::InvalidInput("add_tokens exceeds i64::MAX".to_string()))?;
+        self.with_tx(now_ms, |conn| {
+            let row: Option<(String, i64)> = conn
+                .query_row(
+                    "SELECT state, token_budget_total FROM agents WHERE agent_id = ?1",
+                    params![agent_id.to_string()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            let Some((state_s, total_i64)) = row else {
+                return Err(KernelError::AgentNotFound(agent_id));
+            };
+            let state = str_to_state(&state_s)?;
+            if !matches!(
+                state,
+                AgentState::Ready
+                    | AgentState::Paused
+                    | AgentState::Interrupted
+                    | AgentState::Preempted
+            ) {
+                return Err(KernelError::AgentNotReady { agent_id, state });
+            }
+            if total_i64 < 0 || total_i64.checked_add(add_i64).is_none() {
+                return Err(KernelError::InvalidInput(
+                    "token_budget_total overflow".to_string(),
+                ));
+            }
+            let changed = conn
+                .execute(
+                    "UPDATE agents
+                     SET token_budget_total = token_budget_total + ?1,
+                         state = CASE WHEN ?2 = 1 THEN 'Ready' ELSE state END,
+                         updated_at_ms = ?3
+                     WHERE agent_id = ?4
+                       AND state IN ('Ready', 'Paused', 'Interrupted', 'Preempted')",
+                    params![add_i64, i32::from(resumed), now_ms, agent_id.to_string()],
+                )
+                .map_err(db_err)?;
+            if changed != 1 {
+                let recheck: Option<String> = conn
+                    .query_row(
+                        "SELECT state FROM agents WHERE agent_id = ?1",
+                        params![agent_id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(db_err)?;
+                return match recheck {
+                    None => Err(KernelError::AgentNotFound(agent_id)),
+                    Some(s) => Err(KernelError::AgentNotReady {
+                        agent_id,
+                        state: str_to_state(&s)?,
+                    }),
+                };
+            }
+            Ok(())
+        })
+    }
+
+    // ---- v4.0 FK-Safe Agent Prune ----
+
+    /// Computes and optionally commits FK-safe pruning of `Terminated` agents.
+    /// When `dry_run` is `true`, executes in a strictly read-only `BEGIN DEFERRED` transaction.
+    pub fn prune_terminated_agents(
+        &self,
+        older_than_ms: Option<i64>,
+        dry_run: bool,
+        now_ms: i64,
+    ) -> Result<AgentPruneResult, KernelError> {
+        if let Some(ms) = older_than_ms {
+            if ms < 0 {
+                return Err(KernelError::InvalidInput(
+                    "older_than_ms must be non-negative".to_string(),
+                ));
+            }
+        }
+        let cutoff_ms = older_than_ms.map(|age| now_ms.saturating_sub(age));
+
+        if dry_run {
+            let conn = self.lock_conn()?;
+            conn.execute_batch("BEGIN DEFERRED").map_err(db_err)?;
+            let res = (|| -> Result<AgentPruneResult, KernelError> {
+                let (pruned_agents, skipped_agents) = compute_prune_plan(&conn, cutoff_ms)?;
+                if pruned_agents.is_empty() {
+                    return Ok(AgentPruneResult {
+                        dry_run: true,
+                        pruned_agents,
+                        skipped_agents,
+                        deleted_caps: 0,
+                        deleted_pages: 0,
+                        deleted_checkpoints: 0,
+                        deleted_approvals: 0,
+                        deleted_triggers: 0,
+                        deleted_swarm_members: 0,
+                    });
+                }
+                let pruned_set: HashSet<AgentId> = pruned_agents.iter().copied().collect();
+                let deleted_approvals =
+                    count_rows_for_agents(&conn, "pending_approvals", "agent_id", &pruned_set)?;
+                let deleted_triggers =
+                    count_rows_for_agents(&conn, "agent_triggers", "agent_id", &pruned_set)?;
+                let deleted_checkpoints =
+                    count_rows_for_agents(&conn, "agent_checkpoints", "agent_id", &pruned_set)?;
+                let deleted_swarm_members =
+                    count_rows_for_agents(&conn, "swarm_members", "agent_id", &pruned_set)?;
+                let deleted_pages =
+                    count_rows_for_agents(&conn, "vcm_pages", "agent_id", &pruned_set)?;
+                let deleted_caps =
+                    count_rows_for_agents(&conn, "capabilities", "owner_agent_id", &pruned_set)?;
+                Ok(AgentPruneResult {
+                    dry_run: true,
+                    pruned_agents,
+                    skipped_agents,
+                    deleted_caps,
+                    deleted_pages,
+                    deleted_checkpoints,
+                    deleted_approvals,
+                    deleted_triggers,
+                    deleted_swarm_members,
+                })
+            })();
+            let _ = conn.execute_batch("COMMIT");
+            return res;
+        }
+
+        self.with_tx(now_ms, |conn| {
+            let (pruned_agents, skipped_agents) = compute_prune_plan(conn, cutoff_ms)?;
+            if pruned_agents.is_empty() {
+                return Ok(AgentPruneResult {
+                    dry_run: false,
+                    pruned_agents,
+                    skipped_agents,
+                    deleted_caps: 0,
+                    deleted_pages: 0,
+                    deleted_checkpoints: 0,
+                    deleted_approvals: 0,
+                    deleted_triggers: 0,
+                    deleted_swarm_members: 0,
+                });
+            }
+
+            conn.execute_batch(
+                "CREATE TEMP TABLE IF NOT EXISTS _prune_ids (agent_id TEXT PRIMARY KEY);
+                 DELETE FROM _prune_ids;",
+            )
+            .map_err(db_err)?;
+            {
+                let mut ins = conn
+                    .prepare("INSERT INTO _prune_ids (agent_id) VALUES (?1)")
+                    .map_err(db_err)?;
+                for aid in &pruned_agents {
+                    ins.execute(params![aid.to_string()]).map_err(db_err)?;
+                }
+            }
+
+            // 9 reverse-FK statements in exact spec 5D order.
+            let deleted_approvals = conn
+                .execute(
+                    "DELETE FROM pending_approvals WHERE agent_id IN (SELECT agent_id FROM _prune_ids)",
+                    [],
+                )
+                .map_err(db_err)?;
+            let deleted_triggers = conn
+                .execute(
+                    "DELETE FROM agent_triggers WHERE agent_id IN (SELECT agent_id FROM _prune_ids)",
+                    [],
+                )
+                .map_err(db_err)?;
+            let deleted_checkpoints = conn
+                .execute(
+                    "DELETE FROM agent_checkpoints WHERE agent_id IN (SELECT agent_id FROM _prune_ids)",
+                    [],
+                )
+                .map_err(db_err)?;
+            let deleted_swarm_members = conn
+                .execute(
+                    "DELETE FROM swarm_members WHERE agent_id IN (SELECT agent_id FROM _prune_ids)",
+                    [],
+                )
+                .map_err(db_err)?;
+            let deleted_pages = conn
+                .execute(
+                    "DELETE FROM vcm_pages WHERE agent_id IN (SELECT agent_id FROM _prune_ids)",
+                    [],
+                )
+                .map_err(db_err)?;
+            conn.execute(
+                "UPDATE capabilities SET parent_cap_id = NULL WHERE owner_agent_id IN (SELECT agent_id FROM _prune_ids)",
+                [],
+            )
+            .map_err(db_err)?;
+            let deleted_caps = conn
+                .execute(
+                    "DELETE FROM capabilities WHERE owner_agent_id IN (SELECT agent_id FROM _prune_ids)",
+                    [],
+                )
+                .map_err(db_err)?;
+            conn.execute(
+                "UPDATE agents SET parent_id = NULL WHERE agent_id IN (SELECT agent_id FROM _prune_ids)",
+                [],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "DELETE FROM agents WHERE agent_id IN (SELECT agent_id FROM _prune_ids)",
+                [],
+            )
+            .map_err(db_err)?;
+            conn.execute("DELETE FROM _prune_ids", []).map_err(db_err)?;
+
+            Ok(AgentPruneResult {
+                dry_run: false,
+                pruned_agents,
+                skipped_agents,
+                deleted_caps,
+                deleted_pages,
+                deleted_checkpoints,
+                deleted_approvals,
+                deleted_triggers,
+                deleted_swarm_members,
+            })
+        })
+    }
+}
+
+fn row_to_secret_metadata(row: &rusqlite::Row<'_>) -> Result<SecretMetadata, rusqlite::Error> {
+    let name: String = row.get(0)?;
+    let sha256_fingerprint: String = row.get(1)?;
+    let byte_len_i64: i64 = row.get(2)?;
+    let created_at_ms: i64 = row.get(3)?;
+    let updated_at_ms: i64 = row.get(4)?;
+    let byte_len = usize::try_from(byte_len_i64).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            2,
+            rusqlite::types::Type::Integer,
+            format!("negative secret byte_len: {byte_len_i64}").into(),
+        )
+    })?;
+    Ok(SecretMetadata {
+        name,
+        sha256_fingerprint,
+        byte_len,
+        created_at_ms,
+        updated_at_ms,
+    })
+}
+
+fn query_agent_id_set(conn: &Connection, sql: &str) -> Result<HashSet<AgentId>, KernelError> {
+    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(db_err)?;
+    let mut out = HashSet::new();
+    for r in rows {
+        let s = r.map_err(db_err)?;
+        out.insert(AgentId(parse_uuid(&s, "agent_id")?));
+    }
+    Ok(out)
+}
+
+fn query_agent_id_pairs(
+    conn: &Connection,
+    sql: &str,
+) -> Result<Vec<(AgentId, AgentId)>, KernelError> {
+    let mut stmt = conn.prepare(sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+        .map_err(db_err)?;
+    let mut out = Vec::new();
+    for r in rows {
+        let (a, b) = r.map_err(db_err)?;
+        out.push((
+            AgentId(parse_uuid(&a, "agent_id")?),
+            AgentId(parse_uuid(&b, "agent_id")?),
+        ));
+    }
+    Ok(out)
+}
+
+fn count_rows_for_agents(
+    conn: &Connection,
+    table: &str,
+    col: &str,
+    agents: &HashSet<AgentId>,
+) -> Result<usize, KernelError> {
+    let sql = format!("SELECT {col} FROM {table}");
+    let mut stmt = conn.prepare(&sql).map_err(db_err)?;
+    let rows = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(db_err)?;
+    let mut count = 0usize;
+    for r in rows {
+        let s = r.map_err(db_err)?;
+        let aid = AgentId(parse_uuid(&s, col)?);
+        if agents.contains(&aid) {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn compute_prune_plan(
+    conn: &Connection,
+    cutoff_ms: Option<i64>,
+) -> Result<(Vec<AgentId>, Vec<PruneSkippedAgent>), KernelError> {
+    let mut candidates: HashSet<AgentId> = match cutoff_ms {
+        None => query_agent_id_set(
+            conn,
+            "SELECT agent_id FROM agents WHERE state = 'Terminated'",
+        )?,
+        Some(cutoff) => {
+            let mut stmt = conn
+                .prepare("SELECT agent_id FROM agents WHERE state = 'Terminated' AND updated_at_ms <= ?1")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![cutoff], |r| r.get::<_, String>(0))
+                .map_err(db_err)?;
+            let mut set = HashSet::new();
+            for r in rows {
+                let s = r.map_err(db_err)?;
+                set.insert(AgentId(parse_uuid(&s, "agent_id")?));
+            }
+            set
+        }
+    };
+
+    if candidates.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let swarm_coordinators =
+        query_agent_id_set(conn, "SELECT DISTINCT coordinator_id FROM swarms")?;
+    let swarm_posters = query_agent_id_set(conn, "SELECT DISTINCT agent_id FROM swarm_posts")?;
+    let agent_parents = query_agent_id_pairs(
+        conn,
+        "SELECT agent_id, parent_id FROM agents WHERE parent_id IS NOT NULL",
+    )?;
+    let cap_parent_edges = query_agent_id_pairs(
+        conn,
+        "SELECT c_child.owner_agent_id, c_parent.owner_agent_id
+         FROM capabilities c_child
+         JOIN capabilities c_parent ON c_child.parent_cap_id = c_parent.cap_id",
+    )?;
+    let approval_cap_edges = query_agent_id_pairs(
+        conn,
+        "SELECT pa.agent_id, c.owner_agent_id
+         FROM pending_approvals pa
+         JOIN capabilities c ON pa.cap_id = c.cap_id",
+    )?;
+
+    let mut skipped_map: HashMap<AgentId, &'static str> = HashMap::new();
+    let mut exclude = |aid: AgentId, reason: &'static str, cands: &mut HashSet<AgentId>| -> bool {
+        if cands.remove(&aid) {
+            skipped_map.insert(aid, reason);
+            true
+        } else {
+            false
+        }
+    };
+
+    loop {
+        let mut changed = false;
+        let snapshot: Vec<AgentId> = {
+            let mut v: Vec<AgentId> = candidates.iter().copied().collect();
+            v.sort();
+            v
+        };
+        for aid in snapshot {
+            if swarm_coordinators.contains(&aid) {
+                changed |= exclude(aid, "referenced by swarms.coordinator_id", &mut candidates);
+            } else if swarm_posters.contains(&aid) {
+                changed |= exclude(aid, "referenced by swarm_posts.agent_id", &mut candidates);
+            }
+        }
+        for &(child, parent) in &agent_parents {
+            if !candidates.contains(&child) && candidates.contains(&parent) {
+                changed |= exclude(parent, "parent of non-pruned agent", &mut candidates);
+            }
+        }
+        for &(child_owner, parent_owner) in &cap_parent_edges {
+            if !candidates.contains(&child_owner) && candidates.contains(&parent_owner) {
+                changed |= exclude(
+                    parent_owner,
+                    "capability parent of non-pruned agent",
+                    &mut candidates,
+                );
+            }
+        }
+        for &(approval_agent, cap_owner) in &approval_cap_edges {
+            if !candidates.contains(&approval_agent) && candidates.contains(&cap_owner) {
+                changed |= exclude(
+                    cap_owner,
+                    "capability referenced by non-pruned approval",
+                    &mut candidates,
+                );
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let mut pruned_agents: Vec<AgentId> = candidates.into_iter().collect();
+    pruned_agents.sort();
+    let mut skipped_agents: Vec<PruneSkippedAgent> = skipped_map
+        .into_iter()
+        .map(|(agent_id, reason)| PruneSkippedAgent {
+            agent_id,
+            reason: reason.to_string(),
+        })
+        .collect();
+    skipped_agents.sort_by_key(|s| s.agent_id);
+    Ok((pruned_agents, skipped_agents))
 }
 
 #[cfg(test)]
@@ -2442,10 +2998,13 @@ mod tests {
                     priority: 100,
                     initial_scopes: vec![CapabilityScope::Infer {
                         max_tokens_per_turn: 256,
+                        allowed_models: Vec::new(),
                     }],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
+                    model: None,
+                    max_calls_per_minute: None,
                 },
                 1000,
             )
@@ -2530,6 +3089,7 @@ mod tests {
             current_turn: 0,
             created_at_ms: 1,
             updated_at_ms: 1,
+            model: None,
         };
 
         let a_ready = mk("ready", AgentState::Ready);
@@ -2590,6 +3150,8 @@ mod tests {
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
+                    model: None,
+                    max_calls_per_minute: None,
                 },
                 1000,
             )
@@ -2605,11 +3167,13 @@ mod tests {
             parent_cap_id: None,
             scope: CapabilityScope::Infer {
                 max_tokens_per_turn: 64,
+                allowed_models: Vec::new(),
             },
             expires_at_ms: 99_999,
             revoked: false,
             created_at_ms: 2500,
             require_approval: false,
+            max_calls_per_minute: None,
         };
         store.save_cap(&cap, 2500).unwrap();
         assert_eq!(store.load_last_seen_ms().unwrap(), Some(2500));
@@ -2674,6 +3238,8 @@ mod tests {
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
+                    model: None,
+                    max_calls_per_minute: None,
                 },
                 1000,
             )
@@ -2716,10 +3282,13 @@ mod tests {
                     priority: 100,
                     initial_scopes: vec![CapabilityScope::Infer {
                         max_tokens_per_turn: 64,
+                        allowed_models: Vec::new(),
                     }],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
+                    model: None,
+                    max_calls_per_minute: None,
                 },
                 1000,
             )
@@ -2740,5 +3309,521 @@ mod tests {
         assert_eq!(a.name, "fk-ele-renamed");
         assert_eq!(loaded.caps.len(), 1);
         assert_eq!(loaded.pages_by_agent[&aid].len(), 1);
+    }
+
+    fn mk_test_agent(
+        name: &str,
+        state: AgentState,
+        parent_id: Option<AgentId>,
+        updated_at_ms: i64,
+    ) -> AgentInfo {
+        AgentInfo {
+            agent_id: AgentId::new(),
+            name: name.into(),
+            role: AgentRole::Elephant,
+            parent_id,
+            state,
+            priority: 100,
+            token_budget_total: 1000,
+            token_budget_used: 0,
+            max_context_tokens: 1024,
+            current_turn: 0,
+            created_at_ms: 100,
+            updated_at_ms,
+            model: Some("gpt-4o-mini".into()),
+        }
+    }
+
+    fn mk_test_cap(owner: AgentId, parent: Option<CapId>, mcpm: Option<u32>) -> CapabilityRecord {
+        CapabilityRecord {
+            cap_id: CapId::new(),
+            owner_agent_id: owner,
+            parent_cap_id: parent,
+            scope: CapabilityScope::Infer {
+                max_tokens_per_turn: 128,
+                allowed_models: Vec::new(),
+            },
+            expires_at_ms: 999_999,
+            revoked: false,
+            created_at_ms: 100,
+            require_approval: false,
+            max_calls_per_minute: mcpm,
+        }
+    }
+
+    #[test]
+    fn model_and_rate_limit_roundtrip_and_invalid_mcpm_rejected() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        let mut agent = mk_test_agent("m-agent", AgentState::Ready, None, 100);
+        agent.model = Some("anthropic/claude".into());
+        store.save_agent(&agent).unwrap();
+        let cap = mk_test_cap(agent.agent_id, None, Some(12));
+        store.save_cap(&cap, 101).unwrap();
+
+        let loaded = store.load_all().unwrap();
+        assert_eq!(loaded.agents[0].model.as_deref(), Some("anthropic/claude"));
+        assert_eq!(loaded.caps[0].max_calls_per_minute, Some(12));
+
+        // ON CONFLICT DO UPDATE updates both fields.
+        agent.model = Some("openai/gpt-4o".into());
+        agent.updated_at_ms = 200;
+        store.save_agent(&agent).unwrap();
+        let mut cap2 = cap.clone();
+        cap2.max_calls_per_minute = Some(30);
+        store.save_cap(&cap2, 201).unwrap();
+
+        let loaded2 = store.load_all().unwrap();
+        assert_eq!(loaded2.agents[0].model.as_deref(), Some("openai/gpt-4o"));
+        assert_eq!(loaded2.caps[0].max_calls_per_minute, Some(30));
+
+        // > u32::MAX rejected by load_all.
+        {
+            let conn = store.lock_conn().unwrap();
+            conn.execute(
+                "UPDATE capabilities SET max_calls_per_minute = ?1 WHERE cap_id = ?2",
+                params![i64::from(u32::MAX) + 1, cap.cap_id.to_string()],
+            )
+            .unwrap();
+        }
+        assert!(matches!(store.load_all(), Err(KernelError::Storage(_))));
+
+        // 0 rejected by CHECK constraint.
+        let bad_cap = mk_test_cap(agent.agent_id, None, Some(0));
+        assert!(store.save_cap(&bad_cap, 300).is_err());
+    }
+
+    #[test]
+    fn secret_crud_rotation_at_max_and_delete() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        assert_eq!(store.count_secrets().unwrap(), 0);
+        assert!(store.list_secret_metadata().unwrap().is_empty());
+        assert!(store.load_secret_value("missing").unwrap().is_none());
+
+        let m1 = store
+            .upsert_secret("b_key", "secret-val-1", "fp1", 12, 1000)
+            .unwrap();
+        assert_eq!(m1.created_at_ms, 1000);
+        assert_eq!(m1.updated_at_ms, 1000);
+        assert_eq!(m1.byte_len, 12);
+
+        // Rotate preserves created_at_ms and updates value/fingerprint/updated_at_ms.
+        let m2 = store
+            .upsert_secret("b_key", "secret-val-2222", "fp2", 15, 2000)
+            .unwrap();
+        assert_eq!(m2.created_at_ms, 1000);
+        assert_eq!(m2.updated_at_ms, 2000);
+        assert_eq!(m2.sha256_fingerprint, "fp2");
+        assert_eq!(m2.byte_len, 15);
+        assert_eq!(
+            store.load_secret_value("b_key").unwrap().unwrap().as_str(),
+            "secret-val-2222"
+        );
+
+        // Fill to MAX_SECRETS.
+        for i in 1..MAX_SECRETS {
+            store
+                .upsert_secret(&format!("k_{i:02}"), "12345678", "fp", 8, 3000 + i as i64)
+                .unwrap();
+        }
+        assert_eq!(store.count_secrets().unwrap(), MAX_SECRETS as u64);
+
+        // New name fails with MaxSecretsReached(64).
+        let err = store
+            .upsert_secret("overflow", "12345678", "fp", 8, 9000)
+            .expect_err("65th secret must fail");
+        assert!(matches!(err, KernelError::MaxSecretsReached(64)));
+
+        // Rotating an existing name succeeds at 64.
+        let rot = store
+            .upsert_secret("k_01", "rotated-val", "fp-rot", 11, 9001)
+            .unwrap();
+        assert_eq!(rot.sha256_fingerprint, "fp-rot");
+        assert_eq!(store.count_secrets().unwrap(), MAX_SECRETS as u64);
+
+        // Ordered by name ASC.
+        let metas = store.list_secret_metadata().unwrap();
+        assert_eq!(metas.len(), MAX_SECRETS);
+        let names: Vec<&str> = metas.iter().map(|m| m.name.as_str()).collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert_eq!(metas[0].name, "b_key");
+
+        // Delete existing & non-existing.
+        assert!(store.delete_secret("b_key", 9100).unwrap());
+        assert!(!store.delete_secret("b_key", 9101).unwrap());
+        assert!(store.load_secret_value("b_key").unwrap().is_none());
+        assert_eq!(store.count_secrets().unwrap(), (MAX_SECRETS - 1) as u64);
+    }
+
+    #[test]
+    fn budget_top_up_states_overflow_and_terminal_guard() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        // Missing agent -> AgentNotFound.
+        assert!(matches!(
+            store.persist_budget_top_up(AgentId::new(), 100, false, 100),
+            Err(KernelError::AgentNotFound(_))
+        ));
+
+        let a_ready = mk_test_agent("r", AgentState::Ready, None, 10);
+        let a_paused = mk_test_agent("p", AgentState::Paused, None, 10);
+        let a_inter = mk_test_agent("i", AgentState::Interrupted, None, 10);
+        let a_pre = mk_test_agent("pre", AgentState::Preempted, None, 10);
+        let a_inf = mk_test_agent("inf", AgentState::Inferring, None, 10);
+        let a_wait = mk_test_agent("wait", AgentState::WaitingTool, None, 10);
+        let a_term = mk_test_agent("term", AgentState::Terminated, None, 10);
+        for a in [
+            &a_ready, &a_paused, &a_inter, &a_pre, &a_inf, &a_wait, &a_term,
+        ] {
+            store.save_agent(a).unwrap();
+        }
+
+        // Quiescent states succeed.
+        store
+            .persist_budget_top_up(a_ready.agent_id, 500, false, 20)
+            .unwrap();
+        store
+            .persist_budget_top_up(a_paused.agent_id, 500, false, 21)
+            .unwrap();
+        store
+            .persist_budget_top_up(a_inter.agent_id, 500, false, 22)
+            .unwrap();
+        // Preempted without resume stays Preempted.
+        store
+            .persist_budget_top_up(a_pre.agent_id, 250, false, 23)
+            .unwrap();
+        let by_id: HashMap<_, _> = store
+            .load_all()
+            .unwrap()
+            .agents
+            .into_iter()
+            .map(|a| (a.agent_id, a))
+            .collect();
+        assert_eq!(by_id[&a_ready.agent_id].token_budget_total, 1500);
+        assert_eq!(by_id[&a_paused.agent_id].state, AgentState::Paused);
+        assert_eq!(by_id[&a_inter.agent_id].state, AgentState::Interrupted);
+        assert_eq!(by_id[&a_pre.agent_id].token_budget_total, 1250);
+        assert_eq!(by_id[&a_pre.agent_id].state, AgentState::Preempted);
+
+        // Preempted with resumed=true transitions to Ready.
+        store
+            .persist_budget_top_up(a_pre.agent_id, 250, true, 24)
+            .unwrap();
+        let by_id2: HashMap<_, _> = store
+            .load_all()
+            .unwrap()
+            .agents
+            .into_iter()
+            .map(|a| (a.agent_id, a))
+            .collect();
+        assert_eq!(by_id2[&a_pre.agent_id].token_budget_total, 1500);
+        assert_eq!(by_id2[&a_pre.agent_id].state, AgentState::Ready);
+
+        // Non-quiescent / terminal states rejected with AgentNotReady.
+        for (a, expected) in [
+            (&a_inf, AgentState::Inferring),
+            (&a_wait, AgentState::WaitingTool),
+            (&a_term, AgentState::Terminated),
+        ] {
+            let err = store
+                .persist_budget_top_up(a.agent_id, 100, true, 30)
+                .expect_err("non-quiescent agent must fail");
+            assert!(matches!(
+                err,
+                KernelError::AgentNotReady { state, .. } if state == expected
+            ));
+        }
+
+        // i64 overflow guards (both add_tokens > i64::MAX and total + add > i64::MAX).
+        assert!(matches!(
+            store.persist_budget_top_up(a_ready.agent_id, (i64::MAX as u64) + 1, false, 40),
+            Err(KernelError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            store.persist_budget_top_up(a_ready.agent_id, i64::MAX as u64, false, 41),
+            Err(KernelError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn prune_terminated_agents_dry_run_fk_rules_and_intra_set_cleanup() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+
+        // Negative older_than_ms rejected.
+        assert!(matches!(
+            store.prune_terminated_agents(Some(-1), true, 1000),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        let live = mk_test_agent("live", AgentState::Ready, None, 100);
+        let term_new = mk_test_agent("term-new", AgentState::Terminated, None, 950);
+        let term_coord = mk_test_agent("coord", AgentState::Terminated, None, 100);
+        let term_poster = mk_test_agent("poster", AgentState::Terminated, None, 100);
+        let term_parent_of_live = mk_test_agent("parent-live", AgentState::Terminated, None, 100);
+        let live_child = mk_test_agent(
+            "live-child",
+            AgentState::Ready,
+            Some(term_parent_of_live.agent_id),
+            100,
+        );
+        let term_cap_parent = mk_test_agent("cap-parent", AgentState::Terminated, None, 100);
+        let term_approval_owner = mk_test_agent("app-owner", AgentState::Terminated, None, 100);
+
+        // Intra-set parent/child pair (both Terminated & old, no external refs) -> BOTH pruned!
+        let prune_parent = mk_test_agent("prune-p", AgentState::Terminated, None, 100);
+        let prune_child = mk_test_agent(
+            "prune-c",
+            AgentState::Terminated,
+            Some(prune_parent.agent_id),
+            100,
+        );
+
+        for a in [
+            &live,
+            &term_new,
+            &term_coord,
+            &term_poster,
+            &term_parent_of_live,
+            &live_child,
+            &term_cap_parent,
+            &term_approval_owner,
+            &prune_parent,
+            &prune_child,
+        ] {
+            store.save_agent(a).unwrap();
+        }
+
+        // Rule 1: swarm coordinator; Rule 2: swarm poster; plus swarm_members row for prune_child.
+        let swarm_id = SwarmId::new();
+        let coord_cap = mk_test_cap(term_coord.agent_id, None, None);
+        store
+            .persist_swarm_create_with_cap(
+                &SwarmInfo {
+                    swarm_id,
+                    name: "s1".into(),
+                    coordinator_id: term_coord.agent_id,
+                    state: SwarmState::Active,
+                    max_members: 10,
+                    max_posts: 10,
+                    post_count: 0,
+                    member_count: 1,
+                    created_at_ms: 100,
+                    updated_at_ms: 100,
+                },
+                &SwarmMemberInfo {
+                    swarm_id,
+                    agent_id: term_coord.agent_id,
+                    role_label: "coord".into(),
+                    active: true,
+                    joined_at_ms: 100,
+                },
+                &coord_cap,
+                100,
+            )
+            .unwrap();
+        store
+            .persist_swarm_join(
+                &SwarmMemberInfo {
+                    swarm_id,
+                    agent_id: prune_child.agent_id,
+                    role_label: "worker".into(),
+                    active: false,
+                    joined_at_ms: 101,
+                },
+                101,
+            )
+            .unwrap();
+        store
+            .persist_swarm_post(
+                &SwarmPostView {
+                    swarm_id,
+                    seq: 1,
+                    agent_id: term_poster.agent_id,
+                    body: "hi".into(),
+                    mentions: vec![],
+                    created_at_ms: 102,
+                },
+                102,
+            )
+            .unwrap();
+
+        // Rule 4: capability owned by live references parent cap owned by term_cap_parent.
+        let parent_cap = mk_test_cap(term_cap_parent.agent_id, None, None);
+        let child_cap = mk_test_cap(live.agent_id, Some(parent_cap.cap_id), None);
+        store.save_cap(&parent_cap, 100).unwrap();
+        store.save_cap(&child_cap, 100).unwrap();
+
+        // Rule 5: pending approval for live references cap owned by term_approval_owner.
+        let app_cap = mk_test_cap(term_approval_owner.agent_id, None, None);
+        store.save_cap(&app_cap, 100).unwrap();
+        store
+            .persist_pending_approval(&PendingApprovalRecord {
+                approval_id: ApprovalId::new(),
+                agent_id: live.agent_id,
+                cap_id: app_cap.cap_id,
+                tool_name: "exec".into(),
+                action_summary: "ls".into(),
+                args_sha256: "abc".into(),
+                turn_gen: 1,
+                status: ApprovalStatus::Pending,
+                decision_note: None,
+                created_at_ms: 100,
+                expires_at_ms: 99999,
+                decided_at_ms: None,
+            })
+            .unwrap();
+
+        // Rows attached to intra-set pruned agents (including intra-set cap parent/child).
+        let p_cap = mk_test_cap(prune_parent.agent_id, None, None);
+        let c_cap = mk_test_cap(prune_child.agent_id, Some(p_cap.cap_id), None);
+        store.save_cap(&p_cap, 100).unwrap();
+        store.save_cap(&c_cap, 100).unwrap();
+        store
+            .save_page(&VcmPage {
+                page_id: PageId::new(),
+                agent_id: prune_parent.agent_id,
+                zone: VcmZone::PinnedSystem,
+                seq: 0,
+                role: MessageRole::System,
+                content: "sys".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                tool_group_id: None,
+                token_count: 1,
+                priority: 100,
+                last_accessed_turn: 0,
+                evicted: false,
+                created_at_ms: 100,
+                summary_covers_until_seq: None,
+            })
+            .unwrap();
+        store
+            .persist_checkpoint(
+                &CheckpointInfo {
+                    checkpoint_id: CheckpointId::new(),
+                    agent_id: prune_parent.agent_id,
+                    label: "cp".into(),
+                    cutoff_seq: 0,
+                    current_turn: 0,
+                    token_budget_used_at_cp: 0,
+                    chars_per_token_milli: 4000,
+                    resident_page_count: 0,
+                    created_at_ms: 100,
+                },
+                &[],
+            )
+            .unwrap();
+        store
+            .persist_pending_approval(&PendingApprovalRecord {
+                approval_id: ApprovalId::new(),
+                agent_id: prune_child.agent_id,
+                cap_id: c_cap.cap_id,
+                tool_name: "exec".into(),
+                action_summary: "x".into(),
+                args_sha256: "def".into(),
+                turn_gen: 1,
+                status: ApprovalStatus::Denied,
+                decision_note: None,
+                created_at_ms: 100,
+                expires_at_ms: 9999,
+                decided_at_ms: Some(101),
+            })
+            .unwrap();
+        store
+            .persist_trigger_create(&TriggerInfo {
+                trigger_id: TriggerId::new(),
+                agent_id: prune_child.agent_id,
+                name: "t1".into(),
+                kind: TriggerKind::Interval {
+                    interval_ms: 60_000,
+                },
+                prompt: "ping".into(),
+                state: TriggerState::Disabled,
+                cooldown_ms: 1000,
+                max_fires: 5,
+                fire_count: 0,
+                max_steps: 1,
+                consecutive_failures: 0,
+                last_fired_at_ms: None,
+                next_fire_ms: None,
+                last_seen_seq: 0,
+                created_at_ms: 100,
+                updated_at_ms: 100,
+            })
+            .unwrap();
+
+        // Dry run with older_than_ms=500 at now_ms=1000 (cutoff=500): excludes term_new (950).
+        let dry = store
+            .prune_terminated_agents(Some(500), true, 1000)
+            .unwrap();
+        assert!(dry.dry_run);
+        let mut expected_pruned = vec![prune_parent.agent_id, prune_child.agent_id];
+        expected_pruned.sort();
+        assert_eq!(dry.pruned_agents, expected_pruned);
+        assert_eq!(dry.deleted_caps, 2);
+        assert_eq!(dry.deleted_pages, 1);
+        assert_eq!(dry.deleted_checkpoints, 1);
+        assert_eq!(dry.deleted_approvals, 1);
+        assert_eq!(dry.deleted_triggers, 1);
+        assert_eq!(dry.deleted_swarm_members, 1);
+
+        let reasons: HashMap<AgentId, String> = dry
+            .skipped_agents
+            .iter()
+            .map(|s| (s.agent_id, s.reason.clone()))
+            .collect();
+        assert!(!reasons.contains_key(&term_new.agent_id));
+        assert_eq!(reasons.len(), 5);
+        assert_eq!(
+            reasons[&term_coord.agent_id],
+            "referenced by swarms.coordinator_id"
+        );
+        assert_eq!(
+            reasons[&term_poster.agent_id],
+            "referenced by swarm_posts.agent_id"
+        );
+        assert_eq!(
+            reasons[&term_parent_of_live.agent_id],
+            "parent of non-pruned agent"
+        );
+        assert_eq!(
+            reasons[&term_cap_parent.agent_id],
+            "capability parent of non-pruned agent"
+        );
+        assert_eq!(
+            reasons[&term_approval_owner.agent_id],
+            "capability referenced by non-pruned approval"
+        );
+        // Sorted deterministically by AgentId asc.
+        let skipped_ids: Vec<AgentId> = dry.skipped_agents.iter().map(|s| s.agent_id).collect();
+        let mut sorted_skipped = skipped_ids.clone();
+        sorted_skipped.sort();
+        assert_eq!(skipped_ids, sorted_skipped);
+
+        // Dry run wrote nothing.
+        assert_eq!(store.load_all().unwrap().agents.len(), 10);
+
+        // Commit run matches dry run exactly.
+        let committed = store
+            .prune_terminated_agents(Some(500), false, 1000)
+            .unwrap();
+        assert!(!committed.dry_run);
+        assert_eq!(committed.pruned_agents, dry.pruned_agents);
+        assert_eq!(committed.skipped_agents, dry.skipped_agents);
+        assert_eq!(committed.deleted_caps, 2);
+        assert_eq!(committed.deleted_pages, 1);
+        assert_eq!(committed.deleted_checkpoints, 1);
+        assert_eq!(committed.deleted_approvals, 1);
+        assert_eq!(committed.deleted_triggers, 1);
+        assert_eq!(committed.deleted_swarm_members, 1);
+        assert_eq!(store.load_all().unwrap().agents.len(), 8);
+        assert_eq!(store.count_checkpoints().unwrap(), 0);
     }
 }

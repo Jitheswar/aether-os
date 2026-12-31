@@ -1,0 +1,1258 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aether_kernel::cap::validate_model_name;
+use aether_kernel::infer::{
+    CassetteProvider, DeterministicProvider, InferenceProvider, InferenceRequest, InferenceResponse,
+};
+use aether_kernel::KernelError;
+use aether_proto::{ProviderHealth, ProviderProfileInfo};
+
+use crate::daemon::DaemonError;
+use crate::openai::OpenAiCompatProvider;
+use crate::{
+    FileCassetteStore, ProviderConfig, ProviderProfileSpec, ProviderRegistryConfig,
+    ProviderResilienceConfig,
+};
+
+/// Maximum number of configured provider profiles in a [`ProviderRegistry`].
+pub const MAX_PROVIDERS: usize = 16;
+/// Maximum byte length of a provider profile name.
+pub const MAX_PROVIDER_NAME_LEN: usize = 64;
+
+/// Metadata describing which provider profile and model actually answered a routed request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutedMeta {
+    pub provider_name: String,
+    pub provider_kind: &'static str,
+    pub model: String,
+    pub used_fallback: bool,
+}
+
+/// Capability authorization returned by the caller's `authorize_fallback` closure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FallbackAuth {
+    pub max_tokens_per_turn: u32,
+}
+
+struct ProviderProfile {
+    name: String,
+    provider: Arc<dyn InferenceProvider>,
+    default_model: String,
+    models: Vec<String>,
+    fallback_provider: Option<String>,
+    fallback_model: Option<String>,
+}
+
+/// Multi-provider router with fail-closed fallback authorization.
+///
+/// Intentionally does **not** implement `InferenceProvider` so callers cannot bypass
+/// `authorize_fallback` via an unrouted `complete(req)` call.
+pub struct ProviderRegistry {
+    default_provider: String,
+    profiles: BTreeMap<String, ProviderProfile>,
+    model_to_profile: BTreeMap<String, String>,
+}
+
+/// Validates a provider profile name against `[A-Za-z0-9._-]{1,64}`.
+pub fn validate_provider_name(name: &str) -> Result<(), DaemonError> {
+    if name.is_empty() || name.len() > MAX_PROVIDER_NAME_LEN {
+        return Err(DaemonError::InvalidConfig(format!(
+            "provider name must be 1..={MAX_PROVIDER_NAME_LEN} bytes, got {}",
+            name.len()
+        )));
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(DaemonError::InvalidConfig(format!(
+            "provider name '{name}' contains invalid characters (allowed: [A-Za-z0-9._-])"
+        )));
+    }
+    Ok(())
+}
+
+/// Constructs a single `InferenceProvider` and its resolved default model string.
+pub fn build_provider(
+    cfg: ProviderConfig,
+    retries_counter: Arc<AtomicU64>,
+    resilience: Option<&ProviderResilienceConfig>,
+) -> Result<(Arc<dyn InferenceProvider>, String), DaemonError> {
+    match cfg {
+        ProviderConfig::Deterministic => Ok((
+            Arc::new(DeterministicProvider::new()),
+            "deterministic".into(),
+        )),
+        ProviderConfig::OpenAi {
+            base_url,
+            api_key,
+            model,
+        } => {
+            let mut p = OpenAiCompatProvider::new(base_url, api_key, model)?
+                .with_retries_counter(retries_counter);
+            if let Some(r) = resilience {
+                p = p.with_resilience_config(
+                    r.max_retries,
+                    Duration::from_millis(r.base_backoff_ms),
+                    r.failure_threshold,
+                    Duration::from_millis(r.circuit_cooldown_ms),
+                );
+            }
+            let m = p.model().to_string();
+            Ok((Arc::new(p), m))
+        }
+        ProviderConfig::Cassette { dir, mode, inner } => {
+            let (inner_p, model) = build_provider(*inner, retries_counter, resilience)?;
+            let store = FileCassetteStore::new(dir)?;
+            Ok((
+                Arc::new(CassetteProvider::new(inner_p, Arc::new(store), mode)),
+                model,
+            ))
+        }
+    }
+}
+
+impl ProviderRegistry {
+    /// Validates and builds a [`ProviderRegistry`] from a [`ProviderRegistryConfig`].
+    pub fn build(
+        cfg: ProviderRegistryConfig,
+        _state_dir: &Path,
+        retries_counter: Arc<AtomicU64>,
+    ) -> Result<Self, DaemonError> {
+        let ProviderRegistryConfig {
+            default_provider,
+            profiles: specs,
+        } = cfg;
+
+        if specs.is_empty() {
+            return Err(DaemonError::InvalidConfig(
+                "provider registry must configure at least 1 profile".to_string(),
+            ));
+        }
+        if specs.len() > MAX_PROVIDERS {
+            return Err(DaemonError::InvalidConfig(format!(
+                "provider registry supports at most {MAX_PROVIDERS} profiles, got {}",
+                specs.len()
+            )));
+        }
+
+        // First pass: validate names, model ownership, and build provider instances.
+        let mut model_to_profile: BTreeMap<String, String> = BTreeMap::new();
+        let mut profiles: BTreeMap<String, ProviderProfile> = BTreeMap::new();
+
+        for (name, spec) in specs {
+            validate_provider_name(&name)?;
+            validate_provider_spec_models_and_kind(&name, &spec, &mut model_to_profile)?;
+
+            let ProviderProfileSpec {
+                provider,
+                default_model,
+                models,
+                fallback_provider,
+                fallback_model,
+                resilience,
+            } = spec;
+
+            let mut dedup_models = Vec::with_capacity(models.len() + 1);
+            dedup_models.push(default_model.clone());
+            for m in models {
+                if !dedup_models.contains(&m) {
+                    dedup_models.push(m);
+                }
+            }
+
+            let (built, _) = build_provider(provider, retries_counter.clone(), resilience.as_ref())
+                .map_err(|e| match e {
+                    DaemonError::Kernel(ke) => DaemonError::InvalidConfig(format!(
+                        "provider '{name}' configuration invalid: {ke}"
+                    )),
+                    other => other,
+                })?;
+
+            profiles.insert(
+                name.clone(),
+                ProviderProfile {
+                    name,
+                    provider: built,
+                    default_model,
+                    models: dedup_models,
+                    fallback_provider,
+                    fallback_model,
+                },
+            );
+        }
+
+        if !profiles.contains_key(&default_provider) {
+            return Err(DaemonError::InvalidConfig(format!(
+                "default_provider '{default_provider}' does not match any configured profile"
+            )));
+        }
+
+        // Second pass: validate fallback references now that all profiles & model claims exist.
+        for (name, profile) in &profiles {
+            if let Some(fb_model) = &profile.fallback_model {
+                let Some(fb_name) = &profile.fallback_provider else {
+                    return Err(DaemonError::InvalidConfig(format!(
+                        "provider '{name}' sets fallback_model '{fb_model}' without fallback_provider"
+                    )));
+                };
+                validate_model_name(fb_model).map_err(|e| {
+                    DaemonError::InvalidConfig(format!(
+                        "provider '{name}' has invalid fallback_model '{fb_model}': {e}"
+                    ))
+                })?;
+                if let Some(owner) = model_to_profile.get(fb_model) {
+                    if owner != fb_name {
+                        return Err(DaemonError::InvalidConfig(format!(
+                            "provider '{name}' fallback_model '{fb_model}' is claimed by '{owner}', not fallback_provider '{fb_name}'"
+                        )));
+                    }
+                }
+            }
+            if let Some(fb_name) = &profile.fallback_provider {
+                if fb_name == name {
+                    return Err(DaemonError::InvalidConfig(format!(
+                        "provider '{name}' cannot configure itself as fallback_provider"
+                    )));
+                }
+                if !profiles.contains_key(fb_name) {
+                    return Err(DaemonError::InvalidConfig(format!(
+                        "provider '{name}' fallback_provider '{fb_name}' does not exist"
+                    )));
+                }
+            }
+        }
+
+        Ok(Self {
+            default_provider,
+            profiles,
+            model_to_profile,
+        })
+    }
+
+    /// Wraps a single v3 [`ProviderConfig`] into a single-profile registry named `"default"`.
+    pub fn from_single(
+        cfg: ProviderConfig,
+        retries_counter: Arc<AtomicU64>,
+    ) -> Result<Self, DaemonError> {
+        let (provider, default_model) = build_provider(cfg, retries_counter, None)?;
+        let name = "default".to_string();
+        let mut profiles = BTreeMap::new();
+        let mut model_to_profile = BTreeMap::new();
+        model_to_profile.insert(default_model.clone(), name.clone());
+        profiles.insert(
+            name.clone(),
+            ProviderProfile {
+                name: name.clone(),
+                provider,
+                default_model: default_model.clone(),
+                models: vec![default_model],
+                fallback_provider: None,
+                fallback_model: None,
+            },
+        );
+        Ok(Self {
+            default_provider: name,
+            profiles,
+            model_to_profile,
+        })
+    }
+
+    /// Test helper constructing a registry from arbitrary pre-built `InferenceProvider`s.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub(crate) fn from_test_profiles(
+        default_provider: String,
+        entries: Vec<(
+            String,
+            Arc<dyn InferenceProvider>,
+            String,
+            Vec<String>,
+            Option<String>,
+            Option<String>,
+        )>,
+    ) -> Self {
+        let mut profiles = BTreeMap::new();
+        let mut model_to_profile = BTreeMap::new();
+        for (name, provider, default_model, models, fallback_provider, fallback_model) in entries {
+            let mut dedup_models = Vec::with_capacity(models.len() + 1);
+            dedup_models.push(default_model.clone());
+            model_to_profile.insert(default_model.clone(), name.clone());
+            for m in models {
+                model_to_profile.insert(m.clone(), name.clone());
+                if !dedup_models.contains(&m) {
+                    dedup_models.push(m);
+                }
+            }
+            profiles.insert(
+                name.clone(),
+                ProviderProfile {
+                    name,
+                    provider,
+                    default_model,
+                    models: dedup_models,
+                    fallback_provider,
+                    fallback_model,
+                },
+            );
+        }
+        Self {
+            default_provider,
+            profiles,
+            model_to_profile,
+        }
+    }
+
+    pub fn default_provider_kind(&self) -> &'static str {
+        self.profiles[&self.default_provider].provider.name()
+    }
+
+    pub fn default_model(&self) -> &str {
+        &self.profiles[&self.default_provider].default_model
+    }
+
+    pub fn knows_model(&self, model: &str) -> bool {
+        self.model_to_profile.contains_key(model)
+    }
+
+    pub fn list_profiles(&self) -> Vec<ProviderProfileInfo> {
+        // BTreeMap iterates in ascending profile name order.
+        self.profiles
+            .values()
+            .map(|p| ProviderProfileInfo {
+                name: p.name.clone(),
+                kind: p.provider.name().to_string(),
+                default_model: p.default_model.clone(),
+                models: p.models.clone(),
+                is_default: p.name == self.default_provider,
+                circuit_open: p.provider.is_circuit_open(),
+                fallback_provider: p.fallback_provider.clone(),
+                fallback_model: p.fallback_model.clone(),
+            })
+            .collect()
+    }
+
+    pub fn health_circuits(&self) -> Vec<ProviderHealth> {
+        self.profiles
+            .values()
+            .map(|p| ProviderHealth {
+                name: p.name.clone(),
+                kind: p.provider.name().to_string(),
+                circuit_open: p.provider.is_circuit_open(),
+            })
+            .collect()
+    }
+
+    /// Returns `true` only when the default profile's circuit is open AND (it has no fallback
+    /// OR its fallback profile's circuit is also open), OR when every configured profile's
+    /// circuit is open.
+    pub fn is_default_serving_degraded(&self) -> bool {
+        if self.profiles.values().all(|p| p.provider.is_circuit_open()) {
+            return true;
+        }
+        let default = &self.profiles[&self.default_provider];
+        if !default.provider.is_circuit_open() {
+            return false;
+        }
+        match &default.fallback_provider {
+            None => true,
+            Some(fb_name) => self
+                .profiles
+                .get(fb_name)
+                .is_none_or(|fb| fb.provider.is_circuit_open()),
+        }
+    }
+
+    /// Routes `req` to the profile claiming `req.model` (or the default profile if unknown).
+    ///
+    /// On primary outage (`KernelError::InferenceUnavailable` or open circuit breaker), executes
+    /// at most one fallback hop if configured and `authorize_fallback(&fb_model)` returns `Ok`.
+    /// Non-outage errors propagate immediately without fallback.
+    pub async fn complete_routed<F>(
+        &self,
+        req: InferenceRequest,
+        authorize_fallback: F,
+    ) -> Result<(InferenceResponse, RoutedMeta), KernelError>
+    where
+        F: FnOnce(&str) -> Result<FallbackAuth, KernelError>,
+    {
+        let primary_name = self
+            .model_to_profile
+            .get(&req.model)
+            .unwrap_or(&self.default_provider);
+        let primary = &self.profiles[primary_name];
+
+        let (primary_err, fallback_req_base) = if primary.provider.is_circuit_open() {
+            (
+                KernelError::InferenceUnavailable(format!(
+                    "provider '{}' circuit breaker is open",
+                    primary.name
+                )),
+                req,
+            )
+        } else {
+            let saved_req = if primary.fallback_provider.is_some() {
+                Some(req.clone())
+            } else {
+                None
+            };
+            let used_model = if req.model.trim().is_empty() {
+                primary.default_model.clone()
+            } else {
+                req.model.clone()
+            };
+            match primary.provider.complete(req).await {
+                Ok(resp) => {
+                    return Ok((
+                        resp,
+                        RoutedMeta {
+                            provider_name: primary.name.clone(),
+                            provider_kind: primary.provider.name(),
+                            model: used_model,
+                            used_fallback: false,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    if !matches!(err, KernelError::InferenceUnavailable(_)) {
+                        return Err(err);
+                    }
+                    match saved_req {
+                        Some(r) => (err, r),
+                        None => return Err(err),
+                    }
+                }
+            }
+        };
+
+        let Some(fb_name) = &primary.fallback_provider else {
+            return Err(primary_err);
+        };
+        let Some(fb) = self.profiles.get(fb_name) else {
+            return Err(primary_err);
+        };
+
+        let fb_model = primary
+            .fallback_model
+            .clone()
+            .unwrap_or_else(|| fb.default_model.clone());
+        let auth = authorize_fallback(&fb_model)?;
+
+        let mut fallback_req = fallback_req_base;
+        fallback_req.model = fb_model.clone();
+        fallback_req.max_tokens = fallback_req.max_tokens.min(auth.max_tokens_per_turn);
+
+        let resp = fb.provider.complete(fallback_req).await?;
+        Ok((
+            resp,
+            RoutedMeta {
+                provider_name: fb.name.clone(),
+                provider_kind: fb.provider.name(),
+                model: fb_model,
+                used_fallback: true,
+            },
+        ))
+    }
+}
+
+fn validate_provider_spec_models_and_kind(
+    name: &str,
+    spec: &ProviderProfileSpec,
+    model_to_profile: &mut BTreeMap<String, String>,
+) -> Result<(), DaemonError> {
+    validate_model_name(&spec.default_model).map_err(|e| {
+        DaemonError::InvalidConfig(format!(
+            "provider '{name}' has invalid default_model '{}': {e}",
+            spec.default_model
+        ))
+    })?;
+    claim_model(name, &spec.default_model, model_to_profile)?;
+    for m in &spec.models {
+        validate_model_name(m).map_err(|e| {
+            DaemonError::InvalidConfig(format!("provider '{name}' has invalid model '{m}': {e}"))
+        })?;
+        claim_model(name, m, model_to_profile)?;
+    }
+
+    match &spec.provider {
+        ProviderConfig::Deterministic => {}
+        ProviderConfig::OpenAi { base_url, .. } => {
+            if base_url.trim().is_empty() {
+                return Err(DaemonError::InvalidConfig(format!(
+                    "openai provider '{name}' requires non-empty base_url"
+                )));
+            }
+        }
+        ProviderConfig::Cassette { inner, .. } => {
+            if let ProviderConfig::OpenAi { base_url, .. } = inner.as_ref() {
+                if base_url.trim().is_empty() {
+                    return Err(DaemonError::InvalidConfig(format!(
+                        "cassette provider '{name}' with openai inner requires non-empty base_url"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn claim_model(
+    profile_name: &str,
+    model: &str,
+    model_to_profile: &mut BTreeMap<String, String>,
+) -> Result<(), DaemonError> {
+    if let Some(existing) = model_to_profile.get(model) {
+        if existing != profile_name {
+            return Err(DaemonError::InvalidConfig(format!(
+                "model '{model}' is claimed by both '{existing}' and '{profile_name}'"
+            )));
+        }
+        return Ok(());
+    }
+    model_to_profile.insert(model.to_string(), profile_name.to_string());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    use aether_kernel::infer::{CassetteMode, FinishReason, InferenceMessage};
+    use aether_proto::MessageRole;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_req(model: &str, max_tokens: u32) -> InferenceRequest {
+        InferenceRequest {
+            model: model.to_string(),
+            messages: vec![InferenceMessage {
+                role: MessageRole::User,
+                content: "hello".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            tools: vec![],
+            max_tokens,
+            temperature: 0.0,
+        }
+    }
+
+    struct MockProvider {
+        kind: &'static str,
+        open: AtomicBool,
+        mode: Mutex<MockMode>,
+        seen_reqs: Mutex<Vec<InferenceRequest>>,
+    }
+
+    enum MockMode {
+        Ok(String),
+        Err(KernelError),
+    }
+
+    impl MockProvider {
+        fn ok(kind: &'static str, text: &str) -> Arc<Self> {
+            Arc::new(Self {
+                kind,
+                open: AtomicBool::new(false),
+                mode: Mutex::new(MockMode::Ok(text.to_string())),
+                seen_reqs: Mutex::new(vec![]),
+            })
+        }
+
+        fn failing(kind: &'static str, err: KernelError, open: bool) -> Arc<Self> {
+            Arc::new(Self {
+                kind,
+                open: AtomicBool::new(open),
+                mode: Mutex::new(MockMode::Err(err)),
+                seen_reqs: Mutex::new(vec![]),
+            })
+        }
+
+        fn set_open(&self, v: bool) {
+            self.open.store(v, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        fn seen(&self) -> Vec<InferenceRequest> {
+            self.seen_reqs.lock().unwrap().clone()
+        }
+    }
+
+    impl InferenceProvider for MockProvider {
+        fn name(&self) -> &'static str {
+            self.kind
+        }
+
+        fn is_circuit_open(&self) -> bool {
+            self.open.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn complete<'a>(
+            &'a self,
+            req: InferenceRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, KernelError>> + Send + 'a>>
+        {
+            self.seen_reqs.lock().unwrap().push(req);
+            let mode = match &*self.mode.lock().unwrap() {
+                MockMode::Ok(s) => Ok(s.clone()),
+                MockMode::Err(e) => Err(match e {
+                    KernelError::InferenceUnavailable(m) => {
+                        KernelError::InferenceUnavailable(m.clone())
+                    }
+                    KernelError::InferenceFailed(m) => KernelError::InferenceFailed(m.clone()),
+                    KernelError::CapabilityDenied(m) => KernelError::CapabilityDenied(m.clone()),
+                    other => KernelError::InferenceFailed(other.to_string()),
+                }),
+            };
+            Box::pin(async move {
+                match mode {
+                    Ok(text) => Ok(InferenceResponse {
+                        content: Some(text),
+                        tool_calls: vec![],
+                        prompt_tokens: 1,
+                        completion_tokens: 1,
+                        finish_reason: FinishReason::Stop,
+                    }),
+                    Err(e) => Err(e),
+                }
+            })
+        }
+    }
+
+    fn det_spec(default_model: &str, models: Vec<&str>) -> ProviderProfileSpec {
+        ProviderProfileSpec {
+            provider: ProviderConfig::Deterministic,
+            default_model: default_model.to_string(),
+            models: models.into_iter().map(String::from).collect(),
+            fallback_provider: None,
+            fallback_model: None,
+            resilience: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn from_single_preserves_deterministic_and_openai_defaults() {
+        let retries = Arc::new(AtomicU64::new(0));
+        let reg =
+            ProviderRegistry::from_single(ProviderConfig::Deterministic, retries.clone()).unwrap();
+        assert_eq!(reg.default_provider_kind(), "deterministic");
+        assert_eq!(reg.default_model(), "deterministic");
+        assert!(reg.knows_model("deterministic"));
+        assert!(!reg.knows_model("unknown"));
+        assert!(!reg.is_default_serving_degraded());
+
+        let (resp, meta) = reg
+            .complete_routed(sample_req("deterministic", 64), |_| {
+                panic!("fallback must not be called")
+            })
+            .await
+            .unwrap();
+        assert!(resp.content.is_some());
+        assert_eq!(meta.provider_name, "default");
+        assert_eq!(meta.provider_kind, "deterministic");
+        assert_eq!(meta.model, "deterministic");
+        assert!(!meta.used_fallback);
+    }
+
+    #[tokio::test]
+    async fn routes_by_model_and_unknown_to_default() {
+        let p_fast = MockProvider::ok("deterministic", "from-fast");
+        let p_smart = MockProvider::ok("openai", "from-smart");
+        let reg = ProviderRegistry::from_test_profiles(
+            "fast".into(),
+            vec![
+                (
+                    "fast".into(),
+                    p_fast.clone(),
+                    "fast-1".into(),
+                    vec!["fast-1".into()],
+                    None,
+                    None,
+                ),
+                (
+                    "smart".into(),
+                    p_smart.clone(),
+                    "smart-1".into(),
+                    vec!["smart-1".into(), "smart-2".into()],
+                    None,
+                    None,
+                ),
+            ],
+        );
+
+        let (r1, m1) = reg
+            .complete_routed(sample_req("smart-2", 100), |_| panic!("no fallback"))
+            .await
+            .unwrap();
+        assert_eq!(r1.content.as_deref(), Some("from-smart"));
+        assert_eq!(m1.provider_name, "smart");
+        assert_eq!(m1.provider_kind, "openai");
+        assert_eq!(m1.model, "smart-2");
+        assert!(!m1.used_fallback);
+
+        let (r2, m2) = reg
+            .complete_routed(sample_req("totally-unknown", 100), |_| {
+                panic!("no fallback")
+            })
+            .await
+            .unwrap();
+        assert_eq!(r2.content.as_deref(), Some("from-fast"));
+        assert_eq!(m2.provider_name, "fast");
+        assert_eq!(m2.model, "totally-unknown");
+        assert!(!m2.used_fallback);
+    }
+
+    #[tokio::test]
+    async fn fallback_success_clamps_max_tokens_and_denial_propagates() {
+        let primary = MockProvider::failing(
+            "openai",
+            KernelError::InferenceUnavailable("503".into()),
+            false,
+        );
+        let backup = MockProvider::ok("deterministic", "from-backup");
+        let reg = ProviderRegistry::from_test_profiles(
+            "primary".into(),
+            vec![
+                (
+                    "primary".into(),
+                    primary.clone(),
+                    "smart-1".into(),
+                    vec!["smart-1".into()],
+                    Some("backup".into()),
+                    Some("backup-1".into()),
+                ),
+                (
+                    "backup".into(),
+                    backup.clone(),
+                    "backup-1".into(),
+                    vec!["backup-1".into()],
+                    None,
+                    None,
+                ),
+            ],
+        );
+
+        let (resp, meta) = reg
+            .complete_routed(sample_req("smart-1", 256), |fb_model| {
+                assert_eq!(fb_model, "backup-1");
+                Ok(FallbackAuth {
+                    max_tokens_per_turn: 64,
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.content.as_deref(), Some("from-backup"));
+        assert_eq!(meta.provider_name, "backup");
+        assert_eq!(meta.provider_kind, "deterministic");
+        assert_eq!(meta.model, "backup-1");
+        assert!(meta.used_fallback);
+        assert_eq!(backup.seen()[0].max_tokens, 64);
+        assert_eq!(backup.seen()[0].model, "backup-1");
+
+        // Denial propagates directly without invoking backup again.
+        let err = reg
+            .complete_routed(sample_req("smart-1", 256), |_| {
+                Err(KernelError::CapabilityDenied("denied".into()))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KernelError::CapabilityDenied(_)));
+        assert_eq!(backup.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn no_fallback_on_non_outage_error_and_single_hop_only() {
+        let primary_4xx = MockProvider::failing(
+            "openai",
+            KernelError::InferenceFailed("400 bad request".into()),
+            false,
+        );
+        let backup = MockProvider::failing(
+            "openai",
+            KernelError::InferenceUnavailable("backup down".into()),
+            false,
+        );
+        let backup2 = MockProvider::ok("deterministic", "hop2");
+        let reg = ProviderRegistry::from_test_profiles(
+            "p".into(),
+            vec![
+                (
+                    "p".into(),
+                    primary_4xx,
+                    "m1".into(),
+                    vec![],
+                    Some("b1".into()),
+                    None,
+                ),
+                (
+                    "b1".into(),
+                    backup.clone(),
+                    "m2".into(),
+                    vec![],
+                    Some("b2".into()),
+                    None,
+                ),
+                (
+                    "b2".into(),
+                    backup2.clone(),
+                    "m3".into(),
+                    vec![],
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let err = reg
+            .complete_routed(sample_req("m1", 32), |_| {
+                panic!("must not authorize fallback on InferenceFailed")
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, KernelError::InferenceFailed(_)));
+
+        // Single hop: b1 -> b2 does NOT trigger when p already hopped to b1.
+        let primary_out = MockProvider::failing(
+            "openai",
+            KernelError::InferenceUnavailable("down".into()),
+            false,
+        );
+        let reg2 = ProviderRegistry::from_test_profiles(
+            "p".into(),
+            vec![
+                (
+                    "p".into(),
+                    primary_out,
+                    "m1".into(),
+                    vec![],
+                    Some("b1".into()),
+                    None,
+                ),
+                (
+                    "b1".into(),
+                    backup,
+                    "m2".into(),
+                    vec![],
+                    Some("b2".into()),
+                    None,
+                ),
+                (
+                    "b2".into(),
+                    backup2.clone(),
+                    "m3".into(),
+                    vec![],
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let err2 = reg2
+            .complete_routed(sample_req("m1", 32), |fb_model| {
+                assert_eq!(fb_model, "m2");
+                Ok(FallbackAuth {
+                    max_tokens_per_turn: 32,
+                })
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, KernelError::InferenceUnavailable(_)));
+        assert!(backup2.seen().is_empty());
+    }
+
+    #[tokio::test]
+    async fn circuit_open_primary_skips_directly_to_fallback() {
+        let primary = MockProvider::failing(
+            "openai",
+            KernelError::InferenceUnavailable("should not be called".into()),
+            true,
+        );
+        let backup = MockProvider::ok("deterministic", "from-backup");
+        let reg = ProviderRegistry::from_test_profiles(
+            "primary".into(),
+            vec![
+                (
+                    "primary".into(),
+                    primary.clone(),
+                    "smart-1".into(),
+                    vec![],
+                    Some("backup".into()),
+                    None,
+                ),
+                (
+                    "backup".into(),
+                    backup,
+                    "backup-1".into(),
+                    vec![],
+                    None,
+                    None,
+                ),
+            ],
+        );
+        let (resp, meta) = reg
+            .complete_routed(sample_req("smart-1", 100), |fb_model| {
+                assert_eq!(fb_model, "backup-1");
+                Ok(FallbackAuth {
+                    max_tokens_per_turn: 80,
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.content.as_deref(), Some("from-backup"));
+        assert!(meta.used_fallback);
+        assert!(primary.seen().is_empty());
+    }
+
+    #[test]
+    fn degraded_truth_table_and_sorted_metadata() {
+        let p_def = MockProvider::ok("openai", "ok");
+        let p_fb = MockProvider::ok("deterministic", "ok");
+        let p_other = MockProvider::ok("deterministic", "ok");
+        let reg = ProviderRegistry::from_test_profiles(
+            "b_default".into(),
+            vec![
+                (
+                    "c_other".into(),
+                    p_other.clone(),
+                    "o-1".into(),
+                    vec![],
+                    None,
+                    None,
+                ),
+                (
+                    "b_default".into(),
+                    p_def.clone(),
+                    "d-1".into(),
+                    vec![],
+                    Some("a_fb".into()),
+                    None,
+                ),
+                (
+                    "a_fb".into(),
+                    p_fb.clone(),
+                    "f-1".into(),
+                    vec![],
+                    None,
+                    None,
+                ),
+            ],
+        );
+
+        let profiles = reg.list_profiles();
+        let names: Vec<&str> = profiles.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["a_fb", "b_default", "c_other"]);
+        assert!(profiles[1].is_default);
+        assert!(!profiles[0].is_default);
+        let health = reg.health_circuits();
+        let hnames: Vec<&str> = health.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(hnames, vec!["a_fb", "b_default", "c_other"]);
+
+        // Closed default -> not degraded.
+        assert!(!reg.is_default_serving_degraded());
+        // Open default, healthy fallback -> not degraded.
+        p_def.set_open(true);
+        assert!(!reg.is_default_serving_degraded());
+        // Open default, open fallback -> degraded.
+        p_fb.set_open(true);
+        assert!(reg.is_default_serving_degraded());
+        // Closed default, open other + fb -> not degraded.
+        p_def.set_open(false);
+        p_other.set_open(true);
+        assert!(!reg.is_default_serving_degraded());
+        // All open -> degraded.
+        p_def.set_open(true);
+        assert!(reg.is_default_serving_degraded());
+
+        // Default with no fallback: open default -> degraded even when other is healthy.
+        let p_def2 = MockProvider::failing(
+            "openai",
+            KernelError::InferenceUnavailable("x".into()),
+            true,
+        );
+        let reg_no_fb = ProviderRegistry::from_test_profiles(
+            "def".into(),
+            vec![
+                ("def".into(), p_def2, "d".into(), vec![], None, None),
+                (
+                    "other".into(),
+                    MockProvider::ok("deterministic", "ok"),
+                    "o".into(),
+                    vec![],
+                    None,
+                    None,
+                ),
+            ],
+        );
+        assert!(reg_no_fb.is_default_serving_degraded());
+    }
+
+    #[test]
+    fn validation_rejects_invalid_registry_configs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let retries = Arc::new(AtomicU64::new(0));
+
+        let build = |cfg| ProviderRegistry::build(cfg, dir.path(), retries.clone());
+
+        // Empty profiles.
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "a".into(),
+                profiles: BTreeMap::new(),
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+
+        // > 16 profiles.
+        let mut too_many = BTreeMap::new();
+        for i in 0..=MAX_PROVIDERS {
+            too_many.insert(format!("p{i}"), det_spec(&format!("m{i}"), vec![]));
+        }
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "p0".into(),
+                profiles: too_many,
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+
+        // Bad profile name charset and length.
+        for bad in [
+            "",
+            "bad name",
+            "a/b",
+            &"x".repeat(MAX_PROVIDER_NAME_LEN + 1),
+        ] {
+            let mut m = BTreeMap::new();
+            m.insert(bad.to_string(), det_spec("m1", vec![]));
+            assert!(
+                matches!(
+                    build(ProviderRegistryConfig {
+                        default_provider: bad.to_string(),
+                        profiles: m,
+                    }),
+                    Err(DaemonError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for name '{bad}'"
+            );
+        }
+
+        // Duplicate model claims across profiles.
+        let mut dup = BTreeMap::new();
+        dup.insert("a".into(), det_spec("shared", vec![]));
+        dup.insert("b".into(), det_spec("b-default", vec!["shared"]));
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "a".into(),
+                profiles: dup,
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+
+        // Missing default_provider.
+        let mut m = BTreeMap::new();
+        m.insert("a".into(), det_spec("m1", vec![]));
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "missing".into(),
+                profiles: m,
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+
+        // Fallback self.
+        let mut m = BTreeMap::new();
+        let mut s = det_spec("m1", vec![]);
+        s.fallback_provider = Some("a".into());
+        m.insert("a".into(), s);
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "a".into(),
+                profiles: m,
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+
+        // Fallback missing.
+        let mut m = BTreeMap::new();
+        let mut s = det_spec("m1", vec![]);
+        s.fallback_provider = Some("ghost".into());
+        m.insert("a".into(), s);
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "a".into(),
+                profiles: m,
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+
+        // fallback_model without fallback_provider.
+        let mut m = BTreeMap::new();
+        let mut s = det_spec("m1", vec![]);
+        s.fallback_model = Some("m2".into());
+        m.insert("a".into(), s);
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "a".into(),
+                profiles: m,
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+
+        // fallback_model claimed by a different profile than fallback_provider.
+        let mut m = BTreeMap::new();
+        let mut sa = det_spec("ma", vec![]);
+        sa.fallback_provider = Some("b".into());
+        sa.fallback_model = Some("mc".into());
+        m.insert("a".into(), sa);
+        m.insert("b".into(), det_spec("mb", vec![]));
+        m.insert("c".into(), det_spec("mc", vec![]));
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "a".into(),
+                profiles: m,
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+
+        // OpenAI empty base_url rejected.
+        let mut m = BTreeMap::new();
+        m.insert(
+            "oa".into(),
+            ProviderProfileSpec {
+                provider: ProviderConfig::OpenAi {
+                    base_url: "   ".into(),
+                    api_key: None,
+                    model: "m1".into(),
+                },
+                default_model: "m1".into(),
+                models: vec![],
+                fallback_provider: None,
+                fallback_model: None,
+                resilience: None,
+            },
+        );
+        assert!(matches!(
+            build(ProviderRegistryConfig {
+                default_provider: "oa".into(),
+                profiles: m,
+            }),
+            Err(DaemonError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn cassette_profile_reports_cassette_kind() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "rec".into(),
+            ProviderProfileSpec {
+                provider: ProviderConfig::Cassette {
+                    dir: dir.path().join("cassettes"),
+                    mode: CassetteMode::Replay,
+                    inner: Box::new(ProviderConfig::Deterministic),
+                },
+                default_model: "cas-1".into(),
+                models: vec![],
+                fallback_provider: None,
+                fallback_model: None,
+                resilience: None,
+            },
+        );
+        let reg = ProviderRegistry::build(
+            ProviderRegistryConfig {
+                default_provider: "rec".into(),
+                profiles,
+            },
+            dir.path(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .unwrap();
+        assert_eq!(reg.default_provider_kind(), "cassette");
+        assert_eq!(reg.list_profiles()[0].kind, "cassette");
+        assert_eq!(reg.health_circuits()[0].kind, "cassette");
+    }
+
+    #[tokio::test]
+    async fn loopback_openai_503_trips_breaker_and_triggers_fallback() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = "upstream unavailable";
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "primary_http".into(),
+            ProviderProfileSpec {
+                provider: ProviderConfig::OpenAi {
+                    base_url: format!("http://{addr}/v1"),
+                    api_key: None,
+                    model: "smart-1".into(),
+                },
+                default_model: "smart-1".into(),
+                models: vec!["smart-1".into()],
+                fallback_provider: Some("backup_det".into()),
+                fallback_model: Some("backup-1".into()),
+                resilience: Some(ProviderResilienceConfig {
+                    max_retries: 0,
+                    base_backoff_ms: 1,
+                    failure_threshold: 1,
+                    circuit_cooldown_ms: 60_000,
+                }),
+            },
+        );
+        profiles.insert("backup_det".into(), det_spec("backup-1", vec!["backup-1"]));
+        profiles.insert("fast".into(), det_spec("fast-1", vec!["fast-1"]));
+
+        let reg = ProviderRegistry::build(
+            ProviderRegistryConfig {
+                default_provider: "fast".into(),
+                profiles,
+            },
+            dir.path(),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .unwrap();
+
+        let (_resp, meta) = reg
+            .complete_routed(sample_req("smart-1", 256), |fb_model| {
+                assert_eq!(fb_model, "backup-1");
+                Ok(FallbackAuth {
+                    max_tokens_per_turn: 64,
+                })
+            })
+            .await
+            .unwrap();
+        assert!(meta.used_fallback);
+        assert_eq!(meta.provider_name, "backup_det");
+        assert_eq!(meta.provider_kind, "deterministic");
+        assert_eq!(meta.model, "backup-1");
+
+        // Primary breaker is tripped; default serving path ("fast") stays healthy.
+        assert!(!reg.is_default_serving_degraded());
+        let circuits = reg.health_circuits();
+        let primary_h = circuits.iter().find(|h| h.name == "primary_http").unwrap();
+        let backup_h = circuits.iter().find(|h| h.name == "backup_det").unwrap();
+        assert!(primary_h.circuit_open);
+        assert!(!backup_h.circuit_open);
+
+        server.await.unwrap();
+    }
+}

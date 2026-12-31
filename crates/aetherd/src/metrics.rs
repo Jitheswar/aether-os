@@ -51,6 +51,13 @@ pub struct Metrics {
     pub trigger_fires_total: AtomicU64,
     pub trigger_skips_total: AtomicU64,
     pub trigger_auto_pauses_total: AtomicU64,
+    pub secrets_stored: AtomicU64,
+    pub secret_injections_total: AtomicU64,
+    pub secret_denials_total: AtomicU64,
+    pub rate_limit_denials_total: AtomicU64,
+    pub provider_fallbacks_total: AtomicU64,
+    pub budget_topups_total: AtomicU64,
+    pub agents_pruned_total: AtomicU64,
     pub inference_retries_total: Arc<AtomicU64>,
     pub inference_latency: LatencyRecorder,
     pub exec_latency: LatencyRecorder,
@@ -87,6 +94,13 @@ impl Metrics {
             trigger_fires_total: AtomicU64::new(0),
             trigger_skips_total: AtomicU64::new(0),
             trigger_auto_pauses_total: AtomicU64::new(0),
+            secrets_stored: AtomicU64::new(0),
+            secret_injections_total: AtomicU64::new(0),
+            secret_denials_total: AtomicU64::new(0),
+            rate_limit_denials_total: AtomicU64::new(0),
+            provider_fallbacks_total: AtomicU64::new(0),
+            budget_topups_total: AtomicU64::new(0),
+            agents_pruned_total: AtomicU64::new(0),
             inference_retries_total: Arc::new(AtomicU64::new(0)),
             inference_latency: LatencyRecorder::default(),
             exec_latency: LatencyRecorder::default(),
@@ -143,6 +157,13 @@ impl Metrics {
             trigger_fires_total: self.trigger_fires_total.load(Ordering::Relaxed),
             trigger_skips_total: self.trigger_skips_total.load(Ordering::Relaxed),
             trigger_auto_pauses_total: self.trigger_auto_pauses_total.load(Ordering::Relaxed),
+            secrets_stored: self.secrets_stored.load(Ordering::Relaxed),
+            secret_injections_total: self.secret_injections_total.load(Ordering::Relaxed),
+            secret_denials_total: self.secret_denials_total.load(Ordering::Relaxed),
+            rate_limit_denials_total: self.rate_limit_denials_total.load(Ordering::Relaxed),
+            provider_fallbacks_total: self.provider_fallbacks_total.load(Ordering::Relaxed),
+            budget_topups_total: self.budget_topups_total.load(Ordering::Relaxed),
+            agents_pruned_total: self.agents_pruned_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -174,5 +195,33 @@ mod tests {
         assert_eq!(snap.count, 3);
         assert_eq!(snap.sum_ms, 80);
         assert_eq!(snap.max_ms, 50);
+    }
+
+    #[test]
+    fn snapshot_includes_v4_series() {
+        let m = Metrics::new();
+        m.secrets_stored.store(3, Ordering::Relaxed);
+        m.secret_injections_total.fetch_add(1, Ordering::Relaxed);
+        m.secret_denials_total.fetch_add(2, Ordering::Relaxed);
+        m.rate_limit_denials_total.fetch_add(3, Ordering::Relaxed);
+        m.provider_fallbacks_total.fetch_add(4, Ordering::Relaxed);
+        m.budget_topups_total.fetch_add(5, Ordering::Relaxed);
+        m.agents_pruned_total.fetch_add(6, Ordering::Relaxed);
+        let p = Path::new("/nonexistent/x.db");
+        let snap = m.snapshot(Instant::now(), 0, 0, 0, 0, 0, 0, p, p, p);
+        assert_eq!(snap.secrets_stored, 3);
+        assert_eq!(snap.secret_injections_total, 1);
+        assert_eq!(snap.secret_denials_total, 2);
+        assert_eq!(snap.rate_limit_denials_total, 3);
+        assert_eq!(snap.provider_fallbacks_total, 4);
+        assert_eq!(snap.budget_topups_total, 5);
+        assert_eq!(snap.agents_pruned_total, 6);
+    }
+
+    #[test]
+    fn fresh_metrics_v4_series_start_at_zero() {
+        let m = Metrics::default();
+        assert_eq!(m.secrets_stored.load(Ordering::Relaxed), 0);
+        assert_eq!(m.agents_pruned_total.load(Ordering::Relaxed), 0);
     }
 }

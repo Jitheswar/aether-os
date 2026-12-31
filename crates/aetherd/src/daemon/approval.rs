@@ -219,7 +219,13 @@ pub(crate) fn format_redacted_summary(tool_name: &str, canonical_args: &Value) -
                         .map(|t| t.len() as u64)
                 })
                 .unwrap_or(0);
-            format!("http_fetch method={method} url={redacted_url} body_bytes={body_bytes}")
+            if let Some(sec) = canonical_args.get("auth_secret").and_then(|v| v.as_str()) {
+                format!(
+                    "http_fetch method={method} url={redacted_url} body_bytes={body_bytes} auth_secret={sec}"
+                )
+            } else {
+                format!("http_fetch method={method} url={redacted_url} body_bytes={body_bytes}")
+            }
         }
         "board_post" => {
             let swarm = canonical_args
@@ -293,7 +299,11 @@ pub(crate) fn format_redacted_summary(tool_name: &str, canonical_args: &Value) -
                 .get("max_tokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            format!("infer turn={turn} max_tokens={max_tokens}")
+            if let Some(model) = canonical_args.get("model").and_then(|v| v.as_str()) {
+                format!("infer model={model} turn={turn} max_tokens={max_tokens}")
+            } else {
+                format!("infer turn={turn} max_tokens={max_tokens}")
+            }
         }
         other => other.to_string(),
     };
@@ -817,7 +827,11 @@ pub(crate) async fn request_and_wait_approval(
             };
         }
         let cap_check = if req.tool_name == "infer" {
-            k.resolve_infer_cap_with_approval(req.agent_id, now_resume)
+            if let Some(model) = req.resolve_args.get("model").and_then(|v| v.as_str()) {
+                k.resolve_infer_cap_for_model(req.agent_id, model, now_resume)
+            } else {
+                k.resolve_infer_cap_with_approval(req.agent_id, now_resume)
+            }
         } else {
             k.resolve_tool_cap_with_approval(
                 req.agent_id,

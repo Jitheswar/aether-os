@@ -15,7 +15,8 @@ use serde_json::json;
 
 use super::ask::handle_preempt;
 use super::protocol::{
-    audit_critical, canonicalize_scope_blocking, lock_kernel, map_kernel_err, proto_err,
+    audit_critical, audit_if_sandbox_denied, authorize_infer_fallback, canonicalize_scope_blocking,
+    lock_kernel, map_kernel_err, proto_err, record_provider_fallback,
 };
 use super::{
     read_now_ms, ActiveTurnGuard, DaemonCtx, TurnGuard, DEFAULT_MAX_CONTEXT_TOKENS,
@@ -294,7 +295,12 @@ pub(crate) async fn handle_agent_fork(
     initial_scopes: Vec<CapabilityScope>,
     ttl_secs: Option<u64>,
     require_approval: bool,
+    model: Option<String>,
+    max_calls_per_minute: Option<u32>,
 ) -> Result<ResponsePayload, ProtocolError> {
+    if let Some(m) = model.as_deref() {
+        aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
+    }
     if initial_scopes
         .iter()
         .any(|s| matches!(s, CapabilityScope::BoardAccess { .. }))
@@ -396,6 +402,7 @@ pub(crate) async fn handle_agent_fork(
 
         let mut prepared = {
             let k = lock_kernel(&ctx.kernel)?;
+            let src_model = k.get_agent(source_agent_id).and_then(|a| a.model.clone());
             k.prepare_spawn_agent(
                 SpawnAgentParams {
                     name,
@@ -411,6 +418,8 @@ pub(crate) async fn handle_agent_fork(
                     path_bounds: None,
                     ttl_secs: ttl_secs.or(Some(DEFAULT_TTL_SECS)),
                     require_approval,
+                    model: model.or(src_model),
+                    max_calls_per_minute,
                 },
                 now_ms,
             )
@@ -502,13 +511,17 @@ pub(crate) async fn handle_vcm_compact(
     agent_id: AgentId,
     preserve_recent_pages: Option<usize>,
     max_summary_tokens: Option<u32>,
+    requested_model: Option<String>,
 ) -> Result<ResponsePayload, ProtocolError> {
+    if let Some(m) = requested_model.as_deref() {
+        aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
+    }
     let preserve = preserve_recent_pages.unwrap_or(DEFAULT_COMPACT_PRESERVE_PAGES);
     let now_ms = read_now_ms(ctx, actor_uid);
 
     // Check eligibility & read Infer cap + priority (bypasses Infer.require_approval: operator syscall).
-    let (agent_priority, infer_max_tokens) = {
-        let k = lock_kernel(&ctx.kernel)?;
+    let (agent_priority, infer_max_tokens, effective_model) = {
+        let mut k = lock_kernel(&ctx.kernel)?;
         let agent = k
             .get_agent(agent_id)
             .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
@@ -526,12 +539,17 @@ pub(crate) async fn handle_vcm_compact(
         }
         k.verify_tool_groups_complete(agent_id)
             .map_err(map_kernel_err)?;
-        let (_resolved_infer, cap_rec, _) = k
-            .resolve_infer_cap_with_approval(agent_id, now_ms)
+        let effective_model = requested_model
+            .clone()
+            .or_else(|| agent.model.clone())
+            .unwrap_or_else(|| ctx.provider_registry.default_model().to_string());
+        let (resolved_infer, cap_rec, _) = k
+            .resolve_infer_cap_for_model(agent_id, &effective_model, now_ms)
             .map_err(map_kernel_err)?;
         let cap_max = match cap_rec.scope {
             CapabilityScope::Infer {
                 max_tokens_per_turn,
+                ..
             } => max_tokens_per_turn,
             _ => {
                 return Err(map_kernel_err(KernelError::CapabilityDenied(
@@ -539,6 +557,8 @@ pub(crate) async fn handle_vcm_compact(
                 )));
             }
         };
+        k.check_and_record_rate_limits(&resolved_infer.watched_cap_ids, now_ms)
+            .map_err(map_kernel_err)?;
         let remaining = agent
             .token_budget_total
             .saturating_sub(agent.token_budget_used);
@@ -548,7 +568,7 @@ pub(crate) async fn handle_vcm_compact(
                 remaining: 0,
             }));
         }
-        (agent.priority, cap_max)
+        (agent.priority, cap_max, effective_model)
     };
 
     // Acquire TurnPermit before entering Inferring.
@@ -743,7 +763,7 @@ pub(crate) async fn handle_vcm_compact(
     }
 
     let req = InferenceRequest {
-        model: ctx.provider_model.clone(),
+        model: effective_model.clone(),
         messages: vec![
             InferenceMessage {
                 role: MessageRole::System,
@@ -771,8 +791,22 @@ pub(crate) async fn handle_vcm_compact(
         _ = ctx.shutdown.cancelled() => {
             return Err(proto_err(ErrorCode::Internal, "daemon shutting down"));
         }
-        r = ctx.provider.complete(req) => r.map_err(map_kernel_err)?,
+        r = ctx.provider_registry.complete_routed(req, |fb_model| {
+            // Operator VcmCompact bypasses HITL approval on fallback but still enforces allowed_models + rate quota.
+            authorize_infer_fallback(ctx, agent_id, fb_model, false, read_now_ms(ctx, actor_uid))
+        }) => match r {
+            Ok(v) => v,
+            Err(e) => {
+                let pe = map_kernel_err(e);
+                audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "VcmCompact", &pe).await;
+                return Err(pe);
+            }
+        },
     };
+    let (resp, routed) = resp;
+    if routed.used_fallback {
+        record_provider_fallback(ctx, actor_uid, agent_id, &effective_model, &routed).await;
+    }
     ctx.metrics
         .inference_latency
         .record_ms(inf_start.elapsed().as_millis() as u64);

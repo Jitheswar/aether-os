@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fmt;
 use std::fs::File;
@@ -7,6 +8,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use aether_kernel::infer::CassetteMode;
 use serde::Deserialize;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
@@ -44,6 +46,22 @@ pub struct ResourceLimitsFile {
     pub cpu_quota_percent: Option<u32>,
 }
 
+/// One named provider profile inside `FileConfig.providers` (AetherOS v4.0).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderProfileConfig {
+    pub kind: String, // "deterministic" | "openai" | "cassette"
+    pub base_url: Option<String>,
+    pub api_key_env: Option<String>,
+    pub default_model: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    pub cassette_dir: Option<PathBuf>,
+    pub cassette_mode: Option<String>, // "record" | "replay"
+    pub fallback_provider: Option<String>,
+    pub fallback_model: Option<String>,
+}
+
 /// JSON configuration file loaded via `--config` / `AETHER_CONFIG`.
 /// Intentionally omits `llm_api_key` and `allow_loopback_net_for_tests`.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -64,6 +82,188 @@ pub struct FileConfig {
     pub log_format: Option<LogFormat>,
     pub llm_base_url: Option<String>,
     pub llm_model: Option<String>,
+    pub default_provider: Option<String>,
+    pub providers: Option<BTreeMap<String, ProviderProfileConfig>>,
+}
+
+/// Validates an environment variable name referenced by `api_key_env` against
+/// `[A-Z_][A-Z0-9_]{0,63}`.
+pub fn validate_api_key_env_name(name: &str) -> Result<(), String> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err(format!(
+            "api_key_env '{name}' must be 1..=64 bytes matching [A-Z_][A-Z0-9_]{{0,63}}"
+        ));
+    }
+    let first_ok = bytes[0].is_ascii_uppercase() || bytes[0] == b'_';
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
+    if !first_ok || !rest_ok {
+        return Err(format!(
+            "api_key_env '{name}' must match [A-Z_][A-Z0-9_]{{0,63}}"
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_api_key_env<F>(
+    profile_name: &str,
+    api_key_env: Option<&str>,
+    env_lookup: &F,
+) -> Result<Option<String>, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let Some(var_name) = api_key_env else {
+        return Ok(None);
+    };
+    validate_api_key_env_name(var_name)?;
+    match env_lookup(var_name) {
+        Some(val) if !val.trim().is_empty() => Ok(Some(val)),
+        _ => Err(format!(
+            "provider '{profile_name}' api_key_env '{var_name}' is unset or empty"
+        )),
+    }
+}
+
+fn parse_cassette_mode_str(profile_name: &str, raw: Option<&str>) -> Result<CassetteMode, String> {
+    match raw {
+        None => Ok(CassetteMode::Replay),
+        Some(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "record" => Ok(CassetteMode::Record),
+            "replay" => Ok(CassetteMode::Replay),
+            other => Err(format!(
+                "provider '{profile_name}' has invalid cassette_mode '{other}' (expected 'record' or 'replay')"
+            )),
+        },
+    }
+}
+
+/// Converts a multi-provider [`FileConfig`] into a [`crate::ProviderRegistryConfig`].
+///
+/// Validates per-kind field rules, `default_provider` presence (required when `len >= 2`,
+/// defaulting to the sole key when `len == 1`), and fail-closed `api_key_env` resolution.
+pub fn file_config_to_registry_config<F>(
+    file_cfg: &FileConfig,
+    state_dir: &Path,
+    env_lookup: F,
+) -> Result<crate::ProviderRegistryConfig, String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let raw_profiles = file_cfg
+        .providers
+        .as_ref()
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| "file config has no providers configured".to_string())?;
+
+    let default_provider = match file_cfg.default_provider.as_deref() {
+        Some(d) if !d.trim().is_empty() => d.to_string(),
+        _ if raw_profiles.len() == 1 => raw_profiles.keys().next().unwrap().clone(),
+        _ => {
+            return Err(
+                "default_provider is required when 2 or more providers are configured".to_string(),
+            );
+        }
+    };
+
+    let mut profiles = BTreeMap::new();
+    for (name, p) in raw_profiles {
+        crate::providers::validate_provider_name(name).map_err(|e| e.to_string())?;
+        let kind = p.kind.trim().to_ascii_lowercase();
+        let provider = match kind.as_str() {
+            "deterministic" => {
+                if p.base_url.is_some()
+                    || p.api_key_env.is_some()
+                    || p.cassette_dir.is_some()
+                    || p.cassette_mode.is_some()
+                {
+                    return Err(format!(
+                        "deterministic provider '{name}' forbids base_url, api_key_env, cassette_dir, and cassette_mode"
+                    ));
+                }
+                crate::ProviderConfig::Deterministic
+            }
+            "openai" => {
+                if p.cassette_dir.is_some() || p.cassette_mode.is_some() {
+                    return Err(format!(
+                        "openai provider '{name}' forbids cassette_dir and cassette_mode"
+                    ));
+                }
+                let base_url = p
+                    .base_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| format!("openai provider '{name}' requires non-empty base_url"))?
+                    .to_string();
+                let api_key = resolve_api_key_env(name, p.api_key_env.as_deref(), &env_lookup)?;
+                crate::ProviderConfig::OpenAi {
+                    base_url,
+                    api_key,
+                    model: p.default_model.clone(),
+                }
+            }
+            "cassette" => {
+                let dir = p
+                    .cassette_dir
+                    .clone()
+                    .unwrap_or_else(|| state_dir.join("cassettes"));
+                let mode = parse_cassette_mode_str(name, p.cassette_mode.as_deref())?;
+                let inner = match p.base_url.as_deref() {
+                    Some(raw_url) => {
+                        if raw_url.trim().is_empty() {
+                            return Err(format!(
+                                "cassette provider '{name}' base_url cannot be empty"
+                            ));
+                        }
+                        let api_key =
+                            resolve_api_key_env(name, p.api_key_env.as_deref(), &env_lookup)?;
+                        crate::ProviderConfig::OpenAi {
+                            base_url: raw_url.to_string(),
+                            api_key,
+                            model: p.default_model.clone(),
+                        }
+                    }
+                    None => {
+                        if p.api_key_env.is_some() {
+                            return Err(format!(
+                                "cassette provider '{name}' forbids api_key_env when base_url is unset"
+                            ));
+                        }
+                        crate::ProviderConfig::Deterministic
+                    }
+                };
+                crate::ProviderConfig::Cassette {
+                    dir,
+                    mode,
+                    inner: Box::new(inner),
+                }
+            }
+            other => {
+                return Err(format!(
+                    "provider '{name}' has unsupported kind '{other}' (expected 'deterministic', 'openai', or 'cassette')"
+                ));
+            }
+        };
+
+        profiles.insert(
+            name.clone(),
+            crate::ProviderProfileSpec {
+                provider,
+                default_model: p.default_model.clone(),
+                models: p.models.clone(),
+                fallback_provider: p.fallback_provider.clone(),
+                fallback_model: p.fallback_model.clone(),
+                resilience: None,
+            },
+        );
+    }
+
+    Ok(crate::ProviderRegistryConfig {
+        default_provider,
+        profiles,
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -328,5 +528,122 @@ mod tests {
         assert_eq!(val["ts_ms"], 12345);
         assert_eq!(val["fields"]["message"], "daemon started");
         assert_eq!(val["fields"]["pid"], 42);
+    }
+
+    #[test]
+    fn provider_registry_mapping_validates_kinds_defaults_and_api_key_env() {
+        let state_dir = Path::new("/tmp/aether-state");
+
+        // Single profile defaults default_provider to sole key.
+        let one: FileConfig = serde_json::from_str(
+            r#"{
+                "providers": {
+                    "only": { "kind": "deterministic", "default_model": "d1" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let reg = file_config_to_registry_config(&one, state_dir, |_| None).unwrap();
+        assert_eq!(reg.default_provider, "only");
+        assert_eq!(reg.profiles.len(), 1);
+
+        // Two profiles without default_provider rejected.
+        let two_no_default: FileConfig = serde_json::from_str(
+            r#"{
+                "providers": {
+                    "a": { "kind": "deterministic", "default_model": "m1" },
+                    "b": { "kind": "deterministic", "default_model": "m2" }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(file_config_to_registry_config(&two_no_default, state_dir, |_| None).is_err());
+
+        // Cassette defaults dir=<state_dir>/cassettes, mode=replay, inner=Deterministic when no base_url.
+        let cas: FileConfig = serde_json::from_str(
+            r#"{
+                "providers": {
+                    "cas": { "kind": "cassette", "default_model": "c1" }
+                }
+            }"#,
+        )
+        .unwrap();
+        let reg = file_config_to_registry_config(&cas, state_dir, |_| None).unwrap();
+        match &reg.profiles["cas"].provider {
+            crate::ProviderConfig::Cassette { dir, mode, inner } => {
+                assert_eq!(dir, &state_dir.join("cassettes"));
+                assert_eq!(*mode, CassetteMode::Replay);
+                assert!(matches!(**inner, crate::ProviderConfig::Deterministic));
+            }
+            other => panic!("expected Cassette, got {other:?}"),
+        }
+
+        // OpenAI with valid api_key_env fails closed when unset/empty, succeeds when set.
+        let oa: FileConfig = serde_json::from_str(
+            r#"{
+                "providers": {
+                    "oa": {
+                        "kind": "openai",
+                        "base_url": "https://api.example.com/v1",
+                        "api_key_env": "MY_API_KEY_1",
+                        "default_model": "gpt-4o-mini"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        assert!(file_config_to_registry_config(&oa, state_dir, |_| None).is_err());
+        assert!(file_config_to_registry_config(&oa, state_dir, |_| Some("   ".into())).is_err());
+        let ok_reg =
+            file_config_to_registry_config(&oa, state_dir, |_| Some("secret-123".into())).unwrap();
+        let dbg = format!("{:?}", ok_reg.profiles["oa"].provider);
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("secret-123"));
+
+        // Kind field rules.
+        for bad_json in [
+            r#"{"providers":{"a":{"kind":"deterministic","base_url":"http://127.0.0.1","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"deterministic","api_key_env":"FOO","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"deterministic","cassette_dir":"/tmp/c","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"deterministic","cassette_mode":"replay","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"openai","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"openai","base_url":"http://127.0.0.1","cassette_dir":"/tmp/c","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"openai","base_url":"http://127.0.0.1","cassette_mode":"record","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"cassette","api_key_env":"FOO","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"cassette","cassette_mode":"invalid","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"unknown","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"openai","base_url":"http://127.0.0.1","resilience":{},"default_model":"m"}}}"#,
+        ] {
+            let parsed: Result<FileConfig, _> = serde_json::from_str(bad_json);
+            let rejected = match parsed {
+                Err(_) => true,
+                Ok(cfg) => {
+                    file_config_to_registry_config(&cfg, state_dir, |_| Some("k".into())).is_err()
+                }
+            };
+            assert!(rejected, "expected rejection for {bad_json}");
+        }
+
+        // api_key_env charset validation.
+        for valid in ["A", "_", "OPENAI_API_KEY", "_KEY_1"] {
+            assert!(
+                validate_api_key_env_name(valid).is_ok(),
+                "expected valid: {valid}"
+            );
+        }
+        let too_long = "A".repeat(65);
+        for invalid in [
+            "",
+            "1KEY",
+            "lower_key",
+            "BAD-KEY",
+            "BAD.KEY",
+            too_long.as_str(),
+        ] {
+            assert!(
+                validate_api_key_env_name(invalid).is_err(),
+                "expected invalid: {invalid}"
+            );
+        }
     }
 }

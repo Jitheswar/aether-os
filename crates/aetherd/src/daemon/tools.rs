@@ -79,8 +79,8 @@ use crate::metrics::Metrics;
 use crate::migrations::STATE_SCHEMA_VERSION;
 #[allow(unused_imports)]
 use crate::net::{
-    build_net_client, execute_http_fetch, normalize_url_for_cap, DEFAULT_NET_TIMEOUT_MS,
-    MAX_NET_TIMEOUT_MS, NET_OP_PERMITS,
+    build_net_client, execute_http_fetch, normalize_url_for_cap, InjectedSecret,
+    DEFAULT_NET_TIMEOUT_MS, MAX_NET_TIMEOUT_MS, NET_OP_PERMITS,
 };
 #[allow(unused_imports)]
 use crate::openai::OpenAiCompatProvider;
@@ -184,7 +184,8 @@ pub(crate) fn ask_tool_definitions() -> Vec<ToolDefinition> {
                         "items": { "type": "array", "items": { "type": "string" } }
                     },
                     "body_utf8": { "type": "string" },
-                    "timeout_ms": { "type": "integer" }
+                    "timeout_ms": { "type": "integer" },
+                    "auth_secret": { "type": "string" }
                 }
             }),
         },
@@ -204,7 +205,8 @@ pub(crate) fn ask_tool_definitions() -> Vec<ToolDefinition> {
                     "path_bounds": { "type": "array", "items": { "type": "string" } },
                     "recall_query": { "type": "string" },
                     "recall_k": { "type": "integer" },
-                    "ttl_secs": { "type": "integer" }
+                    "ttl_secs": { "type": "integer" },
+                    "model": { "type": "string" }
                 }
             }),
         },
@@ -255,7 +257,8 @@ pub(crate) fn ask_tool_definitions() -> Vec<ToolDefinition> {
                                 "system_prompt": { "type": "string" },
                                 "prompt": { "type": "string" },
                                 "token_budget": { "type": "integer" },
-                                "max_steps": { "type": "integer" }
+                                "max_steps": { "type": "integer" },
+                                "model": { "type": "string" }
                             }
                         }
                     }
@@ -499,21 +502,43 @@ pub(crate) async fn execute_semfs_query(
 ) -> Result<Vec<aether_proto::SemFsHit>, ProtocolError> {
     let (fs_roots, query_prefixes) = {
         let now = read_now_ms(ctx, actor_uid);
-        let k = lock_kernel(&ctx.kernel)?;
-        if k.get_agent(agent_id).is_none() {
-            return Err(map_kernel_err(KernelError::AgentNotFound(agent_id)));
-        }
-        let active = k.active_caps_for_agent(agent_id, now);
-        let mut fs_roots = Vec::new();
-        let mut q_prefixes = Vec::new();
-        for c in active {
-            match c.scope {
-                CapabilityScope::FsRead { root } => fs_roots.push(root),
-                CapabilityScope::SemFsQuery { path_prefix } => q_prefixes.push(path_prefix),
-                _ => {}
+        let rate_check: Result<(Vec<PathBuf>, Vec<PathBuf>), ProtocolError> = (|| {
+            let mut k = lock_kernel(&ctx.kernel)?;
+            if k.get_agent(agent_id).is_none() {
+                return Err(map_kernel_err(KernelError::AgentNotFound(agent_id)));
+            }
+            let active = k.active_caps_for_agent(agent_id, now);
+            let mut fs_roots = Vec::new();
+            let mut q_prefixes = Vec::new();
+            let mut rate_ids = Vec::new();
+            for c in active {
+                match c.scope {
+                    CapabilityScope::FsRead { root } => {
+                        if require_fs_read {
+                            rate_ids.push(c.cap_id);
+                        }
+                        fs_roots.push(root);
+                    }
+                    CapabilityScope::SemFsQuery { path_prefix } => {
+                        rate_ids.push(c.cap_id);
+                        q_prefixes.push(path_prefix);
+                    }
+                    _ => {}
+                }
+            }
+            if !q_prefixes.is_empty() && (!require_fs_read || !fs_roots.is_empty()) {
+                k.check_and_record_rate_limits(&rate_ids, now)
+                    .map_err(map_kernel_err)?;
+            }
+            Ok((fs_roots, q_prefixes))
+        })();
+        match rate_check {
+            Ok(pair) => pair,
+            Err(pe) => {
+                audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "semfs_query", &pe).await;
+                return Err(pe);
             }
         }
-        (fs_roots, q_prefixes)
     };
 
     if query_prefixes.is_empty() {
@@ -556,6 +581,12 @@ pub(crate) async fn execute_semfs_query(
     Ok(hits)
 }
 
+pub(crate) struct SecretFetchContext<'a> {
+    pub(crate) secret_name: &'a str,
+    pub(crate) host: &'a str,
+    pub(crate) injected: InjectedSecret<'a>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_http_fetch_audited(
     ctx: &DaemonCtx,
@@ -569,12 +600,26 @@ pub(crate) async fn execute_http_fetch_audited(
     headers: &[(String, String)],
     body_utf8: Option<&str>,
     timeout_ms: u64,
+    secret_ctx: Option<SecretFetchContext<'_>>,
 ) -> Result<crate::net::NetFetchOutput, ProtocolError> {
     let mut tokens = Vec::with_capacity(2 + extra_cancel.len());
     tokens.push(cap_token);
     tokens.push(ctx.shutdown.clone());
     tokens.extend(extra_cancel.iter().cloned());
     let combined = combine_cancel(&tokens);
+
+    let sec_meta = secret_ctx.as_ref().map(|s| {
+        (
+            s.secret_name.to_string(),
+            s.injected.header_name.to_string(),
+            s.host.to_string(),
+        )
+    });
+    if secret_ctx.is_some() {
+        ctx.metrics
+            .secret_injections_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
 
     let res = execute_http_fetch(
         &ctx.net_client,
@@ -587,6 +632,11 @@ pub(crate) async fn execute_http_fetch_audited(
         timeout_ms.clamp(1, MAX_NET_TIMEOUT_MS),
         ctx.allow_loopback_net_for_tests,
         &combined.0,
+        secret_ctx.as_ref().map(|s| InjectedSecret {
+            header_name: s.injected.header_name,
+            scheme_prefix: s.injected.scheme_prefix,
+            raw: s.injected.raw,
+        }),
     )
     .await;
     drop(combined);
@@ -608,6 +658,21 @@ pub(crate) async fn execute_http_fetch_audited(
                 .net_requests_total
                 .fetch_add(1, Ordering::Relaxed);
             ctx.metrics.tools_executed.fetch_add(1, Ordering::Relaxed);
+            if let Some((sec_name, hdr_name, host)) = sec_meta {
+                audit_critical(
+                    ctx,
+                    actor_uid,
+                    Some(agent_id),
+                    "SecretUsed",
+                    json!({
+                        "secret_name": sec_name,
+                        "header_name": hdr_name,
+                        "host": host,
+                        "status": out.status,
+                    }),
+                )
+                .await?;
+            }
             audit_critical(
                 ctx,
                 actor_uid,
@@ -636,6 +701,33 @@ pub(crate) async fn execute_http_fetch_audited(
                 ctx.metrics
                     .net_denials_total
                     .fetch_add(1, Ordering::Relaxed);
+            }
+            if let Some((sec_name, hdr_name, host)) = sec_meta {
+                if matches!(
+                    pe.code,
+                    ErrorCode::CapabilityDenied
+                        | ErrorCode::CapabilityRevoked
+                        | ErrorCode::SandboxDenied
+                        | ErrorCode::RateLimited
+                ) {
+                    ctx.metrics
+                        .secret_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = audit_critical(
+                        ctx,
+                        actor_uid,
+                        Some(agent_id),
+                        "SecretDenied",
+                        json!({
+                            "secret_name": sec_name,
+                            "header_name": hdr_name,
+                            "host": host,
+                            "code": pe.code,
+                            "message": pe.message,
+                        }),
+                    )
+                    .await;
+                }
             }
             audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "http_fetch", &pe).await;
             Err(pe)
@@ -793,6 +885,10 @@ pub(crate) async fn run_ask_tool(
             }
         }
         "http_fetch" => {
+            // Unconditionally strip any LLM-supplied internal `_auth_secret` field.
+            if let Some(obj) = normalized_args.as_object_mut() {
+                obj.remove("_auth_secret");
+            }
             let Some(url_str) = args.get("url").and_then(|v| v.as_str()) else {
                 return format_tool_error(&proto_err(
                     ErrorCode::InvalidRequest,
@@ -819,6 +915,25 @@ pub(crate) async fn run_ask_tool(
                         .fetch_add(1, Ordering::Relaxed);
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
                     return format_tool_error(&pe);
+                }
+            }
+            if let Some(auth_val) = args.get("auth_secret") {
+                if !auth_val.is_null() {
+                    let Some(sec_name) = auth_val.as_str() else {
+                        return format_tool_error(&proto_err(
+                            ErrorCode::InvalidRequest,
+                            "http_fetch 'auth_secret' must be a string",
+                        ));
+                    };
+                    if let Err(e) = aether_kernel::secret::validate_secret_name(sec_name) {
+                        return format_tool_error(&map_kernel_err(e));
+                    }
+                    if let Some(obj) = normalized_args.as_object_mut() {
+                        obj.insert(
+                            "_auth_secret".to_string(),
+                            serde_json::Value::String(sec_name.to_string()),
+                        );
+                    }
                 }
             }
         }
@@ -988,12 +1103,22 @@ pub(crate) async fn run_ask_tool(
                 };
                 let body_utf8 = args.get("body_utf8").and_then(|v| v.as_str());
                 let body_bytes = body_utf8.map(|s| s.len() as u64).unwrap_or(0);
-                json!({
+                let mut summary_obj = json!({
                     "method": method,
                     "url": url,
                     "body_utf8": body_utf8,
                     "body_bytes": body_bytes,
-                })
+                });
+                if let Some(sec_name) = normalized_args.get("_auth_secret").and_then(|v| v.as_str())
+                {
+                    if let Some(m) = summary_obj.as_object_mut() {
+                        m.insert(
+                            "auth_secret".to_string(),
+                            serde_json::Value::String(sec_name.to_string()),
+                        );
+                    }
+                }
+                summary_obj
             }
             "board_post" => {
                 let Some(swarm_id) = args.get("swarm_id").and_then(|v| v.as_str()) else {
@@ -1105,25 +1230,98 @@ pub(crate) async fn run_ask_tool(
     }
 
     let resolved = {
-        let k = match lock_kernel(&ctx.kernel) {
+        let now_exec = read_now_ms(ctx, actor_uid);
+        let mut k = match lock_kernel(&ctx.kernel) {
             Ok(g) => g,
             Err(e) => return format_tool_error(&e),
         };
-        k.resolve_tool_cap(
-            agent_id,
-            tool_name,
-            &normalized_args,
-            read_now_ms(ctx, actor_uid),
-        )
+        match k.resolve_tool_cap_with_approval(agent_id, tool_name, &normalized_args, now_exec) {
+            Ok((res_after, cap, toks)) => {
+                // Skip charging here for tools that charge inside their dedicated executors
+                // (`semfs_query`, `board_post`, `board_read`, `delegate_goldfish`).
+                let charge_here = !matches!(
+                    tool_name,
+                    "semfs_query"
+                        | "board_post"
+                        | "board_read"
+                        | "delegate_goldfish"
+                        | "http_fetch"
+                );
+                if charge_here {
+                    if let Err(e) =
+                        k.check_and_record_rate_limits(&res_after.watched_cap_ids, now_exec)
+                    {
+                        Err(e)
+                    } else {
+                        let primary_tok = res_after
+                            .watched_cap_ids
+                            .iter()
+                            .position(|id| *id == res_after.cap_id)
+                            .and_then(|idx| toks.get(idx).cloned())
+                            .or_else(|| toks.into_iter().next())
+                            .ok_or(KernelError::CapNotFound(res_after.cap_id));
+                        primary_tok.map(|t| (cap, t))
+                    }
+                } else {
+                    let primary_tok = res_after
+                        .watched_cap_ids
+                        .iter()
+                        .position(|id| *id == res_after.cap_id)
+                        .and_then(|idx| toks.get(idx).cloned())
+                        .or_else(|| toks.into_iter().next())
+                        .ok_or(KernelError::CapNotFound(res_after.cap_id));
+                    primary_tok.map(|t| (cap, t))
+                }
+            }
+            Err(e) => Err(e),
+        }
     };
     let (cap, cap_token) = match resolved {
         Ok(v) => v,
         Err(e) => {
             let pe = map_kernel_err(e);
             if tool_name == "http_fetch" {
-                ctx.metrics
-                    .net_denials_total
-                    .fetch_add(1, Ordering::Relaxed);
+                if matches!(
+                    pe.code,
+                    ErrorCode::CapabilityDenied
+                        | ErrorCode::CapabilityRevoked
+                        | ErrorCode::SandboxDenied
+                ) {
+                    ctx.metrics
+                        .net_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(sec_name) = normalized_args.get("_auth_secret").and_then(|v| v.as_str())
+                {
+                    if matches!(
+                        pe.code,
+                        ErrorCode::CapabilityDenied
+                            | ErrorCode::CapabilityRevoked
+                            | ErrorCode::SandboxDenied
+                            | ErrorCode::RateLimited
+                    ) {
+                        ctx.metrics
+                            .secret_denials_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let host = normalized_args
+                            .get("_host")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let _ = audit_critical(
+                            ctx,
+                            actor_uid,
+                            Some(agent_id),
+                            "SecretDenied",
+                            json!({
+                                "secret_name": sec_name,
+                                "host": host,
+                                "code": pe.code,
+                                "message": pe.message,
+                            }),
+                        )
+                        .await;
+                    }
+                }
             }
             audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
             return format_tool_error(&pe);
@@ -1360,24 +1558,174 @@ pub(crate) async fn run_ask_tool(
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(DEFAULT_NET_TIMEOUT_MS);
+            let auth_secret = normalized_args
+                .get("_auth_secret")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            let scheme = normalized_args
+                .get("_scheme")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let host = normalized_args
+                .get("_host")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+
+            let (secret_resolved, secret_tokens) = if let Some(ref sec_name) = auth_secret {
+                if let Err(pe) =
+                    check_secret_https_allowed(scheme, host, ctx.allow_loopback_net_for_tests)
+                {
+                    ctx.metrics
+                        .net_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    ctx.metrics
+                        .secret_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = audit_critical(
+                        ctx,
+                        actor_uid,
+                        Some(agent_id),
+                        "SecretDenied",
+                        json!({
+                            "secret_name": sec_name,
+                            "host": host,
+                            "code": pe.code,
+                            "message": pe.message,
+                        }),
+                    )
+                    .await;
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                    return format_tool_error(&pe);
+                }
+                let now_sec = read_now_ms(ctx, actor_uid);
+                let dual_res = {
+                    let mut k = match lock_kernel(&ctx.kernel) {
+                        Ok(g) => g,
+                        Err(e) => return format_tool_error(&e),
+                    };
+                    k.resolve_tool_cap_with_approval(agent_id, tool_name, &normalized_args, now_sec)
+                        .and_then(|(res_all, _, _)| {
+                            let (sec_res, sec_toks) =
+                                k.resolve_secret_use_caps(agent_id, sec_name, host, now_sec)?;
+                            k.check_and_record_rate_limits(&res_all.watched_cap_ids, now_sec)?;
+                            Ok((sec_res, sec_toks))
+                        })
+                };
+                match dual_res {
+                    Ok((sec_res, sec_toks)) => (Some(sec_res), sec_toks),
+                    Err(e) => {
+                        let pe = map_kernel_err(e);
+                        ctx.metrics
+                            .secret_denials_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        if matches!(
+                            pe.code,
+                            ErrorCode::CapabilityDenied
+                                | ErrorCode::CapabilityRevoked
+                                | ErrorCode::SandboxDenied
+                        ) {
+                            ctx.metrics
+                                .net_denials_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        let _ = audit_critical(
+                            ctx,
+                            actor_uid,
+                            Some(agent_id),
+                            "SecretDenied",
+                            json!({
+                                "secret_name": sec_name,
+                                "host": host,
+                                "code": pe.code,
+                                "message": pe.message,
+                            }),
+                        )
+                        .await;
+                        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe)
+                            .await;
+                        return format_tool_error(&pe);
+                    }
+                }
+            } else {
+                let now_net = read_now_ms(ctx, actor_uid);
+                let rate_res = {
+                    let mut k = match lock_kernel(&ctx.kernel) {
+                        Ok(g) => g,
+                        Err(e) => return format_tool_error(&e),
+                    };
+                    k.resolve_tool_cap_with_approval(agent_id, tool_name, &normalized_args, now_net)
+                        .and_then(|(res_all, _, _)| {
+                            k.check_and_record_rate_limits(&res_all.watched_cap_ids, now_net)
+                        })
+                };
+                if let Err(e) = rate_res {
+                    let pe = map_kernel_err(e);
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                    return format_tool_error(&pe);
+                }
+                (None, Vec::new())
+            };
+
+            let loaded_secret = if let (Some(sec_name), Some(sec_res)) =
+                (auth_secret.as_deref(), secret_resolved.as_ref())
+            {
+                match load_secret_for_fetch(
+                    ctx,
+                    actor_uid,
+                    agent_id,
+                    sec_name,
+                    &sec_res.header_name,
+                    host,
+                )
+                .await
+                {
+                    Ok(v) => Some(v),
+                    Err(pe) => return format_tool_error(&pe),
+                }
+            } else {
+                None
+            };
+            let secret_ctx = match (
+                auth_secret.as_deref(),
+                secret_resolved.as_ref(),
+                loaded_secret.as_ref(),
+            ) {
+                (Some(sec_name), Some(sec_res), Some(sec_val)) => Some(SecretFetchContext {
+                    secret_name: sec_name,
+                    host,
+                    injected: InjectedSecret {
+                        header_name: &sec_res.header_name,
+                        scheme_prefix: sec_res.scheme_prefix.as_deref(),
+                        raw: sec_val.as_str(),
+                    },
+                }),
+                _ => None,
+            };
+
+            let mut extra_cancel = Vec::with_capacity(1 + secret_tokens.len());
+            extra_cancel.push(turn_cancel);
+            extra_cancel.extend(secret_tokens);
+
             match execute_http_fetch_audited(
                 ctx,
                 actor_uid,
                 agent_id,
                 &cap,
                 cap_token,
-                &[turn_cancel],
+                &extra_cancel,
                 method,
                 url,
                 &headers,
                 body_utf8,
                 timeout_ms,
+                secret_ctx,
             )
             .await
             {
                 Ok(out) => json!({
                     "status": out.status,
                     "final_url": out.final_url,
+                    "headers": out.headers,
                     "bytes": out.bytes,
                     "truncated": out.truncated,
                     "body_utf8": out.body_utf8,
@@ -1450,6 +1798,7 @@ pub(crate) async fn run_ask_tool(
                     ttl_secs,
                     nested: true,
                     parent_turn_token: Some(turn_cancel),
+                    model: args.get("model").and_then(|v| v.as_str()).map(String::from),
                 },
             )
             .await
@@ -1595,6 +1944,7 @@ pub(crate) async fn run_ask_tool(
                     path_bounds: None,
                     recall_query: None,
                     recall_k: None,
+                    model: item.get("model").and_then(|v| v.as_str()).map(String::from),
                 });
             }
             let swarm_id = match args.get("swarm_id").and_then(|v| v.as_str()) {

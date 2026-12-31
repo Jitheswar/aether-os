@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use aether_kernel::infer::{CassetteProvider, DeterministicProvider, InferenceProvider};
 use aether_kernel::sched::TurnGate;
 use aether_kernel::{Kernel, KernelError};
 use aether_proto::{AgentId, AgentState, SandboxCapabilities};
@@ -25,16 +24,18 @@ use crate::backup::RESTORE_MARKER_FILE;
 use crate::lock::{InstanceLock, LockError};
 use crate::metrics::Metrics;
 use crate::net::{build_net_client, NET_OP_PERMITS};
-use crate::openai::OpenAiCompatProvider;
+use crate::providers::ProviderRegistry;
 use crate::semfs::{SemFsError, SemFsStore};
 use crate::state::StateStore;
-use crate::{now_ms as wall_now_ms, DaemonConfig, FileCassetteStore, ProviderConfig};
+use crate::{now_ms as wall_now_ms, DaemonConfig};
 
 pub(crate) mod approval;
 pub(crate) mod ask;
 pub(crate) mod backup_rpc;
 pub(crate) mod delegate;
+pub(crate) mod ops_rpc;
 pub(crate) mod protocol;
+pub(crate) mod secret_rpc;
 pub(crate) mod swarm;
 pub(crate) mod tools;
 pub(crate) mod trigger;
@@ -185,8 +186,7 @@ pub(crate) struct DaemonCtx {
     state_dir: PathBuf,
     audit: AuditActor,
     semfs: SemFsStore,
-    provider: Arc<dyn InferenceProvider>,
-    provider_model: String,
+    provider_registry: Arc<ProviderRegistry>,
     turn_gate: TurnGate,
     heavy_ops: Arc<Semaphore>,
     net_ops: Arc<Semaphore>,
@@ -377,36 +377,6 @@ pub(crate) fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError>
         )));
     }
     Ok(())
-}
-
-pub(crate) fn build_provider(
-    cfg: ProviderConfig,
-    retries_counter: Arc<std::sync::atomic::AtomicU64>,
-) -> Result<(Arc<dyn InferenceProvider>, String), DaemonError> {
-    match cfg {
-        ProviderConfig::Deterministic => Ok((
-            Arc::new(DeterministicProvider::new()),
-            "deterministic".into(),
-        )),
-        ProviderConfig::OpenAi {
-            base_url,
-            api_key,
-            model,
-        } => {
-            let p = OpenAiCompatProvider::new(base_url, api_key, model)?
-                .with_retries_counter(retries_counter);
-            let m = p.model().to_string();
-            Ok((Arc::new(p), m))
-        }
-        ProviderConfig::Cassette { dir, mode, inner } => {
-            let (inner_p, model) = build_provider(*inner, retries_counter)?;
-            let store = FileCassetteStore::new(dir)?;
-            Ok((
-                Arc::new(CassetteProvider::new(inner_p, Arc::new(store), mode)),
-                model,
-            ))
-        }
-    }
 }
 
 /// Starts `aetherd`: validates config, acquires lock(s), probes sandbox, opens and reconciles
@@ -631,8 +601,25 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     metrics
         .checkpoints_total
         .store(initial_checkpoints, Ordering::Relaxed);
-    let (provider, provider_model) =
-        build_provider(config.provider, metrics.inference_retries_total.clone())?;
+    let initial_secrets = {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || st.count_secrets())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0)
+    };
+    metrics
+        .secrets_stored
+        .store(initial_secrets, Ordering::Relaxed);
+    let provider_registry = Arc::new(match config.provider_registry {
+        Some(reg_cfg) => {
+            ProviderRegistry::build(reg_cfg, &state_dir, metrics.inference_retries_total.clone())?
+        }
+        None => {
+            ProviderRegistry::from_single(config.provider, metrics.inference_retries_total.clone())?
+        }
+    });
     let net_client = build_net_client(config.allow_loopback_net_for_tests)
         .map_err(|e| DaemonError::InvalidConfig(format!("build SSRF-safe HTTP client: {e}")))?;
 
@@ -647,8 +634,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         state_dir: state_dir.clone(),
         audit,
         semfs,
-        provider,
-        provider_model,
+        provider_registry,
         turn_gate: TurnGate::new(config.max_concurrent_turns),
         heavy_ops: Arc::new(Semaphore::new(HEAVY_OP_PERMITS)),
         net_ops: Arc::new(Semaphore::new(NET_OP_PERMITS)),
@@ -681,7 +667,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             payload: json!({
                 "pid": std::process::id(),
                 "version": env!("CARGO_PKG_VERSION"),
-                "provider": ctx.provider.name(),
+                "provider": ctx.provider_registry.default_provider_kind(),
                 "reconciled_agents": reconciled.interrupted_agents.len(),
                 "expired_approvals": reconciled.expired_approvals,
                 "seccomp_enforced": ctx.sandbox_caps.seccomp_enforced,
@@ -909,6 +895,8 @@ mod tests {
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
+                    model: None,
+                    max_calls_per_minute: None,
                 },
                 1000,
             )
@@ -929,6 +917,8 @@ mod tests {
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
+                    model: None,
+                    max_calls_per_minute: None,
                 },
                 1001,
             )
@@ -949,6 +939,8 @@ mod tests {
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
+                    model: None,
+                    max_calls_per_minute: None,
                 },
                 1002,
             )

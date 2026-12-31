@@ -118,6 +118,7 @@ pub(crate) struct DelegateRequest {
     pub(crate) ttl_secs: u64,
     pub(crate) nested: bool,
     pub(crate) parent_turn_token: Option<CancellationToken>,
+    pub(crate) model: Option<String>,
 }
 
 pub(crate) fn handle_delegate_goldfish<'a>(
@@ -149,7 +150,12 @@ async fn handle_delegate_goldfish_inner(
         ttl_secs,
         nested,
         parent_turn_token,
+        model,
     } = req;
+
+    if let Some(m) = model.as_deref() {
+        aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
+    }
 
     let canon_bounds = match path_bounds {
         Some(bounds) => {
@@ -185,7 +191,7 @@ async fn handle_delegate_goldfish_inner(
         let now = read_now_ms(ctx, actor_uid);
 
         let admitted = (|| -> Result<(_, CancellationToken, AgentId), ProtocolError> {
-            let k = lock_kernel(&ctx.kernel)?;
+            let mut k = lock_kernel(&ctx.kernel)?;
             let parent = k
                 .get_agent(parent_agent_id)
                 .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(parent_agent_id)))?;
@@ -219,6 +225,8 @@ async fn handle_delegate_goldfish_inner(
                 )
                 .map_err(map_kernel_err)?
             };
+            k.check_and_record_rate_limits(&[del_cap.cap_id], now)
+                .map_err(map_kernel_err)?;
 
             let (max_children, max_child_budget, allow_roles) = match &del_cap.scope {
                 CapabilityScope::Delegate {
@@ -258,6 +266,7 @@ async fn handle_delegate_goldfish_inner(
             }
 
             let child_name = name.unwrap_or_else(|| format!("{}-goldfish", parent.name));
+            let child_model = model.clone().or_else(|| parent.model.clone());
             let prep = k
                 .prepare_spawn_agent(
                     SpawnAgentParams {
@@ -272,6 +281,8 @@ async fn handle_delegate_goldfish_inner(
                         path_bounds: canon_bounds,
                         ttl_secs: Some(ttl_secs),
                         require_approval: false,
+                        model: child_model,
+                        max_calls_per_minute: None,
                     },
                     now,
                 )
@@ -366,6 +377,7 @@ async fn handle_delegate_goldfish_inner(
             recall_k,
             !nested,
             extra_cancel,
+            model,
         ))
         .await;
         let budget_refunded =
@@ -573,7 +585,7 @@ pub(crate) fn handle_delegate_swarm(
             let _mutation = ctx.mutation_lock.lock().await;
             let now = read_now_ms(ctx, actor_uid);
 
-            let (del_tok, board_cap_opt, parent_name, parent_max_ctx, parent_prio) = {
+            let (del_tok, board_cap_opt, parent_name, parent_max_ctx, parent_prio, parent_model) = {
                 let k = lock_kernel(&ctx.kernel)?;
                 let parent = k
                     .get_agent(parent_agent_id)
@@ -706,10 +718,14 @@ pub(crate) fn handle_delegate_swarm(
                         .find(|c| c.require_approval)
                         .unwrap_or(&matching_board_caps[0])
                         .cap_id;
+                    let board_rpm = matching_board_caps.iter().fold(None, |acc, c| {
+                        aether_kernel::cap::tightest_rate_limit(acc, c.max_calls_per_minute)
+                    });
                     let (mut bcap, btok) = k
                         .verify_agent_cap(parent_agent_id, chosen_id, now)
                         .map_err(map_kernel_err)?;
                     bcap.require_approval = board_require_approval;
+                    bcap.max_calls_per_minute = board_rpm;
                     Some((sid, bcap, btok))
                 } else {
                     None
@@ -721,15 +737,23 @@ pub(crate) fn handle_delegate_swarm(
                     parent.name.clone(),
                     parent.max_context_tokens,
                     parent.priority,
+                    parent.model.clone(),
                 )
             };
 
             let mut spawn_err: Option<ProtocolError> = None;
             for (idx, (task, bounds)) in tasks.into_iter().zip(canon_bounds_list).enumerate() {
+                if let Some(m) = task.model.as_deref() {
+                    if let Err(e) = aether_kernel::cap::validate_model_name(m) {
+                        spawn_err = Some(map_kernel_err(e));
+                        break;
+                    }
+                }
                 let worker_name = task
                     .name
                     .clone()
                     .unwrap_or_else(|| format!("{parent_name}-swarm-{idx}"));
+                let worker_model = task.model.clone().or_else(|| parent_model.clone());
                 // Spawn with initial_scopes: Vec::new() so attenuate_goldfish_readonly derives
                 // Infer/FsRead/SemFsQuery/read-only Net; attach BoardAccess separately below.
                 let prep_res = lock_kernel(&ctx.kernel)?.prepare_spawn_agent(
@@ -745,6 +769,8 @@ pub(crate) fn handle_delegate_swarm(
                         path_bounds: bounds,
                         ttl_secs: Some(ttl_secs),
                         require_approval: false,
+                        model: worker_model,
+                        max_calls_per_minute: None,
                     },
                     now,
                 );
@@ -771,6 +797,7 @@ pub(crate) fn handle_delegate_swarm(
                         revoked: false,
                         created_at_ms: now,
                         require_approval: parent_board_cap.require_approval,
+                        max_calls_per_minute: parent_board_cap.max_calls_per_minute,
                     });
                 }
 
@@ -914,6 +941,7 @@ pub(crate) fn handle_delegate_swarm(
                         w.spec.recall_k.unwrap_or(DEFAULT_RECALL_K),
                         false,
                         vec![w_cancel],
+                        w.spec.model,
                     ))
                     .await;
                     (w.task_index, w.child_id, w.name, sup_res)

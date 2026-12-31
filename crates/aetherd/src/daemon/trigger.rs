@@ -574,6 +574,7 @@ async fn dispatch_trigger(
             super::DEFAULT_RECALL_K,
             true,
             Vec::new(),
+            None,
         )
         .await;
         TriggerTaskOutcome {
@@ -635,6 +636,15 @@ async fn handle_trigger_task_completion(
                     trig.state = TriggerState::Disabled;
                     changed = true;
                 }
+            }
+            Err(ref pe) if pe.code == ErrorCode::RateLimited => {
+                // Non-fatal skip: back off by cooldown_ms without incrementing consecutive_failures.
+                ctx.metrics
+                    .trigger_skips_total
+                    .fetch_add(1, Ordering::Relaxed);
+                let backoff =
+                    now_ms.saturating_add(i64::try_from(trig.cooldown_ms).unwrap_or(i64::MAX));
+                retry_after.insert(trig.trigger_id, backoff);
             }
             Ok(ResponsePayload::AskResult {
                 outcome: AskOutcome::Cancelled,
@@ -748,8 +758,12 @@ pub(crate) async fn handle_trigger_create(
                     format!("cannot create trigger for {:?} agent", agent.state),
                 ));
             }
-            // Require active Infer capability.
-            k.resolve_infer_cap_with_approval(agent_id, now_ms)
+            // Require active Infer capability for the agent's effective model.
+            let eff_model = agent
+                .model
+                .as_deref()
+                .unwrap_or_else(|| ctx.provider_registry.default_model());
+            k.resolve_infer_cap_for_model(agent_id, eff_model, now_ms)
                 .map_err(map_kernel_err)?;
 
             if let TriggerKind::SwarmMention { swarm_id, .. } = &validated.kind {

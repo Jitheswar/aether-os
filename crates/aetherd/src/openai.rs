@@ -296,14 +296,14 @@ impl CircuitBreaker {
                         resolved: false,
                     }))
                 } else {
-                    Err(KernelError::InferenceFailed(
+                    Err(KernelError::InferenceUnavailable(
                         "OpenAI circuit breaker is open".to_string(),
                     ))
                 }
             }
             BreakerState::HalfOpen { probe_in_flight } => {
                 if *probe_in_flight {
-                    Err(KernelError::InferenceFailed(
+                    Err(KernelError::InferenceUnavailable(
                         "OpenAI circuit breaker half-open probe already in flight".to_string(),
                     ))
                 } else {
@@ -508,9 +508,12 @@ impl InferenceProvider for OpenAiCompatProvider {
                         } else {
                             self.breaker.record_upstream_failure();
                         }
-                        return Err(KernelError::InferenceFailed(format!(
-                            "OpenAI request failed: {e}"
-                        )));
+                        let msg = format!("OpenAI request failed: {e}");
+                        return Err(if transient {
+                            KernelError::InferenceUnavailable(msg)
+                        } else {
+                            KernelError::InferenceFailed(msg)
+                        });
                     }
                 };
 
@@ -574,19 +577,21 @@ impl InferenceProvider for OpenAiCompatProvider {
 
                 if !status.is_success() {
                     let snippet = String::from_utf8_lossy(&buf[..buf.len().min(512)]);
+                    let msg = format!("OpenAI endpoint returned HTTP {status}: {snippet}");
                     if is_retryable_status(status) || status.is_server_error() {
                         if let Some(p) = probe {
                             p.fail();
                         } else {
                             self.breaker.record_upstream_failure();
                         }
-                    } else if let Some(p) = probe {
+                        // Exhausted 429/5xx retries are an outage (fallback-eligible).
+                        return Err(KernelError::InferenceUnavailable(msg));
+                    }
+                    if let Some(p) = probe {
                         // Non-429 4xx does not trip the circuit breaker.
                         p.neutral();
                     }
-                    return Err(KernelError::InferenceFailed(format!(
-                        "OpenAI endpoint returned HTTP {status}: {snippet}"
-                    )));
+                    return Err(KernelError::InferenceFailed(msg));
                 }
 
                 let parsed = parse_chat_completion_response(&buf);
@@ -614,7 +619,7 @@ impl InferenceProvider for OpenAiCompatProvider {
             } else {
                 self.breaker.record_upstream_failure();
             }
-            Err(KernelError::InferenceFailed(
+            Err(KernelError::InferenceUnavailable(
                 "OpenAI request exhausted retries".to_string(),
             ))
         })
@@ -801,17 +806,31 @@ mod tests {
         assert_eq!(retries.load(Ordering::Relaxed), 1);
 
         // 401 does not trip breaker.
-        assert!(provider.complete(sample_req()).await.is_err());
+        assert!(matches!(
+            provider.complete(sample_req()).await,
+            Err(KernelError::InferenceFailed(_))
+        ));
         assert!(!provider.is_circuit_open());
 
         // First 503 fails after 1 retry (2 requests total) -> 1 upstream failure recorded.
         let p2 = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None, "m".into())
             .unwrap()
             .with_resilience_config(0, Duration::from_millis(1), 2, Duration::from_millis(80));
-        assert!(p2.complete(sample_req()).await.is_err());
+        assert!(matches!(
+            p2.complete(sample_req()).await,
+            Err(KernelError::InferenceUnavailable(_))
+        ));
         assert!(!p2.is_circuit_open());
-        assert!(p2.complete(sample_req()).await.is_err());
+        assert!(matches!(
+            p2.complete(sample_req()).await,
+            Err(KernelError::InferenceUnavailable(_))
+        ));
         assert!(p2.is_circuit_open());
+        // Circuit-open short-circuit is also an outage.
+        assert!(matches!(
+            p2.complete(sample_req()).await,
+            Err(KernelError::InferenceUnavailable(_))
+        ));
 
         // Wait cooldown -> HalfOpen probe recovers.
         tokio::time::sleep(Duration::from_millis(90)).await;
@@ -820,6 +839,21 @@ mod tests {
         assert!(!p2.is_circuit_open());
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn connect_failure_maps_to_inference_unavailable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None, "m".into())
+            .unwrap()
+            .with_resilience_config(0, Duration::from_millis(1), 1, Duration::from_secs(60));
+        assert!(matches!(
+            provider.complete(sample_req()).await,
+            Err(KernelError::InferenceUnavailable(_))
+        ));
+        assert!(provider.is_circuit_open());
     }
 
     #[test]

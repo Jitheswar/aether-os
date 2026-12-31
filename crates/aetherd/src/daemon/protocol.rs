@@ -79,11 +79,13 @@ use crate::metrics::Metrics;
 use crate::migrations::STATE_SCHEMA_VERSION;
 #[allow(unused_imports)]
 use crate::net::{
-    build_net_client, execute_http_fetch, normalize_url_for_cap, DEFAULT_NET_TIMEOUT_MS,
-    MAX_NET_TIMEOUT_MS, NET_OP_PERMITS,
+    build_net_client, execute_http_fetch, is_loopback_target, normalize_url_for_cap,
+    InjectedSecret, DEFAULT_NET_TIMEOUT_MS, MAX_NET_TIMEOUT_MS, NET_OP_PERMITS,
 };
 #[allow(unused_imports)]
 use crate::openai::OpenAiCompatProvider;
+#[allow(unused_imports)]
+use crate::providers::{FallbackAuth, RoutedMeta};
 #[allow(unused_imports)]
 use crate::semfs::{SemFsError, SemFsStore};
 #[allow(unused_imports)]
@@ -99,6 +101,10 @@ use super::ask::*;
 use super::backup_rpc::*;
 #[allow(unused_imports)]
 use super::delegate::*;
+#[allow(unused_imports)]
+use super::ops_rpc::*;
+#[allow(unused_imports)]
+use super::secret_rpc::*;
 #[allow(unused_imports)]
 use super::swarm::*;
 #[allow(unused_imports)]
@@ -323,6 +329,154 @@ pub(crate) async fn audit_if_sandbox_denied(
             json!({ "op": op, "code": err.code, "message": err.message }),
         )
         .await;
+    } else if err.code == ErrorCode::RateLimited {
+        record_rate_limit_denied(ctx, actor_uid, agent_id, op, &err.message).await;
+    }
+}
+
+pub(crate) async fn record_rate_limit_denied(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    agent_id: Option<AgentId>,
+    op: &str,
+    message: &str,
+) {
+    ctx.metrics
+        .rate_limit_denials_total
+        .fetch_add(1, Ordering::Relaxed);
+    let ts = read_now_ms(ctx, actor_uid);
+    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+        k.record_event(
+            "RateLimitDenied",
+            agent_id,
+            json!({ "op": op, "message": message }),
+            ts,
+        );
+    }
+    let _ = audit_critical(
+        ctx,
+        actor_uid,
+        agent_id,
+        "RateLimitDenied",
+        json!({ "op": op, "code": ErrorCode::RateLimited, "message": message }),
+    )
+    .await;
+}
+
+pub(crate) fn authorize_infer_fallback(
+    ctx: &DaemonCtx,
+    agent_id: AgentId,
+    fb_model: &str,
+    check_hitl_approval: bool,
+    now_ms: i64,
+) -> Result<FallbackAuth, KernelError> {
+    let mut k = ctx
+        .kernel
+        .lock()
+        .map_err(|_| KernelError::Storage("kernel mutex poisoned".into()))?;
+    let (fb_res, fb_cap, _) = k.resolve_infer_cap_for_model(agent_id, fb_model, now_ms)?;
+    if check_hitl_approval && fb_res.require_approval {
+        return Err(KernelError::CapabilityDenied(format!(
+            "fallback model '{fb_model}' requires HITL approval"
+        )));
+    }
+    k.check_and_record_rate_limits(&fb_res.watched_cap_ids, now_ms)?;
+    let max_tokens_per_turn = match fb_cap.scope {
+        CapabilityScope::Infer {
+            max_tokens_per_turn,
+            ..
+        } => max_tokens_per_turn,
+        _ => {
+            return Err(KernelError::CapabilityDenied(
+                "resolved fallback cap is not Infer".into(),
+            ));
+        }
+    };
+    Ok(FallbackAuth {
+        max_tokens_per_turn,
+    })
+}
+
+pub(crate) async fn record_provider_fallback(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    agent_id: AgentId,
+    primary_model: &str,
+    routed: &RoutedMeta,
+) {
+    ctx.metrics
+        .provider_fallbacks_total
+        .fetch_add(1, Ordering::Relaxed);
+    let ts = read_now_ms(ctx, actor_uid);
+    let detail = json!({
+        "primary_model": primary_model,
+        "fallback_provider": routed.provider_name,
+        "fallback_kind": routed.provider_kind,
+        "fallback_model": routed.model,
+    });
+    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+        k.record_event("ProviderFallback", Some(agent_id), detail.clone(), ts);
+    }
+    audit_normal(ctx, actor_uid, Some(agent_id), "ProviderFallback", detail).await;
+}
+
+pub(crate) fn check_secret_https_allowed(
+    scheme: &str,
+    host: &str,
+    allow_loopback_net_for_tests: bool,
+) -> Result<(), ProtocolError> {
+    if scheme.eq_ignore_ascii_case("https")
+        || (allow_loopback_net_for_tests && is_loopback_target(host))
+    {
+        Ok(())
+    } else {
+        Err(proto_err(
+            ErrorCode::SandboxDenied,
+            "secret-authenticated HTTP fetch requires https://",
+        ))
+    }
+}
+
+pub(crate) async fn load_secret_for_fetch(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    agent_id: AgentId,
+    secret_name: &str,
+    header_name: &str,
+    host: &str,
+) -> Result<aether_proto::SecretString, ProtocolError> {
+    let st = ctx.state.clone();
+    let name_owned = secret_name.to_string();
+    let maybe_val = tokio::task::spawn_blocking(move || st.load_secret_value(&name_owned))
+        .await
+        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+        .map_err(map_kernel_err)?;
+    match maybe_val {
+        Some(v) => Ok(v),
+        None => {
+            ctx.metrics
+                .secret_denials_total
+                .fetch_add(1, Ordering::Relaxed);
+            let pe = proto_err(
+                ErrorCode::CapabilityDenied,
+                format!("brokered secret '{secret_name}' is not stored"),
+            );
+            let _ = audit_critical(
+                ctx,
+                actor_uid,
+                Some(agent_id),
+                "SecretDenied",
+                json!({
+                    "secret_name": secret_name,
+                    "header_name": header_name,
+                    "host": host,
+                    "code": pe.code,
+                    "message": pe.message,
+                }),
+            )
+            .await;
+            Err(pe)
+        }
     }
 }
 
@@ -427,7 +581,8 @@ pub(crate) fn canonicalize_scope(scope: CapabilityScope) -> Result<CapabilitySco
         }
         other @ (CapabilityScope::Infer { .. }
         | CapabilityScope::Net { .. }
-        | CapabilityScope::BoardAccess { .. }) => Ok(other),
+        | CapabilityScope::BoardAccess { .. }
+        | CapabilityScope::SecretUse { .. }) => Ok(other),
     }
 }
 
@@ -485,7 +640,7 @@ pub(crate) async fn dispatch_syscall(
             Ok(ResponsePayload::Pong(DaemonStatus {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 pid: std::process::id(),
-                provider: ctx.provider.name().to_string(),
+                provider: ctx.provider_registry.default_provider_kind().to_string(),
                 uptime_ms: ctx.start_instant.elapsed().as_millis() as u64,
                 agent_count,
                 sandbox: ctx.sandbox_caps.clone(),
@@ -502,7 +657,8 @@ pub(crate) async fn dispatch_syscall(
             let semfs_db_ok = tokio::task::spawn_blocking(move || sf.health_check())
                 .await
                 .unwrap_or(false);
-            let inference_circuit_open = ctx.provider.is_circuit_open();
+            let inference_circuit_open = ctx.provider_registry.is_default_serving_degraded();
+            let provider_circuits = ctx.provider_registry.health_circuits();
             let seccomp_ok =
                 ctx.seccomp_mode != SeccompMode::Required || ctx.sandbox_caps.seccomp_available;
             let cgroup_ok = ctx.effective_cgroup_mode != CgroupMode::Required
@@ -524,6 +680,7 @@ pub(crate) async fn dispatch_syscall(
                 clock_rollback_detected: ctx.clock.clock_rollback_detected(),
                 inference_circuit_open,
                 sandbox: ctx.sandbox_caps.clone(),
+                provider_circuits,
             }))
         }
 
@@ -579,7 +736,12 @@ pub(crate) async fn dispatch_syscall(
             path_bounds,
             ttl_secs,
             require_approval,
+            model,
+            max_calls_per_minute,
         } => {
+            if let Some(m) = model.as_deref() {
+                aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
+            }
             let _mutation = ctx.mutation_lock.lock().await;
 
             let mut canon_scopes = Vec::with_capacity(initial_scopes.len());
@@ -634,6 +796,8 @@ pub(crate) async fn dispatch_syscall(
                 path_bounds: canon_bounds,
                 ttl_secs,
                 require_approval,
+                model,
+                max_calls_per_minute,
             };
 
             let prepared = {
@@ -928,6 +1092,7 @@ pub(crate) async fn dispatch_syscall(
             max_steps,
             recall_query,
             recall_k,
+            model,
         } => {
             handle_ask_inner(
                 ctx,
@@ -939,6 +1104,7 @@ pub(crate) async fn dispatch_syscall(
                 recall_k.unwrap_or(DEFAULT_RECALL_K),
                 true,
                 Vec::new(),
+                model,
             )
             .await
         }
@@ -955,6 +1121,7 @@ pub(crate) async fn dispatch_syscall(
             recall_query,
             recall_k,
             ttl_secs,
+            model,
         } => {
             handle_delegate_goldfish(
                 ctx,
@@ -973,6 +1140,7 @@ pub(crate) async fn dispatch_syscall(
                     ttl_secs: ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
                     nested: false,
                     parent_turn_token: None,
+                    model,
                 },
             )
             .await
@@ -983,6 +1151,7 @@ pub(crate) async fn dispatch_syscall(
             scope,
             ttl_secs,
             require_approval,
+            max_calls_per_minute,
         } => {
             let _mutation = ctx.mutation_lock.lock().await;
             let scope = match canonicalize_scope_blocking(scope).await {
@@ -1000,6 +1169,7 @@ pub(crate) async fn dispatch_syscall(
                     scope,
                     ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
                     require_approval,
+                    max_calls_per_minute,
                     now,
                 )
             };
@@ -1041,6 +1211,7 @@ pub(crate) async fn dispatch_syscall(
             scope,
             ttl_secs,
             require_approval,
+            max_calls_per_minute,
         } => {
             let _mutation = ctx.mutation_lock.lock().await;
             let scope = match canonicalize_scope_blocking(scope).await {
@@ -1066,6 +1237,7 @@ pub(crate) async fn dispatch_syscall(
                     scope,
                     ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
                     require_approval,
+                    max_calls_per_minute,
                     now,
                 )
             };
@@ -1160,8 +1332,13 @@ pub(crate) async fn dispatch_syscall(
             rel_path,
         } => {
             let cap = {
-                let k = lock_kernel(&ctx.kernel)?;
-                k.verify_agent_cap(agent_id, cap_id, read_now_ms(ctx, actor_uid))
+                let now = read_now_ms(ctx, actor_uid);
+                let mut k = lock_kernel(&ctx.kernel)?;
+                k.verify_agent_cap(agent_id, cap_id, now)
+                    .and_then(|(cap, tok)| {
+                        k.check_and_record_rate_limits(&[cap.cap_id], now)?;
+                        Ok((cap, tok))
+                    })
             };
             let (cap, _tok) = match cap {
                 Ok(v) => v,
@@ -1186,8 +1363,13 @@ pub(crate) async fn dispatch_syscall(
             content_utf8,
         } => {
             let cap = {
-                let k = lock_kernel(&ctx.kernel)?;
-                k.verify_agent_cap(agent_id, cap_id, read_now_ms(ctx, actor_uid))
+                let now = read_now_ms(ctx, actor_uid);
+                let mut k = lock_kernel(&ctx.kernel)?;
+                k.verify_agent_cap(agent_id, cap_id, now)
+                    .and_then(|(cap, tok)| {
+                        k.check_and_record_rate_limits(&[cap.cap_id], now)?;
+                        Ok((cap, tok))
+                    })
             };
             let (cap, _tok) = match cap {
                 Ok(v) => v,
@@ -1210,8 +1392,13 @@ pub(crate) async fn dispatch_syscall(
             timeout_ms,
         } => {
             let cap = {
-                let k = lock_kernel(&ctx.kernel)?;
-                k.verify_agent_cap(agent_id, cap_id, read_now_ms(ctx, actor_uid))
+                let now = read_now_ms(ctx, actor_uid);
+                let mut k = lock_kernel(&ctx.kernel)?;
+                k.verify_agent_cap(agent_id, cap_id, now)
+                    .and_then(|(cap, tok)| {
+                        k.check_and_record_rate_limits(&[cap.cap_id], now)?;
+                        Ok((cap, tok))
+                    })
             };
             let (cap, cap_token) = match cap {
                 Ok(v) => v,
@@ -1253,34 +1440,195 @@ pub(crate) async fn dispatch_syscall(
             headers,
             body_utf8,
             timeout_ms,
+            auth_secret,
         } => {
-            let cap = {
-                let k = lock_kernel(&ctx.kernel)?;
-                k.verify_agent_cap(agent_id, cap_id, read_now_ms(ctx, actor_uid))
-            };
-            let (cap, cap_token) = match cap {
-                Ok(v) => v,
-                Err(e) => {
-                    let pe = map_kernel_err(e);
+            let (scheme, host, _port) = match normalize_url_for_cap(&url) {
+                Ok(t) => t,
+                Err(pe) => {
                     ctx.metrics
                         .net_denials_total
                         .fetch_add(1, Ordering::Relaxed);
+                    if auth_secret.is_some() {
+                        ctx.metrics
+                            .secret_denials_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "HttpFetch", &pe).await;
                     return Err(pe);
                 }
             };
+
+            let (cap, cap_token, secret_resolved, secret_tokens) = if let Some(ref sec_name) =
+                auth_secret
+            {
+                if let Err(e) = aether_kernel::secret::validate_secret_name(sec_name) {
+                    let pe = map_kernel_err(e);
+                    ctx.metrics
+                        .secret_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    return Err(pe);
+                }
+                if let Err(pe) =
+                    check_secret_https_allowed(&scheme, &host, ctx.allow_loopback_net_for_tests)
+                {
+                    ctx.metrics
+                        .net_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    ctx.metrics
+                        .secret_denials_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let _ = audit_critical(
+                        ctx,
+                        actor_uid,
+                        Some(agent_id),
+                        "SecretDenied",
+                        json!({
+                            "secret_name": sec_name,
+                            "host": host,
+                            "code": pe.code,
+                            "message": pe.message,
+                        }),
+                    )
+                    .await;
+                    audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "HttpFetch", &pe).await;
+                    return Err(pe);
+                }
+                let now = read_now_ms(ctx, actor_uid);
+                let resolved = {
+                    let mut k = lock_kernel(&ctx.kernel)?;
+                    let (cap, tok) = k
+                        .verify_agent_cap(agent_id, cap_id, now)
+                        .map_err(map_kernel_err)?;
+                    let (sec_res, sec_toks) = k
+                        .resolve_secret_use_caps(agent_id, sec_name, &host, now)
+                        .map_err(map_kernel_err)?;
+                    let mut rate_ids = Vec::with_capacity(1 + sec_res.cap_ids.len());
+                    rate_ids.push(cap.cap_id);
+                    rate_ids.extend_from_slice(&sec_res.cap_ids);
+                    k.check_and_record_rate_limits(&rate_ids, now)
+                        .map_err(map_kernel_err)?;
+                    Ok::<_, ProtocolError>((cap, tok, sec_res, sec_toks))
+                };
+                match resolved {
+                    Ok((cap, tok, sec_res, sec_toks)) => (cap, tok, Some(sec_res), sec_toks),
+                    Err(pe) => {
+                        if matches!(
+                            pe.code,
+                            ErrorCode::CapabilityDenied
+                                | ErrorCode::CapabilityRevoked
+                                | ErrorCode::SandboxDenied
+                        ) {
+                            ctx.metrics
+                                .net_denials_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if matches!(
+                            pe.code,
+                            ErrorCode::CapabilityDenied
+                                | ErrorCode::CapabilityRevoked
+                                | ErrorCode::SandboxDenied
+                                | ErrorCode::RateLimited
+                        ) {
+                            ctx.metrics
+                                .secret_denials_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            let _ = audit_critical(
+                                ctx,
+                                actor_uid,
+                                Some(agent_id),
+                                "SecretDenied",
+                                json!({
+                                    "secret_name": sec_name,
+                                    "host": host,
+                                    "code": pe.code,
+                                    "message": pe.message,
+                                }),
+                            )
+                            .await;
+                        }
+                        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "HttpFetch", &pe)
+                            .await;
+                        return Err(pe);
+                    }
+                }
+            } else {
+                let now = read_now_ms(ctx, actor_uid);
+                let res = {
+                    let mut k = lock_kernel(&ctx.kernel)?;
+                    k.verify_agent_cap(agent_id, cap_id, now)
+                        .and_then(|(cap, tok)| {
+                            k.check_and_record_rate_limits(&[cap.cap_id], now)?;
+                            Ok((cap, tok))
+                        })
+                };
+                match res {
+                    Ok((cap, tok)) => (cap, tok, None, Vec::new()),
+                    Err(e) => {
+                        let pe = map_kernel_err(e);
+                        if matches!(
+                            pe.code,
+                            ErrorCode::CapabilityDenied
+                                | ErrorCode::CapabilityRevoked
+                                | ErrorCode::SandboxDenied
+                        ) {
+                            ctx.metrics
+                                .net_denials_total
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "HttpFetch", &pe)
+                            .await;
+                        return Err(pe);
+                    }
+                }
+            };
+
+            let loaded_secret = if let (Some(sec_name), Some(sec_res)) =
+                (auth_secret.as_deref(), secret_resolved.as_ref())
+            {
+                Some(
+                    load_secret_for_fetch(
+                        ctx,
+                        actor_uid,
+                        agent_id,
+                        sec_name,
+                        &sec_res.header_name,
+                        &host,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
+            let secret_ctx = match (
+                auth_secret.as_deref(),
+                secret_resolved.as_ref(),
+                loaded_secret.as_ref(),
+            ) {
+                (Some(sec_name), Some(sec_res), Some(sec_val)) => Some(SecretFetchContext {
+                    secret_name: sec_name,
+                    host: &host,
+                    injected: InjectedSecret {
+                        header_name: &sec_res.header_name,
+                        scheme_prefix: sec_res.scheme_prefix.as_deref(),
+                        raw: sec_val.as_str(),
+                    },
+                }),
+                _ => None,
+            };
+
             let out = execute_http_fetch_audited(
                 ctx,
                 actor_uid,
                 agent_id,
                 &cap,
                 cap_token,
-                &[],
+                &secret_tokens,
                 method,
                 &url,
                 &headers,
                 body_utf8.as_deref(),
                 timeout_ms.unwrap_or(DEFAULT_NET_TIMEOUT_MS),
+                secret_ctx,
             )
             .await?;
             Ok(ResponsePayload::HttpFetchResult {
@@ -1876,6 +2224,8 @@ pub(crate) async fn dispatch_syscall(
             initial_scopes,
             ttl_secs,
             require_approval,
+            model,
+            max_calls_per_minute,
         } => {
             handle_agent_fork(
                 ctx,
@@ -1888,6 +2238,8 @@ pub(crate) async fn dispatch_syscall(
                 initial_scopes,
                 ttl_secs,
                 require_approval,
+                model,
+                max_calls_per_minute,
             )
             .await
         }
@@ -1895,6 +2247,7 @@ pub(crate) async fn dispatch_syscall(
             agent_id,
             preserve_recent_pages,
             max_summary_tokens,
+            model,
         } => {
             handle_vcm_compact(
                 ctx,
@@ -1902,6 +2255,7 @@ pub(crate) async fn dispatch_syscall(
                 agent_id,
                 preserve_recent_pages,
                 max_summary_tokens,
+                model,
             )
             .await
         }
@@ -1942,6 +2296,37 @@ pub(crate) async fn dispatch_syscall(
         SyscallRequest::TriggerDelete { trigger_id } => {
             handle_trigger_delete(ctx, actor_uid, trigger_id).await
         }
+        SyscallRequest::SecretSet { name, value } => {
+            handle_secret_set(ctx, actor_uid, name, value).await
+        }
+        SyscallRequest::SecretList => handle_secret_list(ctx).await,
+        SyscallRequest::SecretDelete { name } => handle_secret_delete(ctx, actor_uid, name).await,
+        SyscallRequest::ProviderList => handle_provider_list(ctx),
+        SyscallRequest::AgentTopUpBudget {
+            agent_id,
+            add_tokens,
+            resume_if_preempted,
+        } => {
+            handle_agent_top_up_budget(ctx, actor_uid, agent_id, add_tokens, resume_if_preempted)
+                .await
+        }
+        SyscallRequest::AuditQuery {
+            agent_id,
+            event_type,
+            since_ms,
+            until_ms,
+            after_seq,
+            limit,
+        } => {
+            handle_audit_query(
+                ctx, agent_id, event_type, since_ms, until_ms, after_seq, limit,
+            )
+            .await
+        }
+        SyscallRequest::AgentPrune {
+            older_than_ms,
+            dry_run,
+        } => handle_agent_prune(ctx, actor_uid, older_than_ms, dry_run).await,
     }
 }
 

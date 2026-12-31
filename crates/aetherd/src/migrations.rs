@@ -4,7 +4,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-pub const STATE_SCHEMA_VERSION: i32 = 3;
+pub const STATE_SCHEMA_VERSION: i32 = 4;
 pub const AUDIT_SCHEMA_VERSION: i32 = 1;
 pub const SEMFS_SCHEMA_VERSION: i32 = 1;
 
@@ -153,6 +153,17 @@ CREATE INDEX IF NOT EXISTS idx_agent_triggers_agent
     ON agent_triggers(agent_id);
 CREATE INDEX IF NOT EXISTS idx_agent_triggers_swarm
     ON agent_triggers(swarm_id);
+";
+
+pub const STATE_SCHEMA_V4: &str = "
+CREATE TABLE IF NOT EXISTS secrets (
+    name               TEXT PRIMARY KEY,
+    value              TEXT NOT NULL,
+    sha256_fingerprint TEXT NOT NULL,
+    byte_len           INTEGER NOT NULL CHECK(byte_len >= 8),
+    created_at_ms      INTEGER NOT NULL,
+    updated_at_ms      INTEGER NOT NULL
+);
 ";
 
 pub const AUDIT_SCHEMA: &str = "
@@ -403,7 +414,7 @@ fn verify_required_base_columns(conn: &Connection) -> Result<(), MigrationError>
     Ok(())
 }
 
-/// Migrates `state.db` losslessly (`0 -> 1 -> 2 -> 3`, `1 -> 2 -> 3`, or `2 -> 3`) inside `BEGIN IMMEDIATE ... COMMIT`.
+/// Migrates `state.db` losslessly (`0/1/2/3 -> 4`) inside `BEGIN IMMEDIATE ... COMMIT`.
 pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
     let version = read_user_version(conn)?;
     if !(0..=STATE_SCHEMA_VERSION).contains(&version) {
@@ -440,6 +451,17 @@ pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
                     )?;
                 }
                 conn.execute_batch(STATE_SCHEMA_V3)?;
+            }
+            if version <= 3 {
+                if !column_exists(conn, "agents", "model")? {
+                    conn.execute_batch("ALTER TABLE agents ADD COLUMN model TEXT;")?;
+                }
+                if !column_exists(conn, "capabilities", "max_calls_per_minute")? {
+                    conn.execute_batch(
+                        "ALTER TABLE capabilities ADD COLUMN max_calls_per_minute INTEGER CHECK(max_calls_per_minute IS NULL OR max_calls_per_minute >= 1);",
+                    )?;
+                }
+                conn.execute_batch(STATE_SCHEMA_V4)?;
             }
             set_user_version(conn, STATE_SCHEMA_VERSION)?;
             Ok(())
@@ -596,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_state_to_v3_cleanly() {
+    fn migrates_v1_state_to_v4_cleanly() {
         let dir = TempDir::new().unwrap();
         let state_db = dir.path().join("state.db");
         let conn = Connection::open(&state_db).unwrap();
@@ -608,11 +630,14 @@ mod tests {
         assert!(column_exists(&conn, "agents", "chars_per_token_milli").unwrap());
         assert!(column_exists(&conn, "capabilities", "require_approval").unwrap());
         assert!(column_exists(&conn, "vcm_pages", "summary_covers_until_seq").unwrap());
+        assert!(column_exists(&conn, "agents", "model").unwrap());
+        assert!(column_exists(&conn, "capabilities", "max_calls_per_minute").unwrap());
         for table in [
             "swarms",
             "agent_checkpoints",
             "pending_approvals",
             "agent_triggers",
+            "secrets",
         ] {
             let count: i64 = conn
                 .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))
@@ -622,7 +647,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v2_state_to_v3_losslessly() {
+    fn migrates_v2_state_to_v4_losslessly() {
         let dir = TempDir::new().unwrap();
         let state_db = dir.path().join("state.db");
         let conn = Connection::open(&state_db).unwrap();
@@ -649,7 +674,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
 
         migrate_state_db(&conn).unwrap();
-        assert_eq!(read_user_version(&conn).unwrap(), 3);
+        assert_eq!(read_user_version(&conn).unwrap(), 4);
         verify_quick_check(&conn, "state.db").unwrap();
 
         let cpt: i64 = conn
@@ -676,5 +701,156 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cov, None);
+    }
+
+    const AGENT_INSERT: &str = "INSERT INTO agents (agent_id, name, role, state, priority, token_budget_total, token_budget_used, max_context_tokens, current_turn, created_at_ms, updated_at_ms)
+         VALUES ('a1', 'ele', 'Elephant', 'Ready', 100, 1000, 7, 4096, 2, 10, 20)";
+
+    fn assert_v4_lossless(conn: &Connection) {
+        assert_eq!(read_user_version(conn).unwrap(), 4);
+        verify_quick_check(conn, "state.db").unwrap();
+        let (name, used, upd, model): (String, i64, i64, Option<String>) = conn
+            .query_row(
+                "SELECT name, token_budget_used, updated_at_ms, model FROM agents WHERE agent_id='a1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((name.as_str(), used, upd, model), ("ele", 7, 20, None));
+        let mcpm: Option<i64> = conn
+            .query_row(
+                "SELECT max_calls_per_minute FROM capabilities WHERE cap_id='c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mcpm, None);
+        let n: i64 = conn
+            .query_row("SELECT count(*) FROM secrets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+        // CHECK constraints are live.
+        assert!(conn
+            .execute(
+                "UPDATE capabilities SET max_calls_per_minute = 0 WHERE cap_id='c1'",
+                []
+            )
+            .is_err());
+        assert!(conn
+            .execute("INSERT INTO secrets VALUES ('s', 'v', 'f', 7, 1, 1)", [])
+            .is_err());
+        conn.execute(
+            "UPDATE capabilities SET max_calls_per_minute = 5 WHERE cap_id='c1'",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migrates_v0_with_data_to_v4_has_new_columns() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        conn.execute_batch(STATE_SCHEMA).unwrap();
+        conn.execute(AGENT_INSERT, []).unwrap();
+        conn.execute(
+            "INSERT INTO capabilities (cap_id, owner_agent_id, scope_json, expires_at_ms, revoked, created_at_ms)
+             VALUES ('c1', 'a1', '{}', 99999, 0, 10)",
+            [],
+        )
+        .unwrap();
+        migrate_state_db(&conn).unwrap();
+        assert_v4_lossless(&conn);
+    }
+
+    #[test]
+    fn migrates_v3_state_to_v4_losslessly() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        conn.execute_batch(STATE_SCHEMA).unwrap();
+        conn.execute_batch(STATE_SCHEMA_V2).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE agents ADD COLUMN chars_per_token_milli INTEGER NOT NULL DEFAULT 4000 CHECK(chars_per_token_milli BETWEEN 1000 AND 8000);
+             ALTER TABLE capabilities ADD COLUMN require_approval INTEGER NOT NULL DEFAULT 0 CHECK(require_approval IN (0, 1));
+             ALTER TABLE vcm_pages ADD COLUMN summary_covers_until_seq INTEGER;",
+        )
+        .unwrap();
+        conn.execute_batch(STATE_SCHEMA_V3).unwrap();
+        conn.execute(AGENT_INSERT, []).unwrap();
+        conn.execute(
+            "INSERT INTO capabilities (cap_id, owner_agent_id, scope_json, expires_at_ms, revoked, created_at_ms, require_approval)
+             VALUES ('c1', 'a1', '{}', 99999, 0, 10, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        migrate_state_db(&conn).unwrap();
+        assert_v4_lossless(&conn);
+        let ra: i64 = conn
+            .query_row(
+                "SELECT require_approval FROM capabilities WHERE cap_id='c1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ra, 1);
+    }
+
+    #[test]
+    fn migration_is_idempotent_and_tolerates_preexisting_columns() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        conn.execute_batch(STATE_SCHEMA).unwrap();
+        conn.execute_batch("ALTER TABLE agents ADD COLUMN model TEXT;")
+            .unwrap();
+        conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+        migrate_state_db(&conn).unwrap();
+        migrate_state_db(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 4);
+        verify_quick_check(&conn, "state.db").unwrap();
+    }
+
+    #[test]
+    fn migrate_state_db_rejects_future_version_and_leaves_bytes_unchanged() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("state.db");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("CREATE TABLE sentinel (x INT); PRAGMA user_version = 99;")
+                .unwrap();
+        }
+        let before = std::fs::read(&db).unwrap();
+        let conn = Connection::open(&db).unwrap();
+        let err = migrate_state_db(&conn).expect_err("v99 must be rejected");
+        assert!(matches!(
+            err,
+            MigrationError::UnsupportedVersion {
+                found: 99,
+                max_supported: 4,
+                ..
+            }
+        ));
+        drop(conn);
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        // v5 is also rejected by the read-only pre-check.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        }
+        assert!(matches!(
+            check_existing_user_version_ro(&db, "state.db", STATE_SCHEMA_VERSION),
+            Err(MigrationError::UnsupportedVersion { found: 5, .. })
+        ));
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        }
+        check_existing_user_version_ro(&db, "state.db", STATE_SCHEMA_VERSION).unwrap();
+    }
+
+    #[test]
+    fn v3_schema_constant_is_frozen() {
+        assert!(!STATE_SCHEMA_V3.contains("secrets"));
+        assert!(!STATE_SCHEMA.contains("max_calls_per_minute"));
+        assert!(STATE_SCHEMA_V4.contains("CHECK(byte_len >= 8)"));
     }
 }

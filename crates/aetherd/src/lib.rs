@@ -7,9 +7,11 @@ pub mod metrics;
 pub mod migrations;
 pub mod net;
 pub mod openai;
+pub mod providers;
 pub mod semfs;
 pub mod state;
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -65,12 +67,43 @@ impl fmt::Debug for ProviderConfig {
     }
 }
 
+/// Optional per-profile `OpenAiCompatProvider` resilience overrides (fast offline circuit-breaker
+/// testing). `None` on a profile keeps the production defaults.
+#[derive(Debug, Clone)]
+pub struct ProviderResilienceConfig {
+    pub max_retries: u32,
+    pub base_backoff_ms: u64,
+    pub failure_threshold: u32,
+    pub circuit_cooldown_ms: u64,
+}
+
+/// One named provider profile inside a [`ProviderRegistryConfig`].
+#[derive(Debug, Clone)]
+pub struct ProviderProfileSpec {
+    pub provider: ProviderConfig,
+    pub default_model: String,
+    pub models: Vec<String>,
+    pub fallback_provider: Option<String>,
+    pub fallback_model: Option<String>,
+    pub resilience: Option<ProviderResilienceConfig>,
+}
+
+/// Multi-provider routing configuration (AetherOS v4.0 `ProviderRegistry`).
+#[derive(Debug, Clone)]
+pub struct ProviderRegistryConfig {
+    pub default_provider: String,
+    pub profiles: BTreeMap<String, ProviderProfileSpec>,
+}
+
 /// Runtime configuration passed to [`start_daemon`].
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
     pub state_dir: PathBuf,
     pub socket_path: PathBuf,
     pub provider: ProviderConfig,
+    /// Multi-provider routing. When `None`, `start_daemon` wraps `provider` into a single
+    /// `"default"` profile.
+    pub provider_registry: Option<ProviderRegistryConfig>,
     pub max_concurrent_turns: usize,
     pub bwrap_bin: PathBuf,
     pub systemd_run_bin: PathBuf,
@@ -94,6 +127,7 @@ impl Default for DaemonConfig {
             state_dir,
             socket_path,
             provider: ProviderConfig::Deterministic,
+            provider_registry: None,
             max_concurrent_turns: 4,
             bwrap_bin: PathBuf::from("/usr/bin/bwrap"),
             systemd_run_bin: PathBuf::from("/usr/bin/systemd-run"),
