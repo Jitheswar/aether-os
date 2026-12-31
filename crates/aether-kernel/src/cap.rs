@@ -472,13 +472,14 @@ pub fn attenuate_goldfish_readonly(
         if let Some(existing) = out.iter_mut().find(|d| d.scope == scope) {
             let prev_req = existing.require_approval;
             existing.require_approval |= require_approval;
-            if expires_at_ms > existing.expires_at_ms {
-                existing.expires_at_ms = expires_at_ms;
-                if require_approval || !prev_req {
-                    existing.parent_cap_id = parent_cap_id;
-                }
-            } else if require_approval && !prev_req {
+            if require_approval && !prev_req {
+                // Switching lineage to the gated parent: clamp TTL so the derived cap
+                // never outlives either the previous expiry or the chosen parent_cap_id.
                 existing.parent_cap_id = parent_cap_id;
+                existing.expires_at_ms = existing.expires_at_ms.min(expires_at_ms);
+            } else if require_approval == prev_req && expires_at_ms > existing.expires_at_ms {
+                existing.parent_cap_id = parent_cap_id;
+                existing.expires_at_ms = expires_at_ms;
             }
         } else {
             out.push(DerivedCapability {
@@ -849,24 +850,76 @@ impl CapabilityTable {
                         })
                     };
 
+                let normalize_abs_no_parent = |path: &Path| -> Option<PathBuf> {
+                    if !path.is_absolute() || path.to_string_lossy().contains('\0') {
+                        return None;
+                    }
+                    let mut out = PathBuf::new();
+                    for comp in path.components() {
+                        match comp {
+                            Component::ParentDir | Component::Prefix(_) => return None,
+                            Component::CurDir => {}
+                            Component::RootDir => out.push(comp.as_os_str()),
+                            Component::Normal(part) => out.push(part),
+                        }
+                    }
+                    Some(out)
+                };
+
                 if let Some(root_str) = args.get("root").and_then(|v| v.as_str()) {
-                    let target = Path::new(root_str);
-                    if !target.is_absolute()
-                        || target
-                            .components()
-                            .any(|c| matches!(c, Component::ParentDir))
-                    {
+                    let Some(root_norm) = normalize_abs_no_parent(Path::new(root_str)) else {
                         return Err(KernelError::CapabilityDenied(format!(
                             "invalid {tool_name} root argument: {root_str}"
                         )));
+                    };
+                    if let Some(rel) = args.get("rel_path").and_then(|v| v.as_str()) {
+                        if rel.contains('\0') {
+                            return Err(KernelError::CapabilityDenied(format!(
+                                "invalid {tool_name} rel_path argument: {rel}"
+                            )));
+                        }
+                        let rel_path = Path::new(rel);
+                        if rel_path.is_absolute() {
+                            let Some(abs_norm) = normalize_abs_no_parent(rel_path) else {
+                                return Err(KernelError::CapabilityDenied(format!(
+                                    "invalid {tool_name} rel_path argument: {rel}"
+                                )));
+                            };
+                            if !abs_norm.starts_with(&root_norm) {
+                                return Err(KernelError::CapabilityDenied(format!(
+                                    "{tool_name} rel_path {rel} escapes root {root_str}"
+                                )));
+                            }
+                            return resolve_covering(&abs_norm, "path");
+                        }
+                        if rel_path
+                            .components()
+                            .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_)))
+                        {
+                            return Err(KernelError::CapabilityDenied(format!(
+                                "invalid {tool_name} rel_path argument: {rel}"
+                            )));
+                        }
+                        let Some(combined) = normalize_abs_no_parent(&root_norm.join(rel_path))
+                        else {
+                            return Err(KernelError::CapabilityDenied(format!(
+                                "invalid {tool_name} target path for root={root_str} rel_path={rel}"
+                            )));
+                        };
+                        return resolve_covering(&combined, "path");
                     }
-                    return resolve_covering(target, "root");
+                    return resolve_covering(&root_norm, "root");
                 }
 
                 if let Some(rel) = args.get("rel_path").and_then(|v| v.as_str()) {
                     let p = Path::new(rel);
                     if p.is_absolute() {
-                        return resolve_covering(p, "path");
+                        let Some(abs_norm) = normalize_abs_no_parent(p) else {
+                            return Err(KernelError::CapabilityDenied(format!(
+                                "invalid {tool_name} rel_path argument: {rel}"
+                            )));
+                        };
+                        return resolve_covering(&abs_norm, "path");
                     }
                 }
 
@@ -1274,7 +1327,7 @@ impl CapabilityTable {
                     require_approval,
                 })
             }
-            "semfs_query" => {
+            "semfs_query" | "recall_query" => {
                 let fs_reads: Vec<&CapabilityRecord> = active
                     .iter()
                     .copied()
@@ -1282,7 +1335,7 @@ impl CapabilityTable {
                     .collect();
                 if fs_reads.is_empty() {
                     return Err(KernelError::CapabilityDenied(format!(
-                        "agent {agent_id} requires an active FsRead capability for semfs_query"
+                        "agent {agent_id} requires an active FsRead capability for {tool_name}"
                     )));
                 }
                 let semfs_caps: Vec<&CapabilityRecord> = active
@@ -2082,7 +2135,8 @@ mod tests {
             attenuate_goldfish_readonly(&[ungated_fs, gated_fs.clone()], None, 20_000, now);
         assert_eq!(derived.len(), 1);
         assert!(derived[0].require_approval);
-        assert_eq!(derived[0].expires_at_ms, 10_000);
+        // Must clamp to min(existing_exp, parent_exp) so child never outlives gated_fs.
+        assert_eq!(derived[0].expires_at_ms, 9_000);
         assert_eq!(derived[0].parent_cap_id, gated_fs.cap_id);
 
         // Dual-cap OR aggregation: gated FsRead + ungated SemFsQuery -> require_approval = true
@@ -2184,5 +2238,181 @@ mod tests {
         let tie_res = t2.resolve_infer_cap_with_approval(agent, now).unwrap();
         assert_eq!(tie_res.cap_id, i2.cap_id);
         assert!(tie_res.require_approval);
+    }
+
+    #[test]
+    fn audit_fixes_recall_query_root_rel_join_and_ttl_clamp() {
+        let agent = AgentId::new();
+        let now = 1_000;
+        let tok = CancellationToken::new();
+        let mut table = CapabilityTable::new();
+
+        // 1. Multi-cap FsRead: ungated /ws + gated /ws/secret.
+        let ws_cap = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/ws"),
+            },
+            10_000,
+            1,
+        );
+        let mut secret_cap = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/ws/secret"),
+            },
+            10_000,
+            2,
+        );
+        secret_cap.require_approval = true;
+        let semfs_q = mk_cap(
+            agent,
+            None,
+            CapabilityScope::SemFsQuery {
+                path_prefix: PathBuf::from("/tmp/ws"),
+            },
+            10_000,
+            3,
+        );
+        table.insert(ws_cap.clone(), &tok);
+        table.insert(secret_cap.clone(), &tok);
+        table.insert(semfs_q.clone(), &tok);
+
+        // Passing root="/tmp/ws" + rel_path="secret/key" must NOT bypass secret_cap.
+        let combined = table
+            .resolve_tool_cap_with_approval(
+                agent,
+                "fs_read",
+                &serde_json::json!({"root": "/tmp/ws", "rel_path": "secret/key"}),
+                now,
+            )
+            .unwrap();
+        assert!(combined.require_approval);
+        assert_eq!(combined.cap_id, secret_cap.cap_id);
+        assert!(combined.watched_cap_ids.contains(&ws_cap.cap_id));
+        assert!(combined.watched_cap_ids.contains(&secret_cap.cap_id));
+
+        // Lexical "./secret/key" also hits secret_cap.
+        let dotted = table
+            .resolve_tool_cap_with_approval(
+                agent,
+                "fs_read",
+                &serde_json::json!({"root": "/tmp/ws", "rel_path": "./secret/key"}),
+                now,
+            )
+            .unwrap();
+        assert!(dotted.require_approval);
+        assert_eq!(dotted.cap_id, secret_cap.cap_id);
+
+        // Non-secret sibling path stays ungated.
+        let public = table
+            .resolve_tool_cap_with_approval(
+                agent,
+                "fs_read",
+                &serde_json::json!({"root": "/tmp/ws", "rel_path": "public/readme.md"}),
+                now,
+            )
+            .unwrap();
+        assert!(!public.require_approval);
+        assert_eq!(public.cap_id, ws_cap.cap_id);
+
+        // Traversal and mismatched absolute rel_path are denied.
+        assert!(table
+            .resolve_tool_cap_with_approval(
+                agent,
+                "fs_read",
+                &serde_json::json!({"root": "/tmp/ws", "rel_path": "secret/../public/a"}),
+                now,
+            )
+            .is_err());
+        assert!(table
+            .resolve_tool_cap_with_approval(
+                agent,
+                "fs_read",
+                &serde_json::json!({"root": "/tmp/ws/public", "rel_path": "/tmp/ws/secret/k"}),
+                now,
+            )
+            .is_err());
+
+        // 2. recall_query resolves identically to semfs_query (dual-cap OR aggregation).
+        let recall = table
+            .resolve_tool_cap_with_approval(
+                agent,
+                "recall_query",
+                &serde_json::json!({"query": "notes"}),
+                now,
+            )
+            .unwrap();
+        assert!(recall.require_approval);
+        assert_eq!(recall.cap_id, secret_cap.cap_id);
+        assert!(recall.watched_cap_ids.contains(&semfs_q.cap_id));
+        assert!(recall.watched_cap_ids.contains(&secret_cap.cap_id));
+
+        // 3. attenuate_goldfish_readonly TTL clamp in BOTH orderings (never outlives parent_cap_id).
+        let mut short_gated = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/x"),
+            },
+            5_000,
+            10,
+        );
+        short_gated.require_approval = true;
+        let long_ungated = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/x"),
+            },
+            10_000,
+            11,
+        );
+        let d_gated_first = attenuate_goldfish_readonly(
+            &[short_gated.clone(), long_ungated.clone()],
+            None,
+            20_000,
+            now,
+        );
+        assert_eq!(d_gated_first.len(), 1);
+        assert!(d_gated_first[0].require_approval);
+        assert_eq!(d_gated_first[0].parent_cap_id, short_gated.cap_id);
+        assert_eq!(d_gated_first[0].expires_at_ms, 5_000);
+
+        let d_ungated_first =
+            attenuate_goldfish_readonly(&[long_ungated, short_gated.clone()], None, 20_000, now);
+        assert_eq!(d_ungated_first.len(), 1);
+        assert!(d_ungated_first[0].require_approval);
+        assert_eq!(d_ungated_first[0].parent_cap_id, short_gated.cap_id);
+        assert_eq!(d_ungated_first[0].expires_at_ms, 5_000);
+
+        // Short ungated followed by long gated: min(5_000, 10_000) = 5_000 <= parent's 10_000.
+        let short_ungated = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/y"),
+            },
+            5_000,
+            20,
+        );
+        let mut long_gated = mk_cap(
+            agent,
+            None,
+            CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/y"),
+            },
+            10_000,
+            21,
+        );
+        long_gated.require_approval = true;
+        let d_short_then_long_gated =
+            attenuate_goldfish_readonly(&[short_ungated, long_gated.clone()], None, 20_000, now);
+        assert_eq!(d_short_then_long_gated.len(), 1);
+        assert!(d_short_then_long_gated[0].require_approval);
+        assert_eq!(d_short_then_long_gated[0].parent_cap_id, long_gated.cap_id);
+        assert_eq!(d_short_then_long_gated[0].expires_at_ms, 5_000);
     }
 }

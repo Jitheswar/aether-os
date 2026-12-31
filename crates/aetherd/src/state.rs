@@ -17,6 +17,8 @@ use uuid::Uuid;
 
 pub const MAX_CHECKPOINTS_PER_AGENT: usize = 32;
 pub const MAX_PENDING_APPROVALS: usize = 64;
+pub const MAX_APPROVAL_LIST_LIMIT: i64 = 256;
+pub const MAX_TERMINAL_APPROVAL_ROWS: i64 = 512;
 
 #[derive(Debug, Clone)]
 pub struct LoadedState {
@@ -170,8 +172,8 @@ fn insert_agent_row(
             token_budget_used = excluded.token_budget_used,
             max_context_tokens = excluded.max_context_tokens,
             current_turn = excluded.current_turn,
-            updated_at_ms = excluded.updated_at_ms,
-            chars_per_token_milli = excluded.chars_per_token_milli",
+            updated_at_ms = excluded.updated_at_ms
+         WHERE agents.state NOT IN ('Terminated', 'Preempted')",
         params![
             agent.agent_id.to_string(),
             agent.name,
@@ -478,6 +480,7 @@ impl StateStore {
                     params![now_ms],
                 )
                 .map_err(db_err)?;
+            prune_terminal_approvals_on_conn(conn)?;
             Ok(ReconcileResult {
                 interrupted_agents,
                 expired_approvals,
@@ -624,6 +627,27 @@ impl StateStore {
                     now_ms,
                     agent_id.to_string()
                 ],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Atomically saturates `token_budget_used = token_budget_total`, transitions the agent
+    /// to `Preempted`, and disables all non-disabled triggers owned by that agent.
+    pub fn persist_preempt_agent(&self, agent_id: AgentId, now_ms: i64) -> Result<(), KernelError> {
+        self.with_tx(now_ms, |conn| {
+            conn.execute(
+                "UPDATE agents
+                 SET token_budget_used = token_budget_total, state = 'Preempted', updated_at_ms = ?1
+                 WHERE agent_id = ?2 AND state NOT IN ('Terminated', 'Preempted')",
+                params![now_ms, agent_id.to_string()],
+            )
+            .map_err(db_err)?;
+            conn.execute(
+                "UPDATE agent_triggers SET state = 'Disabled', updated_at_ms = ?1
+                 WHERE agent_id = ?2 AND state != 'Disabled'",
+                params![now_ms, agent_id.to_string()],
             )
             .map_err(db_err)?;
             Ok(())
@@ -1458,6 +1482,22 @@ fn str_to_trigger_state(s: &str) -> Result<TriggerState, KernelError> {
     }
 }
 
+fn prune_terminal_approvals_on_conn(conn: &Connection) -> Result<(), KernelError> {
+    conn.execute(
+        "DELETE FROM pending_approvals
+         WHERE status != 'Pending'
+           AND approval_id NOT IN (
+               SELECT approval_id FROM pending_approvals
+               WHERE status != 'Pending'
+               ORDER BY created_at_ms DESC
+               LIMIT ?1
+           )",
+        params![MAX_TERMINAL_APPROVAL_ROWS],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
 fn row_to_approval(row: &rusqlite::Row<'_>) -> Result<PendingApprovalRecord, KernelError> {
     let aid_s: String = row.get(0).map_err(db_err)?;
     let agent_s: String = row.get(1).map_err(db_err)?;
@@ -1932,6 +1972,7 @@ impl StateStore {
         record: &PendingApprovalRecord,
     ) -> Result<(), KernelError> {
         self.with_tx(record.created_at_ms, |conn| {
+            prune_terminal_approvals_on_conn(conn)?;
             let pending_count: i64 = conn
                 .query_row(
                     "SELECT COUNT(*) FROM pending_approvals WHERE status = 'Pending'",
@@ -2092,28 +2133,28 @@ impl StateStore {
             (None, None) => (
                 "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
                         turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
-                 FROM pending_approvals ORDER BY created_at_ms DESC",
+                 FROM pending_approvals ORDER BY created_at_ms DESC LIMIT ?1",
                 None,
                 None,
             ),
             (Some(a), None) => (
                 "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
                         turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
-                 FROM pending_approvals WHERE agent_id = ?1 ORDER BY created_at_ms DESC",
+                 FROM pending_approvals WHERE agent_id = ?1 ORDER BY created_at_ms DESC LIMIT ?2",
                 Some(a.to_string()),
                 None,
             ),
             (None, Some(s)) => (
                 "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
                         turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
-                 FROM pending_approvals WHERE status = ?1 ORDER BY created_at_ms DESC",
+                 FROM pending_approvals WHERE status = ?1 ORDER BY created_at_ms DESC LIMIT ?2",
                 Some(approval_status_to_str(s).to_string()),
                 None,
             ),
             (Some(a), Some(s)) => (
                 "SELECT approval_id, agent_id, cap_id, tool_name, action_summary, args_sha256,
                         turn_gen, status, decision_note, created_at_ms, expires_at_ms, decided_at_ms
-                 FROM pending_approvals WHERE agent_id = ?1 AND status = ?2 ORDER BY created_at_ms DESC",
+                 FROM pending_approvals WHERE agent_id = ?1 AND status = ?2 ORDER BY created_at_ms DESC LIMIT ?3",
                 Some(a.to_string()),
                 Some(approval_status_to_str(s).to_string()),
             ),
@@ -2122,19 +2163,25 @@ impl StateStore {
         let mut out = Vec::new();
         match (p1, p2) {
             (None, None) => {
-                let mut rows = stmt.query([]).map_err(db_err)?;
+                let mut rows = stmt
+                    .query(params![MAX_APPROVAL_LIST_LIMIT])
+                    .map_err(db_err)?;
                 while let Some(r) = rows.next().map_err(db_err)? {
                     out.push(row_to_approval(r)?);
                 }
             }
             (Some(a), None) => {
-                let mut rows = stmt.query(params![a]).map_err(db_err)?;
+                let mut rows = stmt
+                    .query(params![a, MAX_APPROVAL_LIST_LIMIT])
+                    .map_err(db_err)?;
                 while let Some(r) = rows.next().map_err(db_err)? {
                     out.push(row_to_approval(r)?);
                 }
             }
             (Some(a), Some(b)) => {
-                let mut rows = stmt.query(params![a, b]).map_err(db_err)?;
+                let mut rows = stmt
+                    .query(params![a, b, MAX_APPROVAL_LIST_LIMIT])
+                    .map_err(db_err)?;
                 while let Some(r) = rows.next().map_err(db_err)? {
                     out.push(row_to_approval(r)?);
                 }
@@ -2650,5 +2697,48 @@ mod tests {
         assert_eq!(a.state, AgentState::Terminated);
         assert_eq!(a.token_budget_used, 0);
         assert_eq!(a.current_turn, 0);
+    }
+
+    #[test]
+    fn on_conflict_do_update_preserves_fk_children() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let kernel = Kernel::new(vec![]);
+        let prepared = kernel
+            .prepare_spawn_agent(
+                SpawnAgentParams {
+                    name: "fk-ele".into(),
+                    role: AgentRole::Elephant,
+                    parent_id: None,
+                    system_prompt: "sys".into(),
+                    token_budget: 500,
+                    max_context_tokens: 1024,
+                    priority: 100,
+                    initial_scopes: vec![CapabilityScope::Infer {
+                        max_tokens_per_turn: 64,
+                    }],
+                    path_bounds: None,
+                    ttl_secs: Some(3600),
+                    require_approval: false,
+                },
+                1000,
+            )
+            .unwrap();
+        let aid = prepared.agent.agent_id;
+        let cap = prepared.capabilities[0].clone();
+        store.persist_spawn(&prepared).unwrap();
+
+        // Update existing agent & cap rows via ON CONFLICT DO UPDATE while FKs are active.
+        let mut updated_agent = prepared.agent.clone();
+        updated_agent.name = "fk-ele-renamed".into();
+        updated_agent.updated_at_ms = 2000;
+        store.save_agent(&updated_agent).unwrap();
+        store.save_cap(&cap, 2001).unwrap();
+
+        let loaded = store.load_all().unwrap();
+        let a = loaded.agents.iter().find(|a| a.agent_id == aid).unwrap();
+        assert_eq!(a.name, "fk-ele-renamed");
+        assert_eq!(loaded.caps.len(), 1);
+        assert_eq!(loaded.pages_by_agent[&aid].len(), 1);
     }
 }

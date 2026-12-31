@@ -538,23 +538,20 @@ pub(crate) async fn dispatch_syscall(
                 (list.len() as u64, active, k.active_swarm_count() as u64)
             };
             let st = ctx.state.clone();
-            let (checkpoints_total, approvals_pending, triggers_active) =
-                tokio::task::spawn_blocking(move || {
-                    (
-                        st.count_checkpoints().unwrap_or(0),
-                        st.count_pending_approvals().unwrap_or(0),
-                        st.count_active_triggers().unwrap_or(0),
-                    )
-                })
-                .await
-                .unwrap_or((0, 0, 0));
+            let (approvals_pending, triggers_active) = tokio::task::spawn_blocking(move || {
+                (
+                    st.count_pending_approvals().unwrap_or(0),
+                    st.count_active_triggers().unwrap_or(0),
+                )
+            })
+            .await
+            .unwrap_or((0, 0));
             let snap = ctx.metrics.snapshot(
                 ctx.start_instant,
                 agent_count,
                 active_agent_count,
                 swarms_active,
                 ctx.turn_gate.queue_depth() as u64,
-                checkpoints_total,
                 approvals_pending,
                 triggers_active,
                 &ctx.state_dir.join("state.db"),
@@ -715,65 +712,75 @@ pub(crate) async fn dispatch_syscall(
         SyscallRequest::PauseAgent { agent_id } => {
             let _mutation = ctx.mutation_lock.lock().await;
             let now = read_now_ms(ctx, actor_uid);
-            // Prepare synthetic cancelled Tool replies if resident Zone 1 ends with an open tool group.
-            let (synthetic_pages, evicted_pages) = {
+            // Validate legal transition and check open tool group strictly BEFORE writing SQLite.
+            let open_group = {
                 let k = lock_kernel(&ctx.kernel)?;
                 let agent = k
                     .get_agent(agent_id)
                     .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
-                if matches!(agent.state, AgentState::Terminated | AgentState::Preempted) {
+                if !matches!(
+                    agent.state,
+                    AgentState::Ready | AgentState::Inferring | AgentState::WaitingTool
+                ) {
                     return Err(map_kernel_err(KernelError::InvalidTransition {
                         from: agent.state,
                         to: AgentState::Paused,
                     }));
                 }
-                let mut syn_pages = Vec::new();
-                let ev_pages = Vec::new();
-                if let Some((gid, missing_ids)) = k
-                    .missing_tool_call_ids_for_open_group(agent_id)
+                k.missing_tool_call_ids_for_open_group(agent_id)
                     .map_err(map_kernel_err)?
-                {
-                    let cancelled_payload = r#"{"error":{"code":"Cancelled","message":"tool execution cancelled by PauseAgent"}}"#;
-                    let base_seq = k
-                        .inspect_vcm(agent_id)
-                        .map(|v| {
-                            v.resident_pages
-                                .iter()
-                                .chain(v.evicted_pages.iter())
-                                .map(|p| p.seq)
-                                .max()
-                                .unwrap_or(0)
-                                + 1
-                        })
-                        .unwrap_or(1);
-                    let cur_turn = agent.current_turn;
-                    let cpt = k
-                        .inspect_vcm(agent_id)
-                        .map(|v| v.chars_per_token_milli)
-                        .unwrap_or(aether_kernel::vcm::DEFAULT_CHARS_PER_TOKEN_MILLI);
-                    let tok_cnt =
-                        aether_kernel::vcm::estimate_tokens_with_milli(cancelled_payload, cpt);
-                    for (idx, call_id) in missing_ids.into_iter().enumerate() {
-                        syn_pages.push(aether_kernel::vcm::VcmPage {
-                            page_id: aether_proto::PageId::new(),
+                    .map(|g| (g, agent.max_context_tokens, agent.current_turn))
+            };
+            let (synthetic_pages, evicted_pages) = if let Some((
+                (gid, missing_ids),
+                max_ctx,
+                cur_turn,
+            )) = open_group
+            {
+                let st_load = ctx.state.clone();
+                let loaded = tokio::task::spawn_blocking(move || st_load.load_all())
+                    .await
+                    .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                    .map_err(map_kernel_err)?;
+                let tmp_pages = loaded
+                    .pages_by_agent
+                    .get(&agent_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let cpt = loaded
+                    .agent_calibrations
+                    .get(&agent_id)
+                    .copied()
+                    .unwrap_or(aether_kernel::vcm::DEFAULT_CHARS_PER_TOKEN_MILLI);
+                let mut sim_vcm = aether_kernel::vcm::VcmManager::new();
+                sim_vcm.restore_agent_pages(agent_id, max_ctx, cur_turn, cpt, tmp_pages);
+                let cancelled_payload = r#"{"error":{"code":"Cancelled","message":"tool execution cancelled by PauseAgent"}}"#;
+                let mut syn_pages = Vec::new();
+                let mut ev_pages = Vec::new();
+                for call_id in missing_ids {
+                    let prep = sim_vcm
+                        .prepare_append_history(
                             agent_id,
-                            zone: aether_proto::VcmZone::AppendOnlyHistory,
-                            seq: base_seq + idx as u64,
-                            role: MessageRole::Tool,
-                            content: cancelled_payload.to_string(),
-                            tool_calls: None,
-                            tool_call_id: Some(call_id),
-                            tool_group_id: Some(gid),
-                            token_count: tok_cnt,
-                            priority: aether_kernel::vcm::PRIORITY_TOOL,
-                            last_accessed_turn: cur_turn,
-                            evicted: false,
-                            created_at_ms: now,
-                            summary_covers_until_seq: None,
-                        });
-                    }
+                            MessageRole::Tool,
+                            cancelled_payload.to_string(),
+                            HistoryPageOptions {
+                                tool_calls: None,
+                                tool_call_id: Some(call_id),
+                                tool_group_id: Some(gid),
+                                priority: None,
+                            },
+                            now,
+                        )
+                        .map_err(map_kernel_err)?;
+                    syn_pages.push(prep.page.clone());
+                    ev_pages.extend(prep.evicted.clone());
+                    sim_vcm
+                        .commit_append_history(prep)
+                        .map_err(map_kernel_err)?;
                 }
                 (syn_pages, ev_pages)
+            } else {
+                (Vec::new(), Vec::new())
             };
 
             let st = ctx.state.clone();
@@ -1137,6 +1144,7 @@ pub(crate) async fn dispatch_syscall(
                 .revoke_cap(cap_id, now)
                 .map_err(map_kernel_err)?;
             drop_approval_waiters(ctx, &cancelled_approvals);
+            drop_approval_waiters_for_caps(ctx, &revoked_ids);
 
             Ok(ResponsePayload::CapRevoked { revoked_ids })
         }
@@ -1795,7 +1803,21 @@ pub(crate) async fn dispatch_syscall(
                     "backup target_dir must be an absolute path without '..'",
                 ));
             }
-            let prot_res = lock_kernel(&ctx.kernel)?.validate_protected_path(&target_dir);
+            let td_for_canon = target_dir.clone();
+            let canon_target = match tokio::task::spawn_blocking(move || {
+                canonicalize_dir_nosymlink(&td_for_canon)
+            })
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let pe = map_sandbox_err(e);
+                    audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonVerifyBackup", &pe).await;
+                    return Err(pe);
+                }
+            };
+            let prot_res = lock_kernel(&ctx.kernel)?.validate_protected_path(&canon_target);
             if let Err(e) = prot_res {
                 let pe = map_kernel_err(e);
                 audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonVerifyBackup", &pe).await;
@@ -1809,7 +1831,7 @@ pub(crate) async fn dispatch_syscall(
                 .map_err(|_| proto_err(ErrorCode::Internal, "heavy op semaphore closed"))?;
             let audit = ctx.audit.clone();
             let res = match tokio::task::spawn_blocking(move || {
-                verify_backup_dir(&target_dir, audit.hmac_key())
+                verify_backup_dir(&canon_target, audit.hmac_key())
             })
             .await
             .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?

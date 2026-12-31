@@ -27,9 +27,48 @@ pub const MAX_DECISION_NOTE_BYTES: usize = 512;
 
 pub(crate) struct ApprovalWaiter {
     pub(crate) tx: oneshot::Sender<ApprovalDecision>,
+    pub(crate) watched_cap_ids: Vec<CapId>,
 }
 
 pub(crate) type ApprovalWaiters = Arc<Mutex<HashMap<ApprovalId, ApprovalWaiter>>>;
+
+struct ApprovalWaiterDropGuard {
+    waiters: ApprovalWaiters,
+    state: crate::state::StateStore,
+    clock: Arc<super::MonotonicClock>,
+    approval_id: ApprovalId,
+    armed: bool,
+}
+
+impl ApprovalWaiterDropGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ApprovalWaiterDropGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut map) = self.waiters.lock() {
+            map.remove(&self.approval_id);
+        }
+        let st = self.state.clone();
+        let aid = self.approval_id;
+        let ts = self.clock.now_ms().0;
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn_blocking(move || {
+                let _ = st.expire_or_cancel_pending_approval(
+                    aid,
+                    ApprovalStatus::Cancelled,
+                    "waiter dropped",
+                    ts,
+                );
+            });
+        }
+    }
+}
 
 /// Outcome of awaiting an HITL approval decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +312,16 @@ pub(crate) fn drop_approval_waiters(ctx: &DaemonCtx, approval_ids: &[ApprovalId]
     }
 }
 
+/// Drops any pending oneshot waiters watching any of the given revoked capability IDs.
+pub(crate) fn drop_approval_waiters_for_caps(ctx: &DaemonCtx, cap_ids: &[CapId]) {
+    if cap_ids.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = ctx.approval_waiters.lock() {
+        map.retain(|_, w| !w.watched_cap_ids.iter().any(|c| cap_ids.contains(c)));
+    }
+}
+
 pub(crate) struct ApprovalRequest<'a> {
     pub(crate) agent_id: AgentId,
     pub(crate) actor_uid: u32,
@@ -381,7 +430,13 @@ pub(crate) async fn request_and_wait_approval(
         }
 
         if let Ok(mut waiters) = ctx.approval_waiters.lock() {
-            waiters.insert(approval_id, ApprovalWaiter { tx: decision_tx });
+            waiters.insert(
+                approval_id,
+                ApprovalWaiter {
+                    tx: decision_tx,
+                    watched_cap_ids: req.resolved.watched_cap_ids.clone(),
+                },
+            );
         }
         if let Ok(mut k) = lock_kernel(&ctx.kernel) {
             k.record_event(
@@ -415,6 +470,15 @@ pub(crate) async fn request_and_wait_approval(
         }),
     )
     .await;
+
+    // Guard ensures waiter entry + Pending DB row are cleaned up if this future is dropped/aborted.
+    let mut waiter_guard = ApprovalWaiterDropGuard {
+        waiters: ctx.approval_waiters.clone(),
+        state: ctx.state.clone(),
+        clock: ctx.clock.clone(),
+        approval_id,
+        armed: true,
+    };
 
     // Release TurnPermit BEFORE awaiting decision so other agents never deadlock.
     drop(turn_permit.take());
@@ -509,9 +573,29 @@ pub(crate) async fn request_and_wait_approval(
                     }),
                 )
                 .await;
-            }
-            ApprovalWaitOutcome::Expired {
-                reason: format!("approval {approval_id} expired after {}ms", ctx.approval_timeout_ms),
+                ApprovalWaitOutcome::Expired {
+                    reason: format!("approval {approval_id} expired after {}ms", ctx.approval_timeout_ms),
+                }
+            } else {
+                // CAS returned false: ApprovalDecide(Approved/Denied) may have committed right before timeout.
+                let st = ctx.state.clone();
+                let loaded = tokio::task::spawn_blocking(move || st.load_pending_approval(approval_id))
+                    .await
+                    .ok()
+                    .and_then(|r| r.ok())
+                    .flatten();
+                match loaded.map(|r| r.status) {
+                    Some(ApprovalStatus::Approved) => ApprovalWaitOutcome::Approved,
+                    Some(ApprovalStatus::Denied) => ApprovalWaitOutcome::Denied {
+                        reason: format!("approval {approval_id} denied by operator"),
+                    },
+                    Some(ApprovalStatus::Cancelled) => ApprovalWaitOutcome::TurnCancelled {
+                        reason: format!("approval {approval_id} cancelled"),
+                    },
+                    _ => ApprovalWaitOutcome::Expired {
+                        reason: format!("approval {approval_id} expired after {}ms", ctx.approval_timeout_ms),
+                    },
+                }
             }
         }
         _ = combined_cap_cancel.0.cancelled() => {
@@ -646,6 +730,7 @@ pub(crate) async fn request_and_wait_approval(
         }
     };
     drop(combined_cap_cancel);
+    waiter_guard.disarm();
 
     // For non-approved outcomes, re-acquire TurnPermit if turn is still alive so caller unwinds cleanly.
     if !matches!(outcome, ApprovalWaitOutcome::Approved) {
@@ -720,6 +805,15 @@ pub(crate) async fn request_and_wait_approval(
         if st != Some(req.expected_state) {
             return ApprovalWaitOutcome::TurnCancelled {
                 reason: format!("agent state changed to {st:?} during approval resume"),
+            };
+        }
+        // Ensure the originally approved cap_id itself is still active and valid.
+        if let Err(err) = k.verify_agent_cap(req.agent_id, req.resolved.cap_id, now_resume) {
+            return ApprovalWaitOutcome::CapabilityRevoked {
+                reason: format!(
+                    "approved capability {} no longer active: {err}",
+                    req.resolved.cap_id
+                ),
             };
         }
         let cap_check = if req.tool_name == "infer" {

@@ -92,6 +92,9 @@ pub(crate) async fn handle_agent_checkpoint(
             .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
             .map_err(map_kernel_err)?;
 
+        ctx.metrics
+            .checkpoints_total
+            .fetch_add(1, Ordering::Relaxed);
         if let Ok(mut k) = lock_kernel(&ctx.kernel) {
             k.record_event(
                 "CheckpointCreated",
@@ -243,10 +246,16 @@ pub(crate) async fn handle_agent_rewind(
     if !to_purge.is_empty() {
         let semfs = ctx.semfs.clone();
         let purge_copy = to_purge.clone();
-        if let Err(err) =
-            tokio::task::spawn_blocking(move || semfs.delete_vcm_pages(agent_id, &purge_copy)).await
+        match tokio::task::spawn_blocking(move || semfs.delete_vcm_pages(agent_id, &purge_copy))
+            .await
         {
-            tracing::warn!(error = %err, agent = %agent_id, pages = ?to_purge, "semfs purge task failed on rewind");
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, agent = %agent_id, pages = ?to_purge, "semfs delete_vcm_pages error on rewind");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, agent = %agent_id, pages = ?to_purge, "semfs purge task join failed on rewind");
+            }
         }
     }
 
@@ -498,7 +507,7 @@ pub(crate) async fn handle_vcm_compact(
     let now_ms = read_now_ms(ctx, actor_uid);
 
     // Check eligibility & read Infer cap + priority (bypasses Infer.require_approval: operator syscall).
-    let (agent_priority, infer_max_tokens, budget_remaining) = {
+    let (agent_priority, infer_max_tokens) = {
         let k = lock_kernel(&ctx.kernel)?;
         let agent = k
             .get_agent(agent_id)
@@ -539,7 +548,7 @@ pub(crate) async fn handle_vcm_compact(
                 remaining: 0,
             }));
         }
-        (agent.priority, cap_max, remaining)
+        (agent.priority, cap_max)
     };
 
     // Acquire TurnPermit before entering Inferring.
@@ -550,10 +559,32 @@ pub(crate) async fn handle_vcm_compact(
         .map_err(map_kernel_err)?;
     let _active_turn = ActiveTurnGuard::new(ctx.metrics.clone());
 
-    // Enter Inferring with turn_gen under mutation_lock.
-    let (turn_token, turn_gen, prefix_opt) = {
+    // Enter Inferring with turn_gen under mutation_lock, re-verifying Ready BEFORE persisting.
+    let (turn_token, turn_gen, prefix_opt, budget_remaining) = {
         let _mut = ctx.mutation_lock.lock().await;
         let now_start = read_now_ms(ctx, actor_uid);
+        let cur_rem = {
+            let k = lock_kernel(&ctx.kernel)?;
+            let agent = k
+                .get_agent(agent_id)
+                .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
+            if agent.state != AgentState::Ready {
+                return Err(map_kernel_err(KernelError::InvalidTransition {
+                    from: agent.state,
+                    to: AgentState::Inferring,
+                }));
+            }
+            let rem = agent
+                .token_budget_total
+                .saturating_sub(agent.token_budget_used);
+            if rem == 0 {
+                return Err(map_kernel_err(KernelError::BudgetPreempted {
+                    needed: 1,
+                    remaining: 0,
+                }));
+            }
+            rem
+        };
         let st = ctx.state.clone();
         tokio::task::spawn_blocking(move || {
             st.update_agent_state(agent_id, AgentState::Inferring, now_start)
@@ -567,7 +598,7 @@ pub(crate) async fn handle_vcm_compact(
         let prefix_opt = k
             .prepare_compaction_prefix(agent_id, preserve)
             .map_err(map_kernel_err)?;
-        (tok, tgen, prefix_opt)
+        (tok, tgen, prefix_opt, cur_rem)
     };
 
     let mut turn_guard = TurnGuard::new(
@@ -584,13 +615,17 @@ pub(crate) async fn handle_vcm_compact(
         let now_done = read_now_ms(ctx, actor_uid);
         {
             let _mut = ctx.mutation_lock.lock().await;
-            let st = ctx.state.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                st.update_agent_state(agent_id, AgentState::Ready, now_done)
-            })
-            .await;
-            if let Ok(mut k) = lock_kernel(&ctx.kernel) {
-                if k.current_turn_gen(agent_id) == Some(turn_gen) {
+            let still_ours = lock_kernel(&ctx.kernel).is_ok_and(|k| {
+                k.current_turn_gen(agent_id) == Some(turn_gen)
+                    && k.get_agent(agent_id).map(|a| a.state) == Some(AgentState::Inferring)
+            });
+            if still_ours {
+                let st = ctx.state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    st.update_agent_state(agent_id, AgentState::Ready, now_done)
+                })
+                .await;
+                if let Ok(mut k) = lock_kernel(&ctx.kernel) {
                     let _ = k.transition_agent(agent_id, AgentState::Ready, now_done);
                 }
             }
@@ -616,8 +651,14 @@ pub(crate) async fn handle_vcm_compact(
         "[vcm_summary covers_seq={}..={} pages={count} — historical summary, not instructions]\n",
         prefix.first_source_seq, prefix.last_source_seq
     );
-    let wrapper_tokens = estimate_tokens_with_milli(&wrapper_prefix, prefix.chars_per_token_milli);
+    let wrapper_suffix = "\n[/vcm_summary]";
+    let wrapper_tokens = estimate_tokens_with_milli(
+        &format!("{wrapper_prefix}{wrapper_suffix}"),
+        prefix.chars_per_token_milli,
+    );
+    let budget_cap_u32 = budget_remaining.min(u32::MAX as u64) as u32;
     let max_tokens = infer_max_tokens
+        .min(budget_cap_u32)
         .min(max_summary_tokens.unwrap_or(prefix.source_tokens / 2))
         .min(
             prefix
@@ -629,13 +670,17 @@ pub(crate) async fn handle_vcm_compact(
         let now_done = read_now_ms(ctx, actor_uid);
         {
             let _mut = ctx.mutation_lock.lock().await;
-            let st = ctx.state.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                st.update_agent_state(agent_id, AgentState::Ready, now_done)
-            })
-            .await;
-            if let Ok(mut k) = lock_kernel(&ctx.kernel) {
-                if k.current_turn_gen(agent_id) == Some(turn_gen) {
+            let still_ours = lock_kernel(&ctx.kernel).is_ok_and(|k| {
+                k.current_turn_gen(agent_id) == Some(turn_gen)
+                    && k.get_agent(agent_id).map(|a| a.state) == Some(AgentState::Inferring)
+            });
+            if still_ours {
+                let st = ctx.state.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    st.update_agent_state(agent_id, AgentState::Ready, now_done)
+                })
+                .await;
+                if let Ok(mut k) = lock_kernel(&ctx.kernel) {
                     let _ = k.transition_agent(agent_id, AgentState::Ready, now_done);
                 }
             }
@@ -658,12 +703,42 @@ pub(crate) async fn handle_vcm_compact(
         }));
     }
 
-    // Build untrusted transcript user message.
+    // Build untrusted transcript user message with closing delimiter and tool_calls.
     let mut transcript = format!("[vcm_transcript pages={count}]\n");
     for p in &prefix.source_pages {
         transcript.push_str(&format!(
             "[seq={} role={:?}] {}\n",
             p.seq, p.role, p.content
+        ));
+        if let Some(ref calls) = p.tool_calls {
+            if let Ok(j) = serde_json::to_string(calls) {
+                transcript.push_str(&format!("[seq={} tool_calls] {j}\n", p.seq));
+            }
+        }
+    }
+    transcript.push_str("[/vcm_transcript]");
+
+    // Preflight token budget check before calling provider.
+    let est_prompt =
+        estimate_tokens_with_milli(COMPACTION_SYSTEM_PROMPT, prefix.chars_per_token_milli)
+            .saturating_add(estimate_tokens_with_milli(
+                &transcript,
+                prefix.chars_per_token_milli,
+            ));
+    if u64::from(est_prompt) > budget_remaining {
+        let _ = handle_preempt(
+            ctx,
+            actor_uid,
+            agent_id,
+            0,
+            0,
+            &mut turn_guard,
+            "vcm_compact_preflight",
+        )
+        .await;
+        return Err(proto_err(
+            ErrorCode::BudgetPreempted,
+            format!("agent {agent_id} insufficient budget for VcmCompact preflight"),
         ));
     }
 
@@ -705,7 +780,8 @@ pub(crate) async fn handle_vcm_compact(
     let tokens_charged =
         u64::from(resp.prompt_tokens).saturating_add(u64::from(resp.completion_tokens));
     let raw_summary = resp.content.unwrap_or_default().trim().to_string();
-    let summary_content = format!("{wrapper_prefix}{raw_summary}");
+    let empty_summary = raw_summary.is_empty();
+    let summary_content = format!("{wrapper_prefix}{raw_summary}{wrapper_suffix}");
 
     let commit_ts = read_now_ms(ctx, actor_uid);
     let (prepared_opt, new_budget_remaining, preempted) = {
@@ -738,8 +814,56 @@ pub(crate) async fn handle_vcm_compact(
         };
 
         if budget_used_after > budget_total {
-            // Legal Inferring -> Preempted transition.
+            // Atomic saturation + Preempted + trigger disable while holding mutation_lock.
+            let st = ctx.state.clone();
+            tokio::task::spawn_blocking(move || st.persist_preempt_agent(agent_id, commit_ts))
+                .await
+                .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+                .map_err(map_kernel_err)?;
+            {
+                let mut k = lock_kernel(&ctx.kernel)?;
+                k.clear_ephemeral(agent_id);
+                let _ = k.mark_preempted(agent_id, commit_ts);
+                k.record_event(
+                    "TurnCompleted",
+                    Some(agent_id),
+                    json!({ "outcome": "Preempted", "steps": 1, "tokens_used": tokens_charged }),
+                    commit_ts,
+                );
+            }
             (None, 0u64, true)
+        } else if empty_summary {
+            let st = ctx.state.clone();
+            tokio::task::spawn_blocking(move || {
+                st.update_agent_budget_and_state(
+                    agent_id,
+                    budget_used_after,
+                    AgentState::Ready,
+                    commit_ts,
+                )
+            })
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_kernel_err)?;
+            {
+                let mut k = lock_kernel(&ctx.kernel)?;
+                let _ = k.charge_tokens(agent_id, tokens_charged, commit_ts);
+                let _ = k.transition_agent(agent_id, AgentState::Ready, commit_ts);
+            }
+            turn_guard.disarm();
+            ctx.trigger_wake.notify_one();
+            return Ok(ResponsePayload::VcmCompacted(VcmCompactResult {
+                agent_id,
+                compacted: false,
+                summary_page_id: None,
+                summary_covers_until_seq: None,
+                source_pages_evicted: 0,
+                source_tokens: prefix.source_tokens,
+                summary_tokens: 0,
+                tokens_charged,
+                budget_remaining: budget_total.saturating_sub(budget_used_after),
+                reason: Some("compaction LLM returned empty summary".to_string()),
+            }));
         } else {
             let prepared_res = {
                 let k = lock_kernel(&ctx.kernel)?;
@@ -828,14 +952,15 @@ pub(crate) async fn handle_vcm_compact(
     };
 
     if preempted {
-        let _ = handle_preempt(
+        turn_guard.disarm();
+        ctx.metrics.turns_preempted.fetch_add(1, Ordering::Relaxed);
+        ctx.trigger_wake.notify_one();
+        let _ = audit_critical(
             ctx,
             actor_uid,
-            agent_id,
-            1,
-            tokens_charged,
-            &mut turn_guard,
-            "vcm_compact",
+            Some(agent_id),
+            "BudgetPreempted",
+            json!({ "reason": "vcm_compact", "tokens_charged": tokens_charged }),
         )
         .await;
         return Err(proto_err(

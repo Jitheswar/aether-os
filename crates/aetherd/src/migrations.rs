@@ -1,3 +1,5 @@
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
@@ -238,34 +240,52 @@ pub enum MigrationError {
     Sqlite(#[from] rusqlite::Error),
 }
 
-/// Checks `PRAGMA user_version` strictly read-only on an existing database file
-/// BEFORE opening it in read-write WAL mode, ensuring incompatible DBs are never mutated.
+/// Checks `PRAGMA user_version` strictly read-only on an existing regular database file
+/// BEFORE opening it in read-write WAL mode, ensuring incompatible DBs, symlinks, and
+/// non-regular files (e.g. FIFOs) are rejected without mutation or blocking.
 pub fn check_existing_user_version_ro(
     path: &Path,
     db_name: &'static str,
     max_version: i32,
 ) -> Result<(), MigrationError> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(m) => m,
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(MigrationError::IntegrityFailed {
+                db_name,
+                detail: "database path must not be a symlink".to_string(),
+            });
+        }
         Err(e) => {
             return Err(MigrationError::IntegrityFailed {
                 db_name,
-                detail: format!("stat failed: {e}"),
+                detail: format!("open failed: {e}"),
             });
         }
     };
-    if meta.file_type().is_symlink() {
+    let meta = file
+        .metadata()
+        .map_err(|e| MigrationError::IntegrityFailed {
+            db_name,
+            detail: format!("fstat failed: {e}"),
+        })?;
+    if !meta.is_file() {
         return Err(MigrationError::IntegrityFailed {
             db_name,
-            detail: "database path must not be a symlink".to_string(),
+            detail: "database path must be a regular file".to_string(),
         });
     }
     if meta.len() == 0 {
         return Ok(());
     }
+    let fd_path = format!("/proc/self/fd/{}", file.as_raw_fd());
     let conn = Connection::open_with_flags(
-        path,
+        fd_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
@@ -319,6 +339,70 @@ fn column_exists(conn: &Connection, table: &str, column: &str) -> Result<bool, M
     Ok(false)
 }
 
+fn verify_required_base_columns(conn: &Connection) -> Result<(), MigrationError> {
+    const REQUIRED: &[(&str, &[&str])] = &[
+        (
+            "agents",
+            &[
+                "agent_id",
+                "name",
+                "role",
+                "parent_id",
+                "state",
+                "priority",
+                "token_budget_total",
+                "token_budget_used",
+                "max_context_tokens",
+                "current_turn",
+                "created_at_ms",
+                "updated_at_ms",
+            ],
+        ),
+        (
+            "capabilities",
+            &[
+                "cap_id",
+                "owner_agent_id",
+                "parent_cap_id",
+                "scope_json",
+                "expires_at_ms",
+                "revoked",
+                "created_at_ms",
+            ],
+        ),
+        (
+            "vcm_pages",
+            &[
+                "page_id",
+                "agent_id",
+                "zone",
+                "seq",
+                "role",
+                "content",
+                "tool_calls_json",
+                "tool_call_id",
+                "tool_group_id",
+                "token_count",
+                "priority",
+                "last_accessed_turn",
+                "evicted",
+                "created_at_ms",
+            ],
+        ),
+    ];
+    for &(table, cols) in REQUIRED {
+        for &col in cols {
+            if !column_exists(conn, table, col)? {
+                return Err(MigrationError::IntegrityFailed {
+                    db_name: "state.db",
+                    detail: format!("table '{table}' is missing required base column '{col}'"),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Migrates `state.db` losslessly (`0 -> 1 -> 2 -> 3`, `1 -> 2 -> 3`, or `2 -> 3`) inside `BEGIN IMMEDIATE ... COMMIT`.
 pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
     let version = read_user_version(conn)?;
@@ -335,6 +419,7 @@ pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
             if version == 0 {
                 conn.execute_batch(STATE_SCHEMA)?;
             }
+            verify_required_base_columns(conn)?;
             if version <= 1 {
                 conn.execute_batch(STATE_SCHEMA_V2)?;
             }
@@ -383,8 +468,19 @@ pub fn migrate_audit_db(conn: &Connection) -> Result<(), MigrationError> {
         });
     }
     if version == 0 {
-        conn.execute_batch(AUDIT_SCHEMA)?;
-        set_user_version(conn, AUDIT_SCHEMA_VERSION)?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), MigrationError> {
+            conn.execute_batch(AUDIT_SCHEMA)?;
+            set_user_version(conn, AUDIT_SCHEMA_VERSION)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -400,8 +496,19 @@ pub fn migrate_semfs_db(conn: &Connection) -> Result<(), MigrationError> {
         });
     }
     if version == 0 {
-        conn.execute_batch(SEMFS_SCHEMA)?;
-        set_user_version(conn, SEMFS_SCHEMA_VERSION)?;
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let res = (|| -> Result<(), MigrationError> {
+            conn.execute_batch(SEMFS_SCHEMA)?;
+            set_user_version(conn, SEMFS_SCHEMA_VERSION)?;
+            Ok(())
+        })();
+        match res {
+            Ok(()) => conn.execute_batch("COMMIT;")?,
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -447,10 +554,13 @@ mod tests {
 
         let state_db = dir.path().join("state.db");
         let conn = Connection::open(&state_db).unwrap();
-        conn.execute_batch("CREATE TABLE agents (agent_id TEXT PRIMARY KEY, name TEXT NOT NULL);")
-            .unwrap();
-        conn.execute("INSERT INTO agents VALUES ('a1', 'ele')", [])
-            .unwrap();
+        conn.execute_batch(STATE_SCHEMA).unwrap();
+        conn.execute(
+            "INSERT INTO agents (agent_id, name, role, state, priority, token_budget_total, token_budget_used, max_context_tokens, current_turn, created_at_ms, updated_at_ms)
+             VALUES ('a1', 'ele', 'Elephant', 'Ready', 100, 1000, 0, 4096, 0, 10, 10)",
+            [],
+        )
+        .unwrap();
         migrate_state_db(&conn).unwrap();
         assert_eq!(read_user_version(&conn).unwrap(), STATE_SCHEMA_VERSION);
         verify_quick_check(&conn, "state.db").unwrap();

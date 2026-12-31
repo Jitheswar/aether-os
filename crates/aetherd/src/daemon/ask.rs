@@ -166,19 +166,30 @@ pub(crate) async fn handle_preempt(
     let now = read_now_ms(ctx, actor_uid);
     let info = {
         let _mut = ctx.mutation_lock.lock().await;
-        let budget_used = lock_kernel(&ctx.kernel)?
-            .get_agent(agent_id)
-            .map(|a| a.token_budget_used)
-            .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
+        let can_preempt = {
+            let k = lock_kernel(&ctx.kernel)?;
+            let agent = k
+                .get_agent(agent_id)
+                .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
+            matches!(agent.state, AgentState::Inferring | AgentState::WaitingTool)
+        };
+        if !can_preempt {
+            guard.disarm();
+            return Ok(ResponsePayload::AskResult {
+                outcome: AskOutcome::Cancelled,
+                answer: None,
+                steps_taken,
+                tokens_used: turn_tokens_used,
+                budget_remaining: 0,
+            });
+        }
+        // Single atomic transaction: saturate token_budget_used = token_budget_total,
+        // transition to Preempted, and disable triggers.
         let st = ctx.state.clone();
-        tokio::task::spawn_blocking(move || {
-            st.update_agent_budget_and_state(agent_id, budget_used, AgentState::Preempted, now)?;
-            st.disable_triggers_for_agent(agent_id, now)?;
-            Ok::<_, KernelError>(())
-        })
-        .await
-        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
-        .map_err(map_kernel_err)?;
+        tokio::task::spawn_blocking(move || st.persist_preempt_agent(agent_id, now))
+            .await
+            .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+            .map_err(map_kernel_err)?;
 
         let mut k = lock_kernel(&ctx.kernel)?;
         k.clear_ephemeral(agent_id);
@@ -623,22 +634,43 @@ pub(crate) async fn handle_ask_inner(
             .inference_latency
             .record_ms(inf_start.elapsed().as_millis() as u64);
 
-        // Adaptive token calibration for live OpenAI or Cassette providers (persisted to state.db).
+        // Adaptive token calibration for live OpenAI or Cassette providers:
+        // persist to state.db under mutation_lock strictly BEFORE committing in Kernel.
         if matches!(ctx.provider.name(), "openai" | "cassette")
             && resp.prompt_tokens > 0
             && prompt_chars >= MIN_CALIBRATION_PROMPT_CHARS
         {
-            let updated_cpt = lock_kernel(&ctx.kernel).ok().and_then(|mut k| {
-                k.record_token_calibration(agent_id, prompt_chars, resp.prompt_tokens)
-                    .ok()
+            let _mut = ctx.mutation_lock.lock().await;
+            let computed = lock_kernel(&ctx.kernel).ok().and_then(|k| {
+                if k.current_turn_gen(agent_id) != Some(turn_gen) {
+                    return None;
+                }
+                let old = k.inspect_vcm(agent_id).ok()?.chars_per_token_milli;
+                let observed = ((prompt_chars as u64).saturating_mul(1000)
+                    / (resp.prompt_tokens as u64))
+                    .clamp(1000, 8000) as u32;
+                let next = ((old as u64 * 3 + observed as u64) / 4).clamp(1000, 8000) as u32;
+                Some(next)
             });
-            if let Some(cpt) = updated_cpt {
+            if let Some(cpt) = computed {
                 let st = ctx.state.clone();
                 let cal_now = read_now_ms(ctx, actor_uid);
-                let _ = tokio::task::spawn_blocking(move || {
+                let persisted = tokio::task::spawn_blocking(move || {
                     st.update_agent_chars_per_token_milli(agent_id, cpt, cal_now)
                 })
-                .await;
+                .await
+                .is_ok_and(|r| r.is_ok());
+                if persisted {
+                    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+                        if k.current_turn_gen(agent_id) == Some(turn_gen) {
+                            let _ = k.record_token_calibration(
+                                agent_id,
+                                prompt_chars,
+                                resp.prompt_tokens,
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -701,6 +733,21 @@ pub(crate) async fn handle_ask_inner(
             let now = read_now_ms(ctx, actor_uid);
             {
                 let _mut = ctx.mutation_lock.lock().await;
+                let still_ours = lock_kernel(&ctx.kernel).is_ok_and(|k| {
+                    !combined_cancel.0.is_cancelled()
+                        && k.current_turn_gen(agent_id) == Some(turn_gen)
+                        && k.get_agent(agent_id).map(|a| a.state) == Some(AgentState::Inferring)
+                });
+                if !still_ours {
+                    guard.disarm();
+                    return Ok(ResponsePayload::AskResult {
+                        outcome: AskOutcome::Cancelled,
+                        answer: None,
+                        steps_taken: step + 1,
+                        tokens_used: turn_tokens_used,
+                        budget_remaining: 0,
+                    });
+                }
                 let st = ctx.state.clone();
                 tokio::task::spawn_blocking(move || {
                     st.update_agent_state(agent_id, AgentState::WaitingTool, now)
@@ -949,6 +996,21 @@ pub(crate) async fn handle_ask_inner(
             let rnow = read_now_ms(ctx, actor_uid);
             {
                 let _mut = ctx.mutation_lock.lock().await;
+                let still_ours = lock_kernel(&ctx.kernel).is_ok_and(|k| {
+                    !combined_cancel.0.is_cancelled()
+                        && k.current_turn_gen(agent_id) == Some(turn_gen)
+                        && k.get_agent(agent_id).map(|a| a.state) == Some(AgentState::WaitingTool)
+                });
+                if !still_ours {
+                    guard.disarm();
+                    return Ok(ResponsePayload::AskResult {
+                        outcome: AskOutcome::Cancelled,
+                        answer: None,
+                        steps_taken: step + 1,
+                        tokens_used: turn_tokens_used,
+                        budget_remaining: 0,
+                    });
+                }
                 let st = ctx.state.clone();
                 tokio::task::spawn_blocking(move || {
                     st.update_agent_state(agent_id, AgentState::Inferring, rnow)
@@ -980,9 +1042,31 @@ pub(crate) async fn handle_ask_inner(
             let _mut = ctx.mutation_lock.lock().await;
             let (turn, budget_used, budget_remaining) = {
                 let k = lock_kernel(&ctx.kernel)?;
+                if k.current_turn_gen(agent_id) != Some(turn_gen)
+                    || combined_cancel.0.is_cancelled()
+                {
+                    guard.disarm();
+                    return Ok(ResponsePayload::AskResult {
+                        outcome: AskOutcome::Cancelled,
+                        answer: None,
+                        steps_taken: step + 1,
+                        tokens_used: turn_tokens_used,
+                        budget_remaining: 0,
+                    });
+                }
                 let a = k
                     .get_agent(agent_id)
                     .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
+                if !matches!(a.state, AgentState::Inferring | AgentState::WaitingTool) {
+                    guard.disarm();
+                    return Ok(ResponsePayload::AskResult {
+                        outcome: AskOutcome::Cancelled,
+                        answer: None,
+                        steps_taken: step + 1,
+                        tokens_used: turn_tokens_used,
+                        budget_remaining: a.token_budget_total.saturating_sub(a.token_budget_used),
+                    });
+                }
                 (
                     a.current_turn.saturating_add(1),
                     a.token_budget_used,
@@ -1036,9 +1120,29 @@ pub(crate) async fn handle_ask_inner(
         let _mut = ctx.mutation_lock.lock().await;
         let (turn, budget_used, budget_remaining) = {
             let k = lock_kernel(&ctx.kernel)?;
+            if k.current_turn_gen(agent_id) != Some(turn_gen) || combined_cancel.0.is_cancelled() {
+                guard.disarm();
+                return Ok(ResponsePayload::AskResult {
+                    outcome: AskOutcome::Cancelled,
+                    answer: None,
+                    steps_taken: max_steps.max(1),
+                    tokens_used: turn_tokens_used,
+                    budget_remaining: 0,
+                });
+            }
             let a = k
                 .get_agent(agent_id)
                 .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
+            if !matches!(a.state, AgentState::Inferring | AgentState::WaitingTool) {
+                guard.disarm();
+                return Ok(ResponsePayload::AskResult {
+                    outcome: AskOutcome::Cancelled,
+                    answer: None,
+                    steps_taken: max_steps.max(1),
+                    tokens_used: turn_tokens_used,
+                    budget_remaining: a.token_budget_total.saturating_sub(a.token_budget_used),
+                });
+            }
             (
                 a.current_turn.saturating_add(1),
                 a.token_budget_used,

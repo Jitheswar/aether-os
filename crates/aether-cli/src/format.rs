@@ -110,7 +110,7 @@ pub fn format_metrics_prometheus(m: &MetricsSnapshot) -> String {
             m.parallel_delegations_total,
         ),
         ("turn_queue_depth", "gauge", m.turn_queue_depth),
-        ("checkpoints_total", "gauge", m.checkpoints_total),
+        ("checkpoints_total", "counter", m.checkpoints_total),
         ("vcm_compactions_total", "counter", m.vcm_compactions_total),
         ("approvals_pending", "gauge", m.approvals_pending),
         (
@@ -1683,7 +1683,7 @@ mod tests {
             ("swarm_posts_total", "counter", 4),
             ("parallel_delegations_total", "counter", 2),
             ("turn_queue_depth", "gauge", 0),
-            ("checkpoints_total", "gauge", 6),
+            ("checkpoints_total", "counter", 6),
             ("vcm_compactions_total", "counter", 2),
             ("approvals_pending", "gauge", 1),
             ("approvals_approved_total", "counter", 9),

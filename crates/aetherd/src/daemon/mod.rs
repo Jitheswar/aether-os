@@ -620,6 +620,17 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     }
 
     let metrics = Arc::new(Metrics::new());
+    let initial_checkpoints = {
+        let st = state.clone();
+        tokio::task::spawn_blocking(move || st.count_checkpoints())
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or(0)
+    };
+    metrics
+        .checkpoints_total
+        .store(initial_checkpoints, Ordering::Relaxed);
     let (provider, provider_model) =
         build_provider(config.provider, metrics.inference_retries_total.clone())?;
     let net_client = build_net_client(config.allow_loopback_net_for_tests)
@@ -679,7 +690,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         })
         .await?;
 
-    let trigger_task = tokio::spawn(run_trigger_scheduler(ctx.clone()));
+    let mut trigger_task = tokio::spawn(run_trigger_scheduler(ctx.clone()));
 
     let task_socket = socket_path.clone();
     let task_ctx = ctx.clone();
@@ -735,17 +746,23 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         cancel_all_agents(&task_ctx.kernel);
         task_ctx.turn_gate.close();
         task_ctx.trigger_wake.notify_waiters();
-        let drain_deadline = tokio::time::sleep(Duration::from_secs(2));
-        tokio::pin!(drain_deadline);
+        let conn_deadline = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(conn_deadline);
         for handle in conn_tasks {
             tokio::select! {
                 _ = handle => {}
-                _ = &mut drain_deadline => break,
+                _ = &mut conn_deadline => break,
             }
         }
+        // Dedicated drain + abort window for TriggerScheduler before save_last_seen_ms / audit.shutdown().
+        let trig_deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(trig_deadline);
         tokio::select! {
-            _ = trigger_task => {}
-            _ = &mut drain_deadline => {}
+            _ = &mut trigger_task => {}
+            _ = &mut trig_deadline => {
+                trigger_task.abort();
+                let _ = trigger_task.await;
+            }
         }
 
         let shutdown_ms = read_now_ms(&task_ctx, task_ctx.daemon_uid);

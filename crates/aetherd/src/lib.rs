@@ -194,23 +194,40 @@ impl CassetteStore for FileCassetteStore {
     }
 }
 
-/// Pre-creates `path` with mode `0o600`, enforces `0o600`, opens a SQLite connection,
-/// and applies shared WAL pragmas (`journal_mode = WAL`, `busy_timeout = 5000`,
-/// `foreign_keys = ON`, `wal_autocheckpoint = 1000`).
+fn ensure_regular_file_0600(path: &Path, create: bool) -> Result<(), std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(create)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("sqlite path is not a regular file: {}", path.display()),
+        ));
+    }
+    // Uses fchmod on the opened fd rather than path-based chmod.
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Pre-creates `path` with mode `0o600` (without following symlinks), enforces `0o600` via
+/// `fchmod`, opens a SQLite connection, and applies shared WAL pragmas (`journal_mode = WAL`,
+/// `busy_timeout = 5000`, `foreign_keys = ON`, `wal_autocheckpoint = 1000`).
 ///
 /// The caller is responsible for setting `PRAGMA synchronous = FULL` or `NORMAL`.
 pub fn open_sqlite_0600(path: &Path) -> Result<Connection, rusqlite::Error> {
-    if let Ok(file) = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(path)
-    {
-        drop(file);
+    if let Err(err) = ensure_regular_file_0600(path, true) {
+        return Err(rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Null,
+            Box::new(err),
+        ));
     }
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
 
     let conn = Connection::open(path)?;
     conn.execute_batch(
@@ -223,16 +240,14 @@ pub fn open_sqlite_0600(path: &Path) -> Result<Connection, rusqlite::Error> {
     Ok(conn)
 }
 
-/// Best-effort enforcement of mode `0o600` on `<db>`, `<db>-wal`, and `<db>-shm`.
+/// Best-effort enforcement of mode `0o600` on `<db>`, `<db>-wal`, and `<db>-shm`
+/// using `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, regular-file check, and `fchmod`.
 pub fn enforce_sqlite_sidecar_0600(path: &Path) {
-    let perms = fs::Permissions::from_mode(0o600);
-    let _ = fs::set_permissions(path, perms.clone());
+    let _ = ensure_regular_file_0600(path, false);
     let base = path.as_os_str().to_string_lossy();
     for suffix in ["-wal", "-shm"] {
         let sidecar = PathBuf::from(format!("{base}{suffix}"));
-        if fs::symlink_metadata(&sidecar).is_ok() {
-            let _ = fs::set_permissions(&sidecar, perms.clone());
-        }
+        let _ = ensure_regular_file_0600(&sidecar, false);
     }
 }
 

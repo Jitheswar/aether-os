@@ -897,72 +897,130 @@ pub(crate) async fn run_ask_tool(
         let cap_for_summary = Some(cap_for_summary);
         let canon_summary_args = match tool_name {
             "fs_read" => {
-                let raw_rel = args.get("rel_path").and_then(|v| v.as_str()).unwrap_or("");
-                let eff_rel = cap_for_summary
-                    .as_ref()
-                    .and_then(|c| match &c.scope {
-                        CapabilityScope::FsRead { root } => {
-                            normalize_ask_fs_rel_path(root, args, raw_rel).ok()
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| raw_rel.to_string());
+                let Some(raw_rel) = args.get("rel_path").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "fs_read missing 'rel_path' string",
+                    ));
+                };
+                let Some(CapabilityScope::FsRead { root }) =
+                    cap_for_summary.as_ref().map(|c| &c.scope)
+                else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::CapabilityDenied,
+                        "capability is not FsRead",
+                    ));
+                };
+                let eff_rel = match normalize_ask_fs_rel_path(root, args, raw_rel) {
+                    Ok(p) => p,
+                    Err(pe) => {
+                        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe)
+                            .await;
+                        return format_tool_error(&pe);
+                    }
+                };
                 json!({ "rel_path": eff_rel })
             }
             "fs_write" => {
-                let raw_rel = args.get("rel_path").and_then(|v| v.as_str()).unwrap_or("");
-                let eff_rel = cap_for_summary
-                    .as_ref()
-                    .and_then(|c| match &c.scope {
-                        CapabilityScope::FsWrite { root } => {
-                            normalize_ask_fs_rel_path(root, args, raw_rel).ok()
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| raw_rel.to_string());
-                let bytes = args
-                    .get("content_utf8")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0);
-                json!({ "rel_path": eff_rel, "content_bytes": bytes })
+                let Some(raw_rel) = args.get("rel_path").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "fs_write missing 'rel_path' string",
+                    ));
+                };
+                let Some(content_utf8) = args.get("content_utf8").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "fs_write missing 'content_utf8' string",
+                    ));
+                };
+                let Some(CapabilityScope::FsWrite { root }) =
+                    cap_for_summary.as_ref().map(|c| &c.scope)
+                else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::CapabilityDenied,
+                        "capability is not FsWrite",
+                    ));
+                };
+                let eff_rel = match normalize_ask_fs_rel_path(root, args, raw_rel) {
+                    Ok(p) => p,
+                    Err(pe) => {
+                        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe)
+                            .await;
+                        return format_tool_error(&pe);
+                    }
+                };
+                json!({
+                    "rel_path": eff_rel,
+                    "content_utf8": content_utf8,
+                    "content_bytes": content_utf8.len() as u64,
+                })
             }
             "exec" => {
-                let bin = normalized_args
-                    .get("bin")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
-                let argc = args
+                let Some(bin) = normalized_args.get("bin").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "exec missing 'bin' string",
+                    ));
+                };
+                let exec_args: Vec<String> = args
                     .get("args")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.len() as u64)
-                    .unwrap_or(0);
-                json!({ "bin": bin, "argc": argc })
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let argc = exec_args.len() as u64;
+                json!({ "bin": bin, "args": exec_args, "argc": argc })
             }
             "http_fetch" => {
                 let method = normalized_args
                     .get("_method")
                     .and_then(|v| v.as_str())
                     .unwrap_or("GET");
-                let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                let body_bytes = args
-                    .get("body_utf8")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0);
-                json!({ "method": method, "url": url, "body_bytes": body_bytes })
+                let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "http_fetch missing 'url' string",
+                    ));
+                };
+                let body_utf8 = args.get("body_utf8").and_then(|v| v.as_str());
+                let body_bytes = body_utf8.map(|s| s.len() as u64).unwrap_or(0);
+                json!({
+                    "method": method,
+                    "url": url,
+                    "body_utf8": body_utf8,
+                    "body_bytes": body_bytes,
+                })
             }
             "board_post" => {
-                let swarm_id = args.get("swarm_id").and_then(|v| v.as_str()).unwrap_or("?");
-                let body_bytes = args
-                    .get("body")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0);
-                json!({ "swarm_id": swarm_id, "body_bytes": body_bytes })
+                let Some(swarm_id) = args.get("swarm_id").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "board_post missing 'swarm_id' string",
+                    ));
+                };
+                let Some(body) = args.get("body").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "board_post missing 'body' string",
+                    ));
+                };
+                json!({
+                    "swarm_id": swarm_id,
+                    "body": body,
+                    "body_bytes": body.len() as u64,
+                })
             }
             "board_read" => {
-                let swarm_id = args.get("swarm_id").and_then(|v| v.as_str()).unwrap_or("?");
+                let Some(swarm_id) = args.get("swarm_id").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "board_read missing 'swarm_id' string",
+                    ));
+                };
                 let after_seq = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
                 json!({ "swarm_id": swarm_id, "after_seq": after_seq })
             }
@@ -971,43 +1029,42 @@ pub(crate) async fn run_ask_tool(
                     .get("token_budget")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
-                json!({ "tasks": 1u64, "budget": budget })
+                let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                json!({ "tasks": 1u64, "budget": budget, "prompt": prompt })
             }
             "delegate_swarm" => {
-                let tasks = args
-                    .get("tasks")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.len() as u64)
-                    .unwrap_or(0);
-                let budget = args
-                    .get("tasks")
-                    .and_then(|v| v.as_array())
+                let tasks_arr = args.get("tasks").and_then(|v| v.as_array());
+                let tasks = tasks_arr.map(|a| a.len() as u64).unwrap_or(0);
+                let budget = tasks_arr
                     .map(|a| {
                         a.iter()
                             .filter_map(|t| t.get("token_budget").and_then(|v| v.as_u64()))
                             .sum::<u64>()
                     })
                     .unwrap_or(0);
-                json!({ "tasks": tasks, "budget": budget })
+                json!({ "tasks": tasks, "budget": budget, "task_specs": tasks_arr })
             }
             "semfs_index" => {
-                let path = normalized_args
-                    .get("root_path")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?");
+                let Some(path) = normalized_args.get("root_path").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "semfs_index missing canonical root_path",
+                    ));
+                };
                 json!({ "path": path })
             }
             "semfs_query" => {
+                let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
+                    return format_tool_error(&proto_err(
+                        ErrorCode::InvalidRequest,
+                        "semfs_query missing 'query' string",
+                    ));
+                };
                 let k = args
                     .get("top_k")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(DEFAULT_SEMFS_TOP_K as u64);
-                let qbytes = args
-                    .get("query")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0);
-                json!({ "k": k, "query_bytes": qbytes })
+                json!({ "k": k, "query": query, "query_bytes": query.len() as u64 })
             }
             _ => normalized_args.clone(),
         };

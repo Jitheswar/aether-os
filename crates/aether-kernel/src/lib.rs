@@ -504,7 +504,7 @@ impl Kernel {
             .sched
             .get(target_agent_id)
             .ok_or(KernelError::AgentNotFound(target_agent_id))?;
-        if target.state == AgentState::Terminated {
+        if matches!(target.state, AgentState::Terminated | AgentState::Preempted) {
             return Err(KernelError::AgentNotReady {
                 agent_id: target_agent_id,
                 state: target.state,
@@ -1773,5 +1773,53 @@ mod tests {
         kernel.restore_state(vec![agent], vec![], pages, &calibrations);
         assert_eq!(kernel.inspect_vcm(aid).unwrap().chars_per_token_milli, 3200);
         assert_eq!(kernel.current_turn_gen(aid), Some(0));
+    }
+
+    #[test]
+    fn prepare_attenuate_cap_rejects_preempted_target() {
+        let mut kernel = Kernel::new(vec![]);
+        let now = 1_000;
+        let (ele, ele_caps) = kernel
+            .spawn_agent(
+                mk_spawn(
+                    "ele",
+                    AgentRole::Elephant,
+                    None,
+                    100,
+                    vec![CapabilityScope::FsRead {
+                        root: PathBuf::from("/tmp/ws"),
+                    }],
+                    None,
+                ),
+                now,
+            )
+            .unwrap();
+        let (target, _) = kernel
+            .spawn_agent(
+                mk_spawn("target", AgentRole::Elephant, None, 100, vec![], None),
+                now + 1,
+            )
+            .unwrap();
+        kernel.start_turn(target.agent_id, now + 2).unwrap();
+        kernel.mark_preempted(target.agent_id, now + 3).unwrap();
+
+        assert!(matches!(
+            kernel.prepare_attenuate_cap(
+                ele_caps[0].cap_id,
+                target.agent_id,
+                CapabilityScope::FsRead {
+                    root: PathBuf::from("/tmp/ws/sub"),
+                },
+                60,
+                false,
+                now + 4
+            ),
+            Err(KernelError::AgentNotReady {
+                state: AgentState::Preempted,
+                ..
+            })
+        ));
+        // Sanity check ele still has its cap.
+        assert_eq!(kernel.list_caps(Some(ele.agent_id)).len(), 1);
     }
 }

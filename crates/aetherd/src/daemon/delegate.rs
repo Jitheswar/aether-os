@@ -120,7 +120,17 @@ pub(crate) struct DelegateRequest {
     pub(crate) parent_turn_token: Option<CancellationToken>,
 }
 
-pub(crate) async fn handle_delegate_goldfish(
+pub(crate) fn handle_delegate_goldfish<'a>(
+    ctx: &'a Arc<DaemonCtx>,
+    actor_uid: u32,
+    req: DelegateRequest,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<ResponsePayload, ProtocolError>> + Send + 'a>,
+> {
+    Box::pin(handle_delegate_goldfish_inner(ctx, actor_uid, req))
+}
+
+async fn handle_delegate_goldfish_inner(
     ctx: &Arc<DaemonCtx>,
     actor_uid: u32,
     req: DelegateRequest,
@@ -341,67 +351,34 @@ pub(crate) async fn handle_delegate_goldfish(
         extra_cancel.push(ptok);
     }
 
-    // Execute child turn (reusing parent's TurnGate permit when nested to avoid deadlock).
-    let ask_res = Box::pin(handle_ask_inner(
-        ctx,
-        actor_uid,
-        child_agent_id,
-        prompt,
-        max_steps.clamp(1, MAX_DELEGATE_STEPS),
-        recall_query,
-        recall_k,
-        !nested,
-        extra_cancel,
-    ))
-    .await;
-
-    // Unconditionally terminate child, revoke its caps, purge its VCM index, and refund unused budget.
-    let budget_refunded = {
-        let _mutation = ctx.mutation_lock.lock().await;
-        let now = read_now_ms(ctx, actor_uid);
-        let preview = {
-            let k = lock_kernel(&ctx.kernel)?;
-            preview_kill_cascade(&k, child_agent_id).unwrap_or_default()
-        };
-        let mut refunded = 0u64;
-        if !preview.terminated_agents.is_empty() {
-            let st = ctx.state.clone();
-            let prev_db = preview.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || st.persist_kill_cascade(&prev_db, now)).await;
-            let _ = audit_critical(
-                ctx,
-                actor_uid,
-                Some(child_agent_id),
-                "AgentRevoked",
-                json!({
-                    "reason": "delegate_completed",
-                    "terminated_agents": preview.terminated_agents.len(),
-                    "revoked_caps": preview.revoked_caps.len(),
-                }),
-            )
-            .await;
-            if let Ok(mut k) = lock_kernel(&ctx.kernel) {
-                if let Ok(committed) = k.kill_agent(child_agent_id, now) {
-                    refunded = committed
-                        .parent_refunds
-                        .iter()
-                        .filter(|(pid, _)| *pid == parent_agent_id)
-                        .map(|(_, r)| *r)
-                        .sum();
-                }
-            }
-            let semfs = ctx.semfs.clone();
-            let term_ids = preview.terminated_agents;
-            let _ = tokio::task::spawn_blocking(move || {
-                for aid in term_ids {
-                    let _ = semfs.delete_vcm_for_agent(aid);
-                }
-            })
-            .await;
-        }
-        refunded
-    };
+    // Wrap execution + cleanup in a detached drop-safe supervisor task so dropping
+    // handle_delegate_goldfish mid-turn never leaks escrowed parent budget or a child slot.
+    let sup_ctx = ctx.clone();
+    let sup_cancel = combine_cancel(&extra_cancel);
+    let sup_handle = tokio::spawn(async move {
+        let ask_res = Box::pin(handle_ask_inner(
+            &sup_ctx,
+            actor_uid,
+            child_agent_id,
+            prompt,
+            max_steps.clamp(1, MAX_DELEGATE_STEPS),
+            recall_query,
+            recall_k,
+            !nested,
+            extra_cancel,
+        ))
+        .await;
+        let budget_refunded =
+            cleanup_spawned_child(&sup_ctx, actor_uid, parent_agent_id, child_agent_id).await;
+        (ask_res, budget_refunded)
+    });
+    let (ask_res, budget_refunded) = sup_handle.await.map_err(|e| {
+        proto_err(
+            ErrorCode::Internal,
+            format!("delegate supervisor failed: {e}"),
+        )
+    })?;
+    drop(sup_cancel);
 
     match ask_res {
         Ok(ResponsePayload::AskResult {
@@ -437,13 +414,12 @@ pub(crate) struct DelegateSwarmRequest {
     pub(crate) parent_turn_token: Option<CancellationToken>,
 }
 
-pub(crate) async fn cleanup_spawned_child(
+pub(crate) async fn cleanup_spawned_child_locked(
     ctx: &DaemonCtx,
     actor_uid: u32,
     parent_id: AgentId,
     child_id: AgentId,
 ) -> u64 {
-    let _mutation = ctx.mutation_lock.lock().await;
     let now = read_now_ms(ctx, actor_uid);
     let preview = {
         let Ok(k) = lock_kernel(&ctx.kernel) else {
@@ -468,7 +444,7 @@ pub(crate) async fn cleanup_spawned_child(
             Some(child_id),
             "AgentRevoked",
             json!({
-                "reason": "delegate_swarm_completed",
+                "reason": "delegate_completed",
                 "terminated_agents": preview.terminated_agents.len(),
                 "revoked_caps": preview.revoked_caps.len(),
             }),
@@ -494,6 +470,16 @@ pub(crate) async fn cleanup_spawned_child(
         .await;
     }
     refunded
+}
+
+pub(crate) async fn cleanup_spawned_child(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    parent_id: AgentId,
+    child_id: AgentId,
+) -> u64 {
+    let _mutation = ctx.mutation_lock.lock().await;
+    cleanup_spawned_child_locked(ctx, actor_uid, parent_id, child_id).await
 }
 
 pub(crate) fn handle_delegate_swarm(
@@ -705,11 +691,13 @@ pub(crate) fn handle_delegate_swarm(
                     }
                     let board_require_approval =
                         matching_board_caps.iter().any(|c| c.require_approval);
-                    if nested && board_require_approval {
+                    // All DelegateSwarm workers run with turn_permit = None; fail closed
+                    // regardless of whether DelegateSwarm was invoked top-level or nested.
+                    if board_require_approval {
                         return Err(proto_err(
                             ErrorCode::CapabilityDenied,
                             format!(
-                                "nested delegation cannot inherit approval-gated BoardAccess on swarm {sid}"
+                                "DelegateSwarm cannot inherit approval-gated BoardAccess on swarm {sid}"
                             ),
                         ));
                     }
@@ -846,10 +834,12 @@ pub(crate) fn handle_delegate_swarm(
             }
 
             if let Some(pe) = spawn_err {
-                // Roll back any workers already spawned before releasing permit or returning error.
+                // Roll back any workers already spawned while holding ctx.mutation_lock
+                // (use cleanup_spawned_child_locked to avoid reentrant self-deadlock).
                 let to_clean: Vec<AgentId> = spawned.iter().map(|w| w.child_id).collect();
                 for cid in to_clean {
-                    let _ = cleanup_spawned_child(ctx, actor_uid, parent_agent_id, cid).await;
+                    let _ =
+                        cleanup_spawned_child_locked(ctx, actor_uid, parent_agent_id, cid).await;
                 }
                 drop(top_permit);
                 audit_if_sandbox_denied(

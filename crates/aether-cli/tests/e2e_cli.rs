@@ -943,7 +943,7 @@ async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
     assert!(out.status.success());
     assert!(String::from_utf8(out.stdout)
         .unwrap()
-        .contains("# TYPE aether_checkpoints_total gauge\naether_checkpoints_total 1"));
+        .contains("# TYPE aether_checkpoints_total counter\naether_checkpoints_total 1"));
 
     let out = run_aether(
         &socket_path,
@@ -1299,7 +1299,7 @@ async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
         .count();
     assert_eq!(series_count, 39, "expected 39 prometheus series:\n{prom}");
     for expected in [
-        "aether_checkpoints_total 0",
+        "aether_checkpoints_total 1",
         "aether_vcm_compactions_total 1",
         "aether_approvals_pending 0",
         "aether_approvals_approved_total 1",

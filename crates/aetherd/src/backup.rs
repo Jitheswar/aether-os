@@ -320,6 +320,18 @@ pub fn verify_backup_dir(
     backup_dir: &Path,
     hmac_key: Option<&[u8]>,
 ) -> Result<BackupVerifyResult, ProtocolError> {
+    // Reject any intermediate symlink component via openat2 RESOLVE_NO_SYMLINKS, then
+    // open a readable directory fd (open_dir_path_nosymlink uses O_PATH which fdopendir rejects).
+    let _no_symlink_guard =
+        aether_sandbox::openat2::open_dir_path_nosymlink(backup_dir).map_err(|e| {
+            proto_err(
+                ErrorCode::SandboxDenied,
+                format!(
+                    "backup dir {} failed nosymlink check: {e}",
+                    backup_dir.display()
+                ),
+            )
+        })?;
     let dir_fd = open_dir_nosymlink(backup_dir)?;
     list_dir_entries_strict(&dir_fd)?;
     let manifest = read_manifest_from_dir(&dir_fd)?;

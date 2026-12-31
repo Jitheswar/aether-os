@@ -23,6 +23,8 @@ pub const MAX_CANDIDATES: usize = 50;
 pub const RRF_K: f64 = 60.0;
 const SKIP_DIRS: &[&str] = &[".git", "target", "node_modules"];
 const SQL_IN_BATCH_SIZE: usize = 900;
+const MAX_INDEX_FILES: u64 = 10_000;
+const MAX_INDEX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SemFsIndexStats {
@@ -345,11 +347,19 @@ impl SemFsStore {
 
         let mut stats = SemFsIndexStats::default();
         let mut seen_paths: HashSet<String> = HashSet::new();
-        let mut stack = vec![canonical_root.clone()];
+        let mut stack: Vec<(PathBuf, usize)> = vec![(canonical_root.clone(), 0)];
 
         let conn = self.write_conn.lock().map_err(|_| SemFsError::Poisoned)?;
 
-        while let Some(dir) = stack.pop() {
+        while let Some((dir, depth)) = stack.pop() {
+            if stats.files_scanned >= MAX_INDEX_FILES {
+                tracing::warn!(
+                    limit = MAX_INDEX_FILES,
+                    root = %canonical_root.display(),
+                    "semfs index_directory reached MAX_INDEX_FILES cap"
+                );
+                break;
+            }
             let entries = match std::fs::read_dir(&dir) {
                 Ok(e) => e,
                 Err(_) => {
@@ -359,6 +369,9 @@ impl SemFsStore {
                 }
             };
             for entry_res in entries {
+                if stats.files_scanned >= MAX_INDEX_FILES {
+                    break;
+                }
                 let Ok(entry) = entry_res else {
                     stats.files_scanned += 1;
                     stats.files_skipped += 1;
@@ -380,7 +393,11 @@ impl SemFsStore {
                     if SKIP_DIRS.iter().any(|s| name == *s) {
                         continue;
                     }
-                    stack.push(path);
+                    if depth >= MAX_INDEX_DEPTH {
+                        stats.files_skipped += 1;
+                        continue;
+                    }
+                    stack.push((path, depth + 1));
                     continue;
                 }
                 if !ft.is_file() {
