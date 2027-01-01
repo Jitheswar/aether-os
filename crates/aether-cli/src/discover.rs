@@ -139,7 +139,7 @@ pub fn discover_with(env: &DiscoverEnv) -> DiscoveryReport {
             "Run `chmod 600 <config.json>` and `chmod 700 <auth_home>` before you start aetherd, which refuses looser modes.",
             "CLI providers share the host's network (bwrap --share-net). A vendor CLI can reach services on localhost, your LAN and cloud metadata addresses, and the daemon's HttpFetch rules do not apply to it.",
             "Give aetherd a login of its own, as README.md describes. Two programs that refresh the same login can sign each other out. A CLI can also change the settings in its login directory, and your own CLI would use them outside the sandbox.",
-            "codex and agy cannot switch off all of their own tools. Their profiles need `allow_unverified_tool_isolation: true`, which is left for you to set, and Goldfish agents cannot use them.",
+            "codex and agy cannot switch off all of their own tools, so Goldfish agents cannot use them. aetherd switches off those of codex that reach anything, but none of agy. That is why a profile for agy needs `allow_unverified_tool_isolation: true`, which is left for you to set.",
         ]
         .map(String::from),
     );
@@ -529,7 +529,8 @@ fn build_config_snippet(
                     "preset": preset,
                     "binary": bin.path,
                     "auth_home": auth_home,
-                    "allow_unverified_tool_isolation": false
+                    // As aetherd's own defaults. It refuses a profile for agy until the user opts in.
+                    "allow_unverified_tool_isolation": preset == "codex"
                 }
             });
             if needs_alias {
@@ -820,8 +821,10 @@ mod tests {
         elf.resize(128, 0u8);
         let claude_bin = tmp.path().join("bin/claude");
         let codex_bin = tmp.path().join("bin/codex");
-        write_exec(&claude_bin, &elf);
-        write_exec(&codex_bin, &elf);
+        let agy_bin = tmp.path().join("bin/agy");
+        for bin in [&claude_bin, &codex_bin, &agy_bin] {
+            write_exec(bin, &elf);
+        }
 
         let env = DiscoverEnv {
             home: Some(home),
@@ -830,6 +833,7 @@ mod tests {
             standard_binaries: vec![
                 ("claude".to_string(), claude_bin),
                 ("codex".to_string(), codex_bin),
+                ("agy".to_string(), agy_bin),
             ],
         };
         let report = discover_with(&env);
@@ -863,7 +867,7 @@ mod tests {
         assert!(joined.contains("chmod 600"), "warnings: {joined}");
         assert!(joined.contains("--share-net"), "warnings: {joined}");
 
-        // Config snippet includes valid accounts only and keeps allow_unverified_tool_isolation false.
+        // Config snippet includes valid accounts only.
         let providers = report.config_snippet["providers"].as_object().unwrap();
         assert!(providers.contains_key("claude-work"));
         assert!(providers.contains_key("claude-main"));
@@ -876,10 +880,15 @@ mod tests {
             json!({ "claude-main": "sonnet" })
         );
         assert_eq!(providers["codex-cli"]["default_model"], "<SET_MODEL>");
-        assert_eq!(
-            providers["codex-cli"]["cli"]["allow_unverified_tool_isolation"],
-            json!(false)
-        );
+        // `aetherd` refuses the profile for `agy` until the user accepts its tools.
+        for (name, isolation) in [
+            ("claude-work", false),
+            ("codex-cli", true),
+            ("agy-cli", false),
+        ] {
+            let cli = &providers[name]["cli"];
+            assert_eq!(cli["allow_unverified_tool_isolation"], isolation, "{name}");
+        }
 
         // Replacing codex.json with a real file verifies Codex account.home resolution.
         fs::remove_file(accounts_root.join("codex.json")).unwrap();
@@ -899,11 +908,6 @@ mod tests {
         assert_eq!(
             report2.config_snippet["providers"]["codex-b"]["cli"]["auth_home"],
             json!(codex_home)
-        );
-        assert_eq!(
-            report2.config_snippet["providers"]["codex-b"]["cli"]
-                ["allow_unverified_tool_isolation"],
-            json!(false)
         );
     }
 

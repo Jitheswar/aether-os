@@ -18,7 +18,7 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
 
 *   **`CliSandboxSpec` / `run_cli_sandboxed`**: Separate sandbox specification and runner in `aether-sandbox/src/cli_bwrap.rs` used only by `aetherd`'s `CliInferenceProvider`. Never used by agent `Exec`.
 *   **`auth_home`**: Host directory holding a vendor CLI's login credentials (e.g., `~/.claude`, `~/.codex`, or a dedicated `0o700` directory). Validated on startup and every spawn; mounted only inside synthetic `/home/aether` (never overmounting `/home/aether` itself).
-*   **`allow_unverified_tool_isolation`**: Required boolean opt-in (`true`) on `codex`, `agy`, and `custom` profiles acknowledging that the vendor CLI exposes no verified hard zero-tool flag (`--tools ""`). Goldfish agents are strictly refused from invoking any profile with this flag set to `true`.
+*   **`allow_unverified_tool_isolation`**: Must be `true` on `codex`, `agy`, and `custom` profiles, because the vendor CLI exposes no verified hard zero-tool flag (`--tools ""`). On `agy` and `custom` it is an opt-in that the user has to write into the config. On `codex` it is the default, because `aetherd` switches off the tools that reach anything (§4D) and drops the answer if `codex` used one anyway (§5B). Goldfish agents are strictly refused from invoking any profile with this flag set to `true`.
 *   **`model_aliases`**: Optional `BTreeMap<String, String>` on `ProviderProfileConfig` mapping a locally claimed model name in `ProviderRegistry` to the upstream model string sent to the provider or CLI.
 *   **`CliFailureClass`**: Fixed enum of safe diagnostic failure categories (`SpawnError`, `Timeout`, `QuotaLimited`, `AuthExpired`, `OutputTruncated`, `MalformedOutput`, `NonZeroExit`, `LockTimeout`, `Cancelled`). Raw CLI stderr and stdout never leave the subprocess adapter.
 *   **`aether-cli-v1`**: Structured JSON prompt written on stdin and strict JSON response envelope validated on stdout by hand-rolled `serde_json::Value` checks.
@@ -121,7 +121,7 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
 *   **Then**: (a) Turn 1's child and systemd scope (or process group) are killed and reaped before Turn 2 acquires the `auth_home` lock (no overlapping heartbeats, scope unit gone); (b) Turn 2 fails with `InferenceFailed` (`LockTimeout`) without tripping the circuit breaker, and cancellation while waiting on the lock returns `Cancelled` promptly.
 
 ### CUJ 29: `auth_home` & Binary Validation Refusals
-*   **Given**: Misconfigured CLI profiles using: a symlinked `auth_home`, mode `0o755` `auth_home`, `auth_home` overlapping `state_dir`, equal to `$HOME`, or overlapping another profile's `auth_home`, a relative binary path, a group- or world-writable binary, a model name starting with `-`, `kind: "cassette"` with `cli`, or a `codex`/`agy`/`custom` profile without `allow_unverified_tool_isolation: true`.
+*   **Given**: Misconfigured CLI profiles using: a symlinked `auth_home`, mode `0o755` `auth_home`, `auth_home` overlapping `state_dir`, equal to `$HOME`, or overlapping another profile's `auth_home`, a relative binary path, a group- or world-writable binary, a model name starting with `-`, `kind: "cassette"` with `cli`, an `agy`/`custom` profile without `allow_unverified_tool_isolation: true`, or a `codex` profile that sets it to `false`.
 *   **When**: `aetherd` starts (or spawns when file permissions change after boot).
 *   **Then**: Startup or spawn fails closed with `InvalidConfig` / `SpawnError` (no shell fallback, no `PATH` lookup, no partial mount, no mountpoint stub created in host `auth_home`).
 
@@ -390,8 +390,7 @@ pub struct CliProfileConfig {
     pub auth_home: Option<PathBuf>, // required for claude|codex|agy
     #[serde(default)]
     pub args: Vec<String>,          // allowed for custom only
-    #[serde(default)]
-    pub allow_unverified_tool_isolation: bool, // required true for codex|agy|custom
+    pub allow_unverified_tool_isolation: Option<bool>, // required true for agy|custom, default true for codex
     pub timeout_ms: Option<u64>,        // default 120_000, max 600_000
     pub lock_timeout_ms: Option<u64>,   // default 120_000, max 600_000
     pub max_output_bytes: Option<usize>, // default 1_048_576 (1 MiB), max 16 MiB
@@ -410,7 +409,7 @@ Validation split:
     *   `kind != "cli"` forbids `cli: Some(_)`.
     *   `model_aliases`: supported across all profile kinds (allows multi-endpoint `openai` or multi-account `cli` fallback sharing one upstream model string). Every key and value must pass `validate_model_name` (rejecting leading `-`). `default_model` may be an alias key. Alias keys are automatically registered in `model_to_profile` (globally unique across profiles) and included deduplicated in `ProviderProfileInfo.models`. `fallback_model: None` uses `fallback_profile.default_model`.
     *   `preset == "claude"`: requires `auth_home: Some(_)`, forbids non-empty `args`, permits `allow_unverified_tool_isolation: false`.
-    *   `preset == "codex" | "agy"`: requires `auth_home: Some(_)`, forbids non-empty `args`, requires `allow_unverified_tool_isolation: true`.
+    *   `preset == "codex" | "agy"`: requires `auth_home: Some(_)`, forbids non-empty `args`, requires `allow_unverified_tool_isolation: true`. That is the default for `codex` only.
     *   `preset == "custom"`: optional `auth_home`, requires `allow_unverified_tool_isolation: true`, allows static `args` containing only standalone `"{model}"` placeholders (no `{schema_file}` templating).
 *   `ProviderRegistry::build` (and every spawn) runs live filesystem validation (`validate_auth_home` including cross-profile overlap checks, and `aether_sandbox::cli_bwrap` executable validation).
 
@@ -455,7 +454,7 @@ Inside `ProviderRegistry`:
 | Preset | Verified zero-tool? | Opt-In Required | Exact argv (excluding binary) | Extra env |
 | :--- | :--- | :--- | :--- | :--- |
 | `claude` (`2.1.358`) | Yes | No | `-p --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources "" --permission-mode dontAsk --permission-prompts none --safe-mode --disable-slash-commands --no-session-persistence --output-format json --json-schema <schema_json> --model=<model>` | `DISABLE_UPDATES=1`, `DISABLE_INSTALLATION_CHECKS=1`, `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`, `CLAUDE_CODE_MAX_RETRIES=2` (+ `CLAUDE_CONFIG_DIR=/home/aether/.claude-cfg` if non-primary) |
-| `codex` (`0.180.0`) | No | `allow_unverified_tool_isolation: true` | `exec -c check_for_update_on_startup=false --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -s read-only --web-search disabled --no-subagents --disable shell_tool --disable view_image --disable apps --disable plugins --disable statsig_gates --disable image_generation --disable goals --disable sleep_tool --json --output-schema /tmp/aether-schema.json -m <model> -` | `CODEX_HOME=/home/aether/.codex` |
+| `codex` (`0.180.0`) | No | No (`allow_unverified_tool_isolation: true` by default) | `exec -c check_for_update_on_startup=false --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -s read-only --web-search disabled --no-subagents --disable shell_tool --disable view_image --disable apps --disable plugins --disable statsig_gates --disable image_generation --disable goals --disable sleep_tool --json --output-schema /tmp/aether-schema.json -m <model> -` | `CODEX_HOME=/home/aether/.codex` |
 | `agy` (`1.6.6`) | No | `allow_unverified_tool_isolation: true` | `--no-server --disable-slash-commands --input-format stream-json --output-format stream-json --json-schema <schema_json> --model <model>` | *(none; `HOME=/home/aether`, `auth_home` at `/home/aether/.gemini`)* |
 | `custom` | No | `allow_unverified_tool_isolation: true` | Static `args` with standalone `{model}` replaced by `<model>` | `AETHER_CLI_AUTH_HOME=/home/aether/.auth` (if `auth_home` set) |
 
@@ -633,7 +632,7 @@ Add `Discover` (with the global `--json` flag) under `ProviderCommand` in `crate
     *   Check only whether the login file exists, and warn if it does not. `agy` keeps its login in the system keyring by default, which the sandbox can't reach.
     *   Validate candidate `auth_home` paths (absolute, non-symlink, `<= 0o700`, disjoint from `$HOME`/`/`) before emitting them in snippets.
     *   For Claude, resolve candidate path from `account.login` (else `~/.claude` if `id == seated`, else `<accounts_root>/claude/.primary` if `primary`, else `account.home`) and emit an explicit warning that Omarchy's `seat()` moves Claude logins on switch.
-*   Output: human mode prints detected binaries, metadata-only accounts, `config.json` snippet with a `default_provider` (leaving `allow_unverified_tool_isolation: false` for `codex`/`agy`, placeholders for a model or `auth_home` that only the user can choose, and `model_aliases` when one vendor has several accounts, each with a profile name of its own), `chmod 600 <config.json>` and `chmod 700 <auth_home>` reminders, `--share-net` warning, and Claude `seat()` caveat. `--json` emits `{ "binaries": [...], "accounts": [...], "config_snippet": {...}, "warnings": [...] }`.
+*   Output: human mode prints detected binaries, metadata-only accounts, `config.json` snippet with a `default_provider` (leaving `allow_unverified_tool_isolation: false` for `agy`, placeholders for a model or `auth_home` that only the user can choose, and `model_aliases` when one vendor has several accounts, each with a profile name of its own), `chmod 600 <config.json>` and `chmod 700 <auth_home>` reminders, `--share-net` warning, and Claude `seat()` caveat. `--json` emits `{ "binaries": [...], "accounts": [...], "config_snippet": {...}, "warnings": [...] }`.
 
 --------------------------------------------------------------------------------
 
@@ -641,7 +640,7 @@ Add `Discover` (with the global `--json` flag) under `ProviderCommand` in `crate
 
 | Risk | Impact | Mitigation |
 | :--- | :--- | :--- |
-| `--share-net` exposes host loopback (`127.0.0.1`), RFC1918 LAN, cloud IMDS (`169.254.169.254`), and arbitrary internet egress | CLI tools with unverified isolation can SSRF local services or exfiltrate prompts/tokens | Separate `CliSandboxSpec`; refuse `AF_UNIX` in cBPF (§2A); require `allow_unverified_tool_isolation: true` for `codex`/`agy`/`custom`; bar Goldfish from unverified profiles; warn at startup and in `discover`. |
+| `--share-net` exposes host loopback (`127.0.0.1`), RFC1918 LAN, cloud IMDS (`169.254.169.254`), and arbitrary internet egress | CLI tools with unverified isolation can SSRF local services or exfiltrate prompts/tokens | Separate `CliSandboxSpec`; refuse `AF_UNIX` in cBPF (§2A); require `allow_unverified_tool_isolation: true` for `agy`/`custom`; switch off the tools of `codex` that reach anything (§4D); bar Goldfish from unverified profiles; warn at startup and in `discover`. |
 | `AF_NETLINK` / `AF_VSOCK` remain allowed on `socket()` | CLI can query host interfaces/routes/active sockets in shared netns | Deferred strict `AF_INET`/`AF_INET6`-only allowlist until tested against real glibc/Node/Go CLI startup; `AF_UNIX` is refused except for connected `SOCK_STREAM` pairs (§2A). |
 | Vendor CLI updates rename or break headless isolation flags | Runtime failure or silent re-enabling of built-in tools | Pin verified versions in spec; emit startup warnings on unverified presets; run periodic manual smoke tests against updated host binaries. `codex` doesn't start with an unknown switch. |
 | `codex` offers the model a shell, and the apps connected to the user's ChatGPT account | Any text an agent reads could make it read the CLI's login or the user's mail | Switch them off (§4D); drop the answer if its events show another tool (§5B). |

@@ -8652,7 +8652,10 @@ async fn v5_cuj29_validation_refusals() {
         ),
         (
             "cli",
-            json!({ "preset": "codex", "binary": good_bin, "auth_home": login }),
+            json!({
+                "preset": "codex", "binary": good_bin, "auth_home": login,
+                "allow_unverified_tool_isolation": false,
+            }),
         ),
         (
             "cli",

@@ -74,8 +74,8 @@ pub struct CliProfileConfig {
     pub auth_home: Option<PathBuf>, // required for claude|codex|agy
     #[serde(default)]
     pub args: Vec<String>, // allowed for custom only
-    #[serde(default)]
-    pub allow_unverified_tool_isolation: bool, // required true for codex|agy|custom
+    /// Must be `true` for `codex`, `agy` and `custom`. Only `codex` has that as its default.
+    pub allow_unverified_tool_isolation: Option<bool>,
     pub timeout_ms: Option<u64>,
     pub lock_timeout_ms: Option<u64>,
     pub max_output_bytes: Option<usize>,
@@ -349,7 +349,11 @@ fn cli_provider_config(
         binary: raw.binary.clone(),
         auth_home: raw.auth_home.clone(),
         args: raw.args.clone(),
-        allow_unverified_tool_isolation: raw.allow_unverified_tool_isolation,
+        // `codex` runs without the tools that reach anything, and its answer is dropped if it used
+        // one anyway. Nothing like that protects `agy` and `custom`, so there the user decides.
+        allow_unverified_tool_isolation: raw
+            .allow_unverified_tool_isolation
+            .unwrap_or(preset == crate::CliPreset::Codex),
         timeout_ms: raw.timeout_ms.unwrap_or(defaults.timeout_ms),
         lock_timeout_ms: raw.lock_timeout_ms.unwrap_or(defaults.lock_timeout_ms),
         max_output_bytes: raw.max_output_bytes.unwrap_or(defaults.max_output_bytes),
@@ -728,6 +732,34 @@ mod tests {
             assert!(!dbg.contains(".claude-work"), "{dbg}");
         }
 
+        // What a profile gets for the isolation setting, or `None` if it is refused.
+        let isolation = |preset: &str, setting: Option<bool>| {
+            let mut cli =
+                serde_json::json!({ "preset": preset, "binary": "/b", "auth_home": "/a" });
+            if let Some(setting) = setting {
+                cli["allow_unverified_tool_isolation"] = setting.into();
+            }
+            let profile = serde_json::json!({ "kind": "cli", "default_model": "m", "cli": cli });
+            let config = serde_json::json!({ "providers": { "a": profile } });
+            let config: FileConfig = serde_json::from_value(config).unwrap();
+            let reg = file_config_to_registry_config(&config, state_dir, |_| None).ok()?;
+            match &reg.profiles["a"].provider {
+                crate::ProviderConfig::Cli(cfg) => Some(cfg.allow_unverified_tool_isolation),
+                other => panic!("expected Cli, got {other:?}"),
+            }
+        };
+        for (preset, setting, expected) in [
+            ("claude", None, Some(false)),
+            ("codex", None, Some(true)),
+            ("codex", Some(false), None),
+            ("agy", None, None),
+            ("agy", Some(true), Some(true)),
+            ("custom", None, None),
+            ("custom", Some(true), Some(true)),
+        ] {
+            assert_eq!(isolation(preset, setting), expected, "{preset} {setting:?}");
+        }
+
         // Kind field rules.
         for bad_json in [
             r#"{"providers":{"a":{"kind":"deterministic","base_url":"http://127.0.0.1","default_model":"m"}}}"#,
@@ -744,7 +776,6 @@ mod tests {
             r#"{"providers":{"a":{"kind":"cli","default_model":"m"}}}"#,
             r#"{"providers":{"a":{"kind":"cli","base_url":"http://127.0.0.1","default_model":"m","cli":{"preset":"claude","binary":"/b","auth_home":"/a"}}}}"#,
             r#"{"providers":{"a":{"kind":"cli","default_model":"m","cli":{"preset":"grok","binary":"/b","auth_home":"/a"}}}}"#,
-            r#"{"providers":{"a":{"kind":"cli","default_model":"m","cli":{"preset":"codex","binary":"/b","auth_home":"/a"}}}}"#,
             r#"{"providers":{"a":{"kind":"cli","default_model":"m","cli":{"preset":"claude","binary":"/b","auth_home":"/a","shell":true}}}}"#,
             r#"{"providers":{"a":{"kind":"cassette","default_model":"m","cli":{"preset":"claude","binary":"/b","auth_home":"/a"}}}}"#,
             r#"{"providers":{"a":{"kind":"deterministic","default_model":"m","cli":{"preset":"claude","binary":"/b","auth_home":"/a"}}}}"#,

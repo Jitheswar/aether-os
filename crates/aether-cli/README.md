@@ -15,7 +15,7 @@
 
 ## Key v5.0 & v4.0 Subcommands & Flags
 
-- **`provider discover`** (v5.0): list the installed `claude`, `codex` and `agy` binaries and the accounts that Omarchy knows, and print a `config.json` to start from, with a profile for each account and warnings about what still needs doing. It runs without the daemon, changes nothing and opens no credentials. What only the user can decide stays a placeholder that `aetherd` refuses to start with, and `allow_unverified_tool_isolation` stays `false`.
+- **`provider discover`** (v5.0): list the installed `claude`, `codex` and `agy` binaries and the accounts that Omarchy knows, and print a `config.json` to start from, with a profile for each account and warnings about what still needs doing. It runs without the daemon, changes nothing and opens no credentials. What only the user can decide stays a placeholder that `aetherd` refuses to start with. In a profile for `agy`, that includes `allow_unverified_tool_isolation: false`.
 
 - **`secret set <NAME> (--stdin | --value-env <ENV_VAR>)`** — store or rotate a write-only secret (mutually exclusive required `ArgGroup`; no raw `--value` argv flag; `--stdin` strips a single trailing `\r\n`/`\n`; unset `--value-env` fails locally with exit code `1`)
 - **`secret list`** / **`secret delete <NAME>`**

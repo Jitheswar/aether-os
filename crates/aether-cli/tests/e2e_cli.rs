@@ -1967,7 +1967,7 @@ async fn v5_cuj33_provider_discover_offline_fifo_and_symlink_safety() {
     }
 
     // A daemon starts with what it suggests. Any codex and agy on this host are left out, since
-    // their profiles wait for the user's opt-in.
+    // their profiles wait for the user to choose a model.
     let mut snippet = doc["config_snippet"].clone();
     let providers = snippet["providers"].as_object_mut().unwrap();
     providers.retain(|_, profile| profile["cli"]["preset"] == "claude");
