@@ -51,4 +51,4 @@
 
 ## Verification
 
-- Run: `cargo test -p aetherd` (103 passed: 74 lib + 29 `e2e_os`)
+- Run: `cargo test -p aetherd` (104 passed: 74 lib + 30 `e2e_os`)

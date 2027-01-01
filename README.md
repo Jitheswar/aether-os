@@ -303,10 +303,10 @@ Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
 - `cargo fmt --all -- --check` — passed
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings)
-- `cargo test --workspace` — **228 passed, 0 failed, 0 ignored**
+- `cargo test --workspace` — **229 passed, 0 failed, 0 ignored**
   - `aether-proto`: 16 passed
   - `aether-sandbox`: 29 passed
   - `aether-kernel`: 58 passed
-  - `aetherd`: 103 passed (74 lib + 29 `e2e_os`)
+  - `aetherd`: 104 passed (74 lib + 30 `e2e_os`)
   - `aether-cli`: 22 passed (17 bin + 5 `e2e_cli`)
 - `Cargo.lock` contains only the 5 workspace crate version bumps (`3.0.0 -> 4.0.0`); zero external dependency changes.

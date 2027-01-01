@@ -1953,6 +1953,108 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
 }
 
 #[tokio::test]
+async fn regression_failed_audit_write_does_not_stop_revoke_or_kill() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("doc.txt"), "readable").unwrap();
+
+    let handle = boot_daemon(state_dir.clone()).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    let mut readers = Vec::new();
+    for name in ["revoked", "killed"] {
+        match call_ok(
+            &sock,
+            SyscallRequest::SpawnAgent {
+                name: name.into(),
+                role: AgentRole::Elephant,
+                parent_id: None,
+                system_prompt: "sys".into(),
+                token_budget: 1000,
+                max_context_tokens: None,
+                priority: None,
+                initial_scopes: vec![CapabilityScope::FsRead { root: ws.clone() }],
+                path_bounds: None,
+                ttl_secs: Some(600),
+                require_approval: false,
+                model: None,
+                max_calls_per_minute: None,
+            },
+        )
+        .await
+        {
+            ResponsePayload::AgentSpawned {
+                agent,
+                capabilities,
+            } => readers.push((agent.agent_id, capabilities[0].cap_id)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let [(revoked_agent, revoked_cap), (killed_agent, killed_cap)] = readers[..] else {
+        panic!("expected two agents");
+    };
+    let read = |agent_id, cap_id| SyscallRequest::FsRead {
+        agent_id,
+        cap_id,
+        rel_path: "doc.txt".into(),
+    };
+    call_ok(&sock, read(revoked_agent, revoked_cap)).await;
+    call_ok(&sock, read(killed_agent, killed_cap)).await;
+
+    // Make only the audit entries of a revoke and a kill fail to write.
+    let audit_db = Connection::open(state_dir.join("audit.db")).unwrap();
+    audit_db
+        .execute_batch(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events
+             WHEN NEW.event_type IN ('CapRevoked', 'AgentRevoked')
+             BEGIN SELECT RAISE(ABORT, 'simulated audit failure'); END;",
+        )
+        .unwrap();
+
+    // Both report the failure, but the capability and the agent are already dead.
+    let err = call_err(
+        &sock,
+        SyscallRequest::CapRevoke {
+            cap_id: revoked_cap,
+        },
+    )
+    .await;
+    assert!(err.message.contains("simulated audit failure"), "{err:?}");
+    let err = call_err(&sock, read(revoked_agent, revoked_cap)).await;
+    assert_eq!(err.code, ErrorCode::CapabilityRevoked);
+
+    let err = call_err(
+        &sock,
+        SyscallRequest::KillAgent {
+            agent_id: killed_agent,
+        },
+    )
+    .await;
+    assert!(err.message.contains("simulated audit failure"), "{err:?}");
+    let err = call_err(&sock, read(killed_agent, killed_cap)).await;
+    assert_eq!(err.code, ErrorCode::CapabilityRevoked);
+    match call_ok(&sock, SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(agents) => {
+            let killed = agents.iter().find(|a| a.agent_id == killed_agent);
+            assert_eq!(killed.unwrap().state, AgentState::Terminated);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // The failed writes leave the audit chain intact.
+    audit_db.execute_batch("DROP TRIGGER fail_audit;").unwrap();
+    match call_ok(&sock, SyscallRequest::AuditVerify).await {
+        ResponsePayload::AuditVerified(v) => assert!(v.valid, "{v:?}"),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
     let tmp = short_tempdir();
 

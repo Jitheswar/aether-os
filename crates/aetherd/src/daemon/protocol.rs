@@ -991,7 +991,18 @@ pub(crate) async fn dispatch_syscall(
                         .await
                         .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
                         .map_err(map_kernel_err)?;
+            }
 
+            let committed = lock_kernel(&ctx.kernel)?
+                .kill_agent(agent_id, now)
+                .map_err(map_kernel_err)?;
+            drop_approval_waiters(ctx, &cancelled_approvals);
+
+            // Audit after the kill: a failed audit write must not leave the agents running, nor
+            // skip the cleanup below.
+            let audited = if preview.terminated_agents.is_empty() {
+                Ok(())
+            } else {
                 audit_critical(
                     ctx,
                     actor_uid,
@@ -1003,13 +1014,8 @@ pub(crate) async fn dispatch_syscall(
                         "cancelled_approvals": cancelled_approvals.len(),
                     }),
                 )
-                .await?;
-            }
-
-            let committed = lock_kernel(&ctx.kernel)?
-                .kill_agent(agent_id, now)
-                .map_err(map_kernel_err)?;
-            drop_approval_waiters(ctx, &cancelled_approvals);
+                .await
+            };
 
             if !committed.terminated_agents.is_empty() {
                 let semfs = ctx.semfs.clone();
@@ -1021,6 +1027,7 @@ pub(crate) async fn dispatch_syscall(
                 })
                 .await;
             }
+            audited?;
 
             Ok(ResponsePayload::AgentsKilled {
                 terminated_agents: committed.terminated_agents,
@@ -1240,7 +1247,16 @@ pub(crate) async fn dispatch_syscall(
                         .await
                         .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
                         .map_err(map_kernel_err)?;
+            }
 
+            let revoked_ids = lock_kernel(&ctx.kernel)?
+                .revoke_cap(cap_id, now)
+                .map_err(map_kernel_err)?;
+            drop_approval_waiters(ctx, &cancelled_approvals);
+            drop_approval_waiters_for_caps(ctx, &revoked_ids);
+
+            // Audit last: a failed audit write must not leave the capability usable.
+            if !to_revoke.is_empty() {
                 audit_critical(
                     ctx,
                     actor_uid,
@@ -1254,12 +1270,6 @@ pub(crate) async fn dispatch_syscall(
                 )
                 .await?;
             }
-
-            let revoked_ids = lock_kernel(&ctx.kernel)?
-                .revoke_cap(cap_id, now)
-                .map_err(map_kernel_err)?;
-            drop_approval_waiters(ctx, &cancelled_approvals);
-            drop_approval_waiters_for_caps(ctx, &revoked_ids);
 
             Ok(ResponsePayload::CapRevoked { revoked_ids })
         }

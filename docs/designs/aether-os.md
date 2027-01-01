@@ -350,11 +350,13 @@ All SQLite calls run inside `tokio::task::spawn_blocking` (or the dedicated `aud
 
 #### Write-Ahead Persistence Order
 
-For every security-relevant state mutation (`SpawnAgent`, `CapGrant`, `CapAttenuate`, `CapRevoke`, `KillAgent`):
+For every security-relevant state mutation that grants authority (`SpawnAgent`, `CapGrant`, `CapAttenuate`):
 1.  Validate against `Kernel` (short lock, drop lock).
 2.  Persist row(s) to `state.db` (`spawn_blocking`).
 3.  Flush critical audit entry to `audit.db` (`log_critical().await`).
 4.  Commit mutation to in-memory `Kernel` and publish `KernelEvent` to `KernelEventBus` (short lock, drop lock). If step 2 or 3 fails, the syscall fails closed without mutating `Kernel`.
+
+`CapRevoke` and `KillAgent` run step 4 before step 3. They take authority away, so stopping at a failed audit write would leave the capability or agent live. The syscall still returns the audit error.
 
 #### Database 1: `audit.db` (`aetherd/src/audit.rs`)
 
