@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -11,7 +12,9 @@ use aether_kernel::sched::TurnGate;
 use aether_kernel::{Kernel, KernelError};
 use aether_proto::{AgentId, AgentState, SandboxCapabilities};
 use aether_sandbox::openat2::validate_dir_0700_owned;
-use aether_sandbox::{probe_sandbox_capabilities, CgroupMode, ResourceLimits, SeccompMode};
+use aether_sandbox::{
+    probe_sandbox_capabilities, resolve_systemctl_bin, CgroupMode, ResourceLimits, SeccompMode,
+};
 use reqwest::Client;
 use serde_json::json;
 use tokio::net::UnixListener;
@@ -28,7 +31,7 @@ use crate::net::{build_net_client, NET_OP_PERMITS};
 use crate::providers::{ProviderRegistry, SandboxRuntime};
 use crate::semfs::{SemFsError, SemFsStore};
 use crate::state::StateStore;
-use crate::{now_ms as wall_now_ms, DaemonConfig};
+use crate::{now_ms as wall_now_ms, DaemonConfig, ProviderConfig};
 
 pub(crate) mod approval;
 pub(crate) mod ask;
@@ -365,6 +368,84 @@ pub(crate) fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError>
     Ok(())
 }
 
+/// Every file that decides what `path` leads to: each symlink on the way there, and the file
+/// itself.
+fn links_and_file(path: &Path) -> Vec<PathBuf> {
+    /// How many symlinks Linux follows before it gives up.
+    const MAX_SYMLINKS: usize = 40;
+    let reversed = |path: &Path| -> Vec<OsString> {
+        let names = path.components().rev();
+        names.map(|name| name.as_os_str().into()).collect()
+    };
+    let mut found = Vec::new();
+    let mut resolved = PathBuf::new();
+    let mut ahead = reversed(&std::path::absolute(path).unwrap_or_else(|_| path.into()));
+    while let Some(name) = ahead.pop() {
+        if name == ".." {
+            resolved.pop();
+        } else if name != "." {
+            resolved.push(name);
+            if let Ok(target) = fs::read_link(&resolved) {
+                found.push(resolved.clone());
+                if found.len() > MAX_SYMLINKS {
+                    break;
+                }
+                resolved.pop();
+                ahead.extend(reversed(&target));
+            }
+        }
+    }
+    found.push(resolved);
+    found
+}
+
+/// Collects what the configuration puts out of the agents' reach: the login directories of the
+/// CLI profiles, and the files that decide what the daemon runs outside the agents' sandbox.
+fn guarded_paths(config: &DaemonConfig) -> Result<(Vec<PathBuf>, Vec<PathBuf>), DaemonError> {
+    let registry = config.provider_registry.iter().flat_map(|r| &r.profiles);
+    let in_use = registry.filter_map(|(name, profile)| match &profile.provider {
+        ProviderConfig::Cli(cli) => Some((name, &cli.binary, &cli.auth_home)),
+        _ => None,
+    });
+    let in_file = config.file_cli_profiles.iter();
+    let in_file = in_file.map(|(name, cli)| (name, &cli.binary, &cli.auth_home));
+
+    let systemctl = resolve_systemctl_bin(&config.systemd_run_bin);
+    let mut files = vec![
+        ("bwrap_bin".to_string(), &config.bwrap_bin),
+        ("systemd_run_bin".to_string(), &config.systemd_run_bin),
+        ("systemctl".to_string(), &systemctl),
+    ];
+    files.extend(
+        config
+            .config_path
+            .iter()
+            .map(|p| ("the config file".to_string(), p)),
+    );
+    let mut login_dirs = Vec::new();
+    for (name, binary, auth_home) in in_use.chain(in_file) {
+        files.push((format!("the binary of CLI profile '{name}'"), binary));
+        // Nobody has validated a profile that `--provider` overrides.
+        let auth_home = auth_home.iter().filter(|dir| dir.is_absolute());
+        login_dirs
+            .extend(auth_home.map(|dir| fs::canonicalize(dir).unwrap_or_else(|_| dir.clone())));
+    }
+
+    let mut guarded = Vec::new();
+    for (what, path) in files {
+        for path in links_and_file(path) {
+            if login_dirs.iter().any(|dir| path.starts_with(dir)) {
+                return Err(DaemonError::InvalidConfig(format!(
+                    "{what} must not be inside the login directory of a CLI profile, because \
+                     the CLI could replace it"
+                )));
+            }
+            guarded.push(path);
+        }
+    }
+    Ok((login_dirs, guarded))
+}
+
 /// Starts `aetherd`: validates config, acquires lock(s), probes sandbox, opens and reconciles
 /// databases, binds `0o600` UDS, and spawns the accept loop returning a [`DaemonHandle`].
 pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonError> {
@@ -372,6 +453,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         .resource_limits
         .validate()
         .map_err(|e| DaemonError::InvalidConfig(e.to_string()))?;
+    let (login_dirs, guarded_files) = guarded_paths(&config)?;
 
     let socket_parent = config
         .socket_path
@@ -626,7 +708,26 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             ProviderRegistry::from_single(config.provider, metrics.inference_retries_total.clone())?
         }
     });
-    kernel.protect_login_dirs(provider_registry.login_dirs());
+    kernel.protect_login_dirs(login_dirs.clone());
+    kernel.write_protect(guarded_files);
+    if !login_dirs.is_empty() {
+        // The index can hold files that were read before a profile used the directory.
+        let index = semfs.clone();
+        let forgotten = tokio::task::spawn_blocking(move || index.forget_files_in(&login_dirs))
+            .await
+            .map_err(|e| DaemonError::Join(e.to_string()))?;
+        match forgotten {
+            Ok(0) => {}
+            Ok(files) => tracing::warn!(
+                files,
+                "removed files in the login directory of a CLI profile from the search index"
+            ),
+            Err(error) => tracing::error!(
+                %error,
+                "could not remove the login directories of CLI profiles from the search index"
+            ),
+        }
+    }
     let net_client = build_net_client(config.allow_loopback_net_for_tests)
         .map_err(|e| DaemonError::InvalidConfig(format!("build SSRF-safe HTTP client: {e}")))?;
 
@@ -989,6 +1090,39 @@ mod tests {
         let committed = kernel.kill_agent(mid, 1004).unwrap();
         assert_eq!(preview.parent_refunds, committed.parent_refunds);
         assert_eq!(kernel.get_agent(ele).unwrap().token_budget_total, 190);
+    }
+
+    #[test]
+    fn finds_every_symlink_on_the_way_to_a_file() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let at = |path: &str| root.join(path);
+        fs::create_dir_all(at("versions/2")).unwrap();
+        fs::write(at("versions/2/claude"), "").unwrap();
+        symlink("2", at("versions/current")).unwrap();
+        fs::create_dir(at("bin")).unwrap();
+        symlink("../versions/./current/claude", at("bin/claude")).unwrap();
+        symlink(at("bin"), at("tools")).unwrap();
+        symlink("loop", at("loop")).unwrap();
+
+        for (path, expected) in [
+            ("versions/2/claude", &["versions/2/claude"][..]),
+            (
+                "tools/claude",
+                &[
+                    "tools",
+                    "bin/claude",
+                    "versions/current",
+                    "versions/2/claude",
+                ],
+            ),
+            ("bin/../tools/missing", &["tools", "bin/missing"]),
+        ] {
+            let expected: Vec<_> = expected.iter().map(|p| at(p)).collect();
+            assert_eq!(links_and_file(&at(path)), expected, "{path}");
+        }
+        assert!(links_and_file(&at("loop/x")).contains(&at("loop")));
     }
 
     #[test]

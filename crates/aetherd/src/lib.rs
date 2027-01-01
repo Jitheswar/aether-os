@@ -117,6 +117,11 @@ pub struct DaemonConfig {
     pub cgroup_mode: CgroupMode,
     pub resource_limits: ResourceLimits,
     pub audit_hmac_key_path: Option<PathBuf>,
+    /// The config file that the rest comes from, if there is one. No agent gets write access to it.
+    pub config_path: Option<PathBuf>,
+    /// The CLI profiles in that file. Agents are kept away from their login directories and
+    /// programs even when `--provider` overrides the profiles.
+    pub file_cli_profiles: BTreeMap<String, config::CliProfileConfig>,
     pub approval_timeout_ms: u64,
     pub min_trigger_interval_ms: u64,
     pub min_trigger_cooldown_ms: u64,
@@ -141,6 +146,8 @@ impl Default for DaemonConfig {
             cgroup_mode: CgroupMode::Auto,
             resource_limits: ResourceLimits::default(),
             audit_hmac_key_path: None,
+            config_path: None,
+            file_cli_profiles: BTreeMap::new(),
             approval_timeout_ms: 60_000,
             min_trigger_interval_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_INTERVAL_MS,
             min_trigger_cooldown_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_COOLDOWN_MS,

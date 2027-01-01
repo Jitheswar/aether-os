@@ -167,7 +167,7 @@ pub(crate) fn map_sandbox_err(err: SandboxError) -> ProtocolError {
 
 pub(crate) fn map_semfs_err(err: SemFsError) -> ProtocolError {
     match err {
-        SemFsError::SandboxDenied(m) => proto_err(ErrorCode::SandboxDenied, m),
+        SemFsError::Kernel(e) => map_kernel_err(e),
         SemFsError::CapabilityDenied(m) => proto_err(ErrorCode::CapabilityDenied, m),
         SemFsError::Sandbox(s) => map_sandbox_err(s),
         other => proto_err(ErrorCode::Internal, other.to_string()),
@@ -1637,7 +1637,7 @@ pub(crate) async fn dispatch_syscall(
                 .acquire_owned()
                 .await
                 .map_err(|_| proto_err(ErrorCode::Internal, "heavy op semaphore closed"))?;
-            let protected = lock_kernel(&ctx.kernel)?.protected_paths().to_vec();
+            let protected = lock_kernel(&ctx.kernel)?.protected_paths().clone();
             let now = read_now_ms(ctx, actor_uid);
             let semfs = ctx.semfs.clone();
             let stats_res = tokio::task::spawn_blocking(move || {

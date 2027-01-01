@@ -16,9 +16,9 @@ use aether_proto::{
 };
 use cap::{
     attenuate_goldfish_readonly, is_goldfish_allowed_scope, rate_limit_is_subset, scope_dir_paths,
-    scope_is_subset, scope_matches_path_bounds, tightest_rate_limit, validate_abs_path,
-    validate_model_name, validate_rate_limit, validate_scope_structure, validate_ttl_secs,
-    CapabilityTable, ResolvedSecretUse, ResolvedToolCap, DEFAULT_TTL_SECS,
+    scope_is_subset, scope_matches_path_bounds, scope_writable_dirs, tightest_rate_limit,
+    validate_abs_path, validate_model_name, validate_rate_limit, validate_scope_structure,
+    validate_ttl_secs, CapabilityTable, ResolvedSecretUse, ResolvedToolCap, DEFAULT_TTL_SECS,
 };
 use infer::InferenceMessage;
 use ipc::KernelEventBus;
@@ -191,45 +191,23 @@ pub struct KillAgentResult {
     pub parent_refunds: Vec<(AgentId, u64)>,
 }
 
-/// Cohesive kernel state facade wrapping capabilities, VCM, scheduler, event bus,
-/// and protected-path denylist. Contains no internal locks; `aetherd` guards it with
-/// a single short-lived `Arc<std::sync::Mutex<Kernel>>`.
-pub struct Kernel {
-    cap: CapabilityTable,
-    vcm: VcmManager,
-    sched: Scheduler,
-    ipc: KernelEventBus,
-    swarm: SwarmManager,
-    protected_paths: Vec<PathBuf>,
-    /// Login directories of the CLI profiles.
+/// The directories that neither a capability nor a syscall may reach.
+#[derive(Clone, Default)]
+pub struct ProtectedPaths {
+    /// The daemon's own: its state directory and its socket.
+    daemon: Vec<PathBuf>,
+    /// The login directories of the CLI profiles, which hold the credentials of the user's
+    /// subscriptions.
     login_dirs: Vec<PathBuf>,
 }
 
-impl Kernel {
-    pub fn new(protected_paths: Vec<PathBuf>) -> Self {
-        Self {
-            cap: CapabilityTable::new(),
-            vcm: VcmManager::new(),
-            sched: Scheduler::new(),
-            ipc: KernelEventBus::default(),
-            swarm: SwarmManager::new(),
-            protected_paths,
-            login_dirs: Vec::new(),
-        }
-    }
-
-    pub fn protected_paths(&self) -> &[PathBuf] {
-        &self.protected_paths
-    }
-
-    /// Puts the login directories of the CLI profiles out of reach of every capability. They hold
-    /// the credentials of the user's subscriptions.
-    pub fn protect_login_dirs(&mut self, login_dirs: Vec<PathBuf>) {
-        self.login_dirs = login_dirs;
+impl ProtectedPaths {
+    pub fn new(daemon: Vec<PathBuf>, login_dirs: Vec<PathBuf>) -> Self {
+        Self { daemon, login_dirs }
     }
 
     /// Rejects any path that equals, descends from, or is an ancestor of a protected path.
-    pub fn validate_protected_path(&self, path: &Path) -> Result<(), KernelError> {
+    pub fn check(&self, path: &Path) -> Result<(), KernelError> {
         validate_abs_path(path, "path")?;
         let overlaps = |dir: &PathBuf| path.starts_with(dir) || dir.starts_with(path);
         // Without the directory's path, because this can end up in a model's prompt.
@@ -239,7 +217,7 @@ impl Kernel {
                 path.display()
             )));
         }
-        for prot in &self.protected_paths {
+        for prot in &self.daemon {
             if overlaps(prot) {
                 return Err(KernelError::SandboxDenied(format!(
                     "path {} overlaps protected daemon path {}",
@@ -250,6 +228,53 @@ impl Kernel {
         }
         Ok(())
     }
+}
+
+/// Cohesive kernel state facade wrapping capabilities, VCM, scheduler, event bus,
+/// and protected-path denylist. Contains no internal locks; `aetherd` guards it with
+/// a single short-lived `Arc<std::sync::Mutex<Kernel>>`.
+pub struct Kernel {
+    cap: CapabilityTable,
+    vcm: VcmManager,
+    sched: Scheduler,
+    ipc: KernelEventBus,
+    swarm: SwarmManager,
+    protected_paths: ProtectedPaths,
+    write_protected: Vec<PathBuf>,
+}
+
+impl Kernel {
+    pub fn new(protected_paths: Vec<PathBuf>) -> Self {
+        Self {
+            cap: CapabilityTable::new(),
+            vcm: VcmManager::new(),
+            sched: Scheduler::new(),
+            ipc: KernelEventBus::default(),
+            swarm: SwarmManager::new(),
+            protected_paths: ProtectedPaths::new(protected_paths, Vec::new()),
+            write_protected: Vec::new(),
+        }
+    }
+
+    pub fn protected_paths(&self) -> &ProtectedPaths {
+        &self.protected_paths
+    }
+
+    /// Puts the login directories of the CLI profiles out of reach of every capability.
+    pub fn protect_login_dirs(&mut self, login_dirs: Vec<PathBuf>) {
+        self.protected_paths.login_dirs = login_dirs;
+    }
+
+    /// Keeps agents from replacing `files`: the daemon's config file and the programs that it runs
+    /// outside their sandbox. They may read them.
+    pub fn write_protect(&mut self, files: Vec<PathBuf>) {
+        self.write_protected = files;
+    }
+
+    /// See [`ProtectedPaths::check`].
+    pub fn validate_protected_path(&self, path: &Path) -> Result<(), KernelError> {
+        self.protected_paths.check(path)
+    }
 
     /// Validates structural invariants and protected-path denylist for a capability scope.
     pub fn validate_scope(&self, scope: &CapabilityScope) -> Result<(), KernelError> {
@@ -257,8 +282,9 @@ impl Kernel {
         self.validate_scope_paths(scope)
     }
 
-    /// Checks the paths of a scope against the protected paths. Every use of a capability does so
-    /// again, because it can be older than the CLI profile whose login directory it covers.
+    /// Checks the paths of a scope against the protected ones. Every use of a capability does so
+    /// again, because it can be older than the CLI profile whose login directory or program it
+    /// covers.
     fn validate_scope_paths(&self, scope: &CapabilityScope) -> Result<(), KernelError> {
         for path in scope_dir_paths(scope) {
             self.validate_protected_path(path)?;
@@ -266,6 +292,15 @@ impl Kernel {
         if let CapabilityScope::Exec { allowed_bins, .. } = scope {
             for bin in allowed_bins {
                 self.validate_protected_path(bin)?;
+            }
+        }
+        for dir in scope_writable_dirs(scope) {
+            if self.write_protected.iter().any(|f| f.starts_with(dir)) {
+                return Err(KernelError::SandboxDenied(format!(
+                    "path {} must not be writable: it contains the daemon's config file or a \
+                     program that the daemon runs",
+                    dir.display()
+                )));
             }
         }
         Ok(())
@@ -1638,6 +1673,55 @@ mod tests {
                 kernel.validate_scope(&scope),
                 Err(KernelError::SandboxDenied(_))
             ));
+        }
+    }
+
+    #[test]
+    fn capabilities_cannot_replace_a_write_protected_file() {
+        let mut kernel = Kernel::new(vec![PathBuf::from("/var/lib/aetherd")]);
+        let now = 1_000;
+        let write = |root: &str| CapabilityScope::FsWrite { root: root.into() };
+        let exec = |ro: &str, rw: &str| CapabilityScope::Exec {
+            allowed_bins: vec!["/usr/bin/python3".into()],
+            workdir: "/srv/ws".into(),
+            ro_binds: vec![ro.into()],
+            rw_binds: vec![rw.into()],
+        };
+        // Granted before the file was protected.
+        let scopes = vec![write("/home/u/bin"), exec("/srv/ws", "/home/u/bin")];
+        let params = mk_spawn("a", AgentRole::Elephant, None, 500, scopes, None);
+        let (agent, caps) = kernel.spawn_agent(params, now).unwrap();
+        kernel.write_protect(vec!["/home/u/bin/claude".into()]);
+
+        for cap in &caps {
+            let used = kernel.verify_agent_cap(agent.agent_id, cap.cap_id, now);
+            assert!(
+                matches!(used, Err(KernelError::SandboxDenied(_))),
+                "{used:?}"
+            );
+        }
+        let args = serde_json::json!({ "rel_path": "claude" });
+        let used = kernel.resolve_tool_cap_with_approval(agent.agent_id, "fs_write", &args, now);
+        assert!(
+            matches!(used, Err(KernelError::SandboxDenied(_))),
+            "{used:?}"
+        );
+
+        for scope in [write("/home"), exec("/srv/ws", "/home/u")] {
+            assert!(matches!(
+                kernel.validate_scope(&scope),
+                Err(KernelError::SandboxDenied(_))
+            ));
+        }
+        for scope in [
+            CapabilityScope::FsRead {
+                root: "/home/u/bin".into(),
+            },
+            exec("/home/u/bin", "/srv/ws"),
+            write("/home/u/bin2"),
+            write("/home/u/bin/plugins"),
+        ] {
+            kernel.validate_scope(&scope).unwrap();
         }
     }
 

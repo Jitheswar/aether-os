@@ -155,21 +155,12 @@ pub(crate) async fn handle_backup(
         return Err(pe);
     }
 
-    // Check overlap against protected daemon paths (both raw and canonical when existing).
-    let protected = lock_kernel(&ctx.kernel)?.protected_paths().to_vec();
-    for prot in &protected {
-        if target_dir.starts_with(prot) || prot.starts_with(&target_dir) {
-            let pe = proto_err(
-                ErrorCode::SandboxDenied,
-                format!(
-                    "backup target_dir {} overlaps protected daemon path {}",
-                    target_dir.display(),
-                    prot.display()
-                ),
-            );
-            audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonBackup", &pe).await;
-            return Err(pe);
-        }
+    // Check overlap against protected paths (both raw and canonical when existing).
+    let protected = lock_kernel(&ctx.kernel)?.protected_paths().clone();
+    if let Err(e) = protected.check(&target_dir) {
+        let pe = map_kernel_err(e);
+        audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonBackup", &pe).await;
+        return Err(pe);
     }
 
     // Validate/create 0o700 target_dir and ensure it is completely empty (blocks dangling symlinks).
@@ -188,19 +179,10 @@ pub(crate) async fn handle_backup(
         }
     };
 
-    for prot in &protected {
-        if canon_dir.starts_with(prot) || prot.starts_with(&canon_dir) {
-            let pe = proto_err(
-                ErrorCode::SandboxDenied,
-                format!(
-                    "canonical backup target_dir {} overlaps protected path {}",
-                    canon_dir.display(),
-                    prot.display()
-                ),
-            );
-            audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonBackup", &pe).await;
-            return Err(pe);
-        }
+    if let Err(e) = protected.check(&canon_dir) {
+        let pe = map_kernel_err(e);
+        audit_if_sandbox_denied(ctx, actor_uid, None, "DaemonBackup", &pe).await;
+        return Err(pe);
     }
 
     let state_dest = canon_dir.join("state.db");

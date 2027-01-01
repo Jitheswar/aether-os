@@ -259,6 +259,22 @@ pub fn scope_dir_paths(scope: &CapabilityScope) -> Vec<&Path> {
     }
 }
 
+/// Returns the directories in which a `CapabilityScope` allows changing files.
+pub fn scope_writable_dirs(scope: &CapabilityScope) -> &[PathBuf] {
+    match scope {
+        CapabilityScope::FsWrite { root } => std::slice::from_ref(root),
+        CapabilityScope::Exec { rw_binds, .. } => rw_binds,
+        CapabilityScope::FsRead { .. }
+        | CapabilityScope::SemFsQuery { .. }
+        | CapabilityScope::SemFsWrite { .. }
+        | CapabilityScope::Infer { .. }
+        | CapabilityScope::Net { .. }
+        | CapabilityScope::Delegate { .. }
+        | CapabilityScope::BoardAccess { .. }
+        | CapabilityScope::SecretUse { .. } => &[],
+    }
+}
+
 /// Validates structural invariants of a `CapabilityScope` (no filesystem I/O).
 pub fn validate_scope_structure(scope: &CapabilityScope) -> Result<(), KernelError> {
     match scope {

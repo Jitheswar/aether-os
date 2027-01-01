@@ -436,6 +436,14 @@ pub(crate) async fn execute_semfs_query(
             let mut q_prefixes = Vec::new();
             let mut rate_ids = Vec::new();
             for c in active {
+                if matches!(
+                    c.scope,
+                    CapabilityScope::FsRead { .. } | CapabilityScope::SemFsQuery { .. }
+                ) {
+                    // The search uses them all, and each may be older than the CLI profile whose
+                    // login directory it covers.
+                    k.validate_scope(&c.scope).map_err(map_kernel_err)?;
+                }
                 match c.scope {
                     CapabilityScope::FsRead { root } => {
                         if require_fs_read {
@@ -1421,7 +1429,7 @@ pub(crate) async fn run_ask_tool(
                 }
             };
             let protected = match lock_kernel(&ctx.kernel) {
-                Ok(k) => k.protected_paths().to_vec(),
+                Ok(k) => k.protected_paths().clone(),
                 Err(e) => return format_tool_error(&e),
             };
             let semfs = ctx.semfs.clone();

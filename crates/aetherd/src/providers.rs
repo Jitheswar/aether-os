@@ -510,15 +510,6 @@ impl ProviderRegistry {
         &self.profiles[&self.default_provider].default_model
     }
 
-    /// The login directories of all CLI profiles.
-    pub fn login_dirs(&self) -> Vec<PathBuf> {
-        self.profiles
-            .values()
-            .filter_map(|p| p.provider.canonical_auth_home())
-            .map(Path::to_path_buf)
-            .collect()
-    }
-
     pub fn knows_model(&self, model: &str) -> bool {
         self.model_to_profile.contains_key(model)
     }

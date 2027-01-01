@@ -8693,76 +8693,369 @@ async fn v5_cuj29_validation_refusals() {
     handle.wait().await.unwrap();
 }
 
-/// A login directory holds the credentials of the user's subscription.
+/// A login directory holds the credentials of the user's subscription. Nothing an agent or a
+/// syscall may do reaches it, even with a capability that is older than the profile.
 #[tokio::test]
 async fn v5_audit_agents_cannot_reach_login_directories() {
     let tmp = short_tempdir();
     let state_dir = tmp.path().join("st");
     let ws = mk_dir_0700(&tmp.path().join("ws"));
+    let docs = mk_dir_0700(&ws.join("docs"));
+    fs::write(docs.join("note"), "subscription-note").unwrap();
     let login = mk_dir_0700(&ws.join("account"));
     fs::write(login.join("token"), "subscription-token").unwrap();
     let mock = tmp.path().join("claude.py");
-    write_mock_claude(
-        &mock,
-        r#"
-if req["messages"][-1]["role"] == "tool":
-    reply("tool said: " + prompt)
-else:
-    reply(None, [{"name": "fs_read", "arguments_json": '{"rel_path": "account/token"}'}])
-"#,
-    );
-    let cli = cli_profile(claude_cli(&mock, &login), "m");
-    let no_cli = ProviderProfileSpec {
-        provider: ProviderConfig::Deterministic,
-        ..cli_profile(claude_cli(&mock, &login), "m")
+    write_mock_claude(&mock, "reply('ok')");
+    let cli = || cli_profile(claude_cli(&mock, &login), "m");
+    let plain = || {
+        let provider = ProviderConfig::Deterministic;
+        let spec = cli_profile(claude_cli(&mock, &login), "plain");
+        ("plain", ProviderProfileSpec { provider, ..spec })
     };
     let read = |root: &Path| CapabilityScope::FsRead { root: root.into() };
+    let search = |dir: &Path| CapabilityScope::SemFsQuery {
+        path_prefix: dir.into(),
+    };
 
     // Until a profile uses it, it is a directory like any other.
-    let handle = start_with_profiles(&state_dir, [("p", no_cli)])
-        .await
-        .unwrap();
+    let handle = start_with_profiles(&state_dir, [plain()]).await.unwrap();
     let sock = handle.socket_path().to_path_buf();
-    let (agent, caps) = spawn_on(&sock, None, &["m"], vec![read(&ws)]).await;
-    let fs_read = SyscallRequest::FsRead {
+    let scopes = vec![
+        read(&ws),
+        CapabilityScope::FsWrite { root: ws.clone() },
+        CapabilityScope::Exec {
+            allowed_bins: vec!["/usr/bin/cat".into()],
+            workdir: docs.clone(),
+            ro_binds: vec![ws.clone()],
+            rw_binds: vec![],
+        },
+        CapabilityScope::SemFsWrite { root: ws.clone() },
+        search(&docs),
+    ];
+    let (agent, caps) = spawn_on(&sock, None, &["plain"], scopes).await;
+    let grant = |scope| SyscallRequest::CapGrant {
         agent_id: agent,
-        cap_id: caps[1].cap_id,
-        rel_path: "account/token".into(),
+        scope,
+        ttl_secs: Some(600),
+        require_approval: false,
+        max_calls_per_minute: None,
     };
-    call_ok(&sock, fs_read.clone()).await;
+    // A search uses all capabilities of its kind, and this one is not the first.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    call_ok(&sock, grant(search(&ws))).await;
+    let index = |root: &Path| SyscallRequest::SemFsIndex {
+        root_path: root.into(),
+    };
+    let token = login.join("token").to_str().unwrap().to_string();
+    let syscalls = [
+        index(&ws),
+        SyscallRequest::SemFsQuery {
+            agent_id: agent,
+            query: "subscription".into(),
+            top_k: None,
+        },
+        SyscallRequest::FsRead {
+            agent_id: agent,
+            cap_id: caps[1].cap_id,
+            rel_path: "account/token".into(),
+        },
+        SyscallRequest::FsWrite {
+            agent_id: agent,
+            cap_id: caps[2].cap_id,
+            rel_path: "account/planted".into(),
+            content_utf8: "x".into(),
+        },
+        SyscallRequest::Exec {
+            agent_id: agent,
+            cap_id: caps[3].cap_id,
+            bin: "/usr/bin/cat".into(),
+            args: vec![token.clone()],
+            timeout_ms: None,
+        },
+    ];
+    let tools = [
+        ("semfs_index", json!({ "root_path": ws })),
+        ("semfs_query", json!({ "query": "subscription" })),
+        ("fs_read", json!({ "rel_path": "account/token" })),
+        (
+            "fs_write",
+            json!({ "rel_path": "account/planted", "content_utf8": "x" }),
+        ),
+        ("exec", json!({ "bin": "/usr/bin/cat", "args": [token] })),
+    ]
+    .map(|(name, args)| format!("[[tool:{name}:{args}]]"));
+    for request in &syscalls {
+        call_ok(&sock, request.clone()).await;
+    }
+    for call in &tools {
+        let (answer, _) = ask_ok(&sock, agent, call).await;
+        assert!(!answer.contains("error"), "{call}: {answer}");
+    }
+    fs::remove_file(login.join("planted")).unwrap();
     handle.shutdown();
     handle.wait().await.unwrap();
 
-    // Then the capability that the agent still holds no longer works, for a syscall or a tool.
-    let handle = start_with_profiles(&state_dir, [("p", cli)]).await.unwrap();
-    let err = call_err(&sock, fs_read).await;
-    assert_eq!(err.code, ErrorCode::SandboxDenied, "{err:?}");
-    let (answer, _) = ask_ok(&sock, agent, "read the token").await;
-    assert!(!answer.contains("subscription-token"), "{answer}");
+    // From then on, none of this works any more.
+    let handle = start_with_profiles(&state_dir, [plain(), ("p", cli())])
+        .await
+        .unwrap();
+    let mut shown = Vec::new();
+    for request in syscalls {
+        let err = call_err(&sock, request.clone()).await;
+        assert_eq!(err.code, ErrorCode::SandboxDenied, "{request:?}: {err:?}");
+        shown.push(err.message);
+    }
+    for call in &tools {
+        let (answer, _) = ask_ok(&sock, agent, call).await;
+        assert!(answer.contains("SandboxDenied"), "{call}: {answer}");
+        shown.push(answer);
+    }
+    assert!(!login.join("planted").exists());
+    // `SemFsIndex` is the operator's, so its refusal is not recorded for the agent.
     let denials = audit_payloads(&sock, agent, "SandboxDenied").await;
-    assert_eq!(denials.len(), 2, "{denials:?}");
+    assert_eq!(denials.len(), shown.len() - 1, "{denials:?}");
     // The model does not learn where the login is.
-    for text in [err.message, answer] {
-        assert!(!text.contains(login.to_str().unwrap()), "{text}");
+    for text in shown {
+        assert!(!text.contains("account"), "{text}");
+        assert!(!text.contains("subscription-token"), "{text}");
+    }
+    for request in [
+        grant(read(&login)),
+        grant(read(&ws)),
+        index(&login),
+        SyscallRequest::DaemonBackup {
+            target_dir: login.join("backup"),
+        },
+    ] {
+        let err = call_err(&sock, request.clone()).await;
+        assert_eq!(err.code, ErrorCode::SandboxDenied, "{request:?}: {err:?}");
+    }
+    assert!(!login.join("backup").exists());
+    call_ok(&sock, grant(read(&docs))).await;
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    // The index has forgotten what it once read there, also when the profile goes away again.
+    let handle = start_with_profiles(&state_dir, [plain()]).await.unwrap();
+    let query = SyscallRequest::SemFsQuery {
+        agent_id: agent,
+        query: "subscription".into(),
+        top_k: None,
+    };
+    match call_ok(&sock, query).await {
+        ResponsePayload::SemFsQueryResult { hits } => {
+            let paths: Vec<_> = hits.iter().map(|h| Path::new(&h.path)).collect();
+            assert_eq!(paths, [docs.join("note")]);
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+/// The daemon runs `bwrap` and the vendor CLIs outside the agents' sandbox. An agent that could
+/// replace one of these programs would get out of its own.
+#[tokio::test]
+async fn v5_audit_agents_cannot_replace_the_programs_of_the_daemon() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let login = mk_dir_0700(&tmp.path().join("login"));
+    let ws = mk_dir_0700(&tmp.path().join("ws"));
+    let tools = mk_dir_0700(&tmp.path().join("tools"));
+    let bin = mk_dir_0700(&tools.join("bin"));
+    let links = mk_dir_0700(&tools.join("links"));
+    write_mock_claude(&bin.join("claude.py"), "reply('the real program')");
+    symlink("../bin/claude.py", links.join("claude")).unwrap();
+    let cli = |program: &Path| cli_profile(claude_cli(program, &login), "m");
+    let plain = || {
+        let provider = ProviderConfig::Deterministic;
+        let spec = cli(&links.join("claude"));
+        (
+            "plain",
+            ProviderProfileSpec {
+                provider,
+                default_model: "plain".into(),
+                ..spec
+            },
+        )
+    };
+    let write = |root: &Path| CapabilityScope::FsWrite { root: root.into() };
+    let exec = |dir: &Path, writable: bool| {
+        let (rw_binds, ro_binds) = match writable {
+            true => (vec![dir.into()], vec![]),
+            false => (vec![], vec![dir.into()]),
+        };
+        CapabilityScope::Exec {
+            allowed_bins: vec!["/usr/bin/true".into()],
+            workdir: dir.into(),
+            ro_binds,
+            rw_binds,
+        }
+    };
+
+    let handle = start_with_profiles(&state_dir, [plain()]).await.unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let mut agents = Vec::new();
+    for dir in [&bin, &links, &ws] {
+        let scopes = vec![write(dir), exec(dir, true)];
+        let (agent, caps) = spawn_on(&sock, None, &["plain", "m"], scopes).await;
+        agents.push((dir, agent, caps));
+    }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    // The profile names the link, and replacing that is as good as replacing the program.
+    let profiles = [plain(), ("p", cli(&links.join("claude")))];
+    let handle = start_with_profiles(&state_dir, profiles).await.unwrap();
+    for (dir, agent, caps) in &agents {
+        let requests = [
+            SyscallRequest::FsWrite {
+                agent_id: *agent,
+                cap_id: caps[1].cap_id,
+                rel_path: "planted".into(),
+                content_utf8: "x".into(),
+            },
+            SyscallRequest::Exec {
+                agent_id: *agent,
+                cap_id: caps[2].cap_id,
+                bin: "/usr/bin/true".into(),
+                args: vec![],
+                timeout_ms: None,
+            },
+        ];
+        let calls = [
+            r#"[[tool:fs_write:{"rel_path": "planted", "content_utf8": "x"}]]"#,
+            r#"[[tool:exec:{"bin": "/usr/bin/true"}]]"#,
+        ];
+        for (request, call) in requests.into_iter().zip(calls) {
+            let (answer, _) = ask_ok(&sock, *agent, call).await;
+            if *dir == &ws {
+                call_ok(&sock, request).await;
+                assert!(!answer.contains("error"), "{answer}");
+                continue;
+            }
+            let err = call_err(&sock, request.clone()).await;
+            assert_eq!(err.code, ErrorCode::SandboxDenied, "{request:?}: {err:?}");
+            assert!(answer.contains("SandboxDenied"), "{dir:?}: {answer}");
+        }
+        let denials = audit_payloads(&sock, *agent, "SandboxDenied").await;
+        assert_eq!(denials.len(), if *dir == &ws { 0 } else { 4 });
+    }
+    let (_, agent, _) = agents[2];
+    let grant = |scope| SyscallRequest::CapGrant {
+        agent_id: agent,
+        scope,
+        ttl_secs: Some(60),
+        require_approval: false,
+        max_calls_per_minute: None,
+    };
+    for scope in [
+        write(&tools),
+        write(&links),
+        exec(&tools, true),
+        exec(&bin, true),
+    ] {
+        let err = call_err(&sock, grant(scope.clone())).await;
+        assert_eq!(err.code, ErrorCode::SandboxDenied, "{scope:?}: {err:?}");
+    }
+    // Reading them is no different from reading `/usr/bin`.
+    let read = CapabilityScope::FsRead { root: bin.clone() };
+    for scope in [read, exec(&tools, false)] {
+        call_ok(&sock, grant(scope)).await;
+    }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    // A vendor CLI can write to its login directory, so no program may be there either.
+    write_mock_claude(&login.join("claude.py"), "reply('ok')");
+    symlink("/usr/bin/bwrap", login.join("bwrap")).unwrap();
+    let bwrap = PathBuf::from("/usr/bin/bwrap");
+    for (program, bwrap_bin) in [
+        (login.join("claude.py"), bwrap),
+        (links.join("claude"), login.join("bwrap")),
+    ] {
+        let started = start_daemon(DaemonConfig {
+            state_dir: state_dir.clone(),
+            socket_path: sock.clone(),
+            provider_registry: Some(ProviderRegistryConfig {
+                default_provider: "p".into(),
+                profiles: [("p".into(), cli(&program))].into(),
+            }),
+            bwrap_bin,
+            ..DaemonConfig::default()
+        })
+        .await;
+        match started {
+            Err(DaemonError::InvalidConfig(reason)) => {
+                assert!(reason.contains("login directory"), "{reason}");
+                assert!(!reason.contains(login.to_str().unwrap()), "{reason}");
+            }
+            Err(other) => panic!("unexpected error: {other}"),
+            Ok(_) => panic!("started with {program:?}"),
+        }
+    }
+}
+
+/// The config file decides which programs run outside the agents' sandbox. What it says about CLI
+/// profiles is heeded even when `--provider` overrides them.
+#[tokio::test]
+async fn v5_audit_config_file_and_overridden_profiles_are_protected() {
+    let tmp = short_tempdir();
+    let dir = |name: &str| mk_dir_0700(&tmp.path().join(name));
+    let (state_dir, config_dir, login, bin, ws) =
+        (dir("st"), dir("cfg"), dir("login"), dir("bin"), dir("ws"));
+    write_mock_claude(&bin.join("claude.py"), "reply('ok')");
+    let config = config_dir.join("daemon.json");
+    let profile = |auth_home: &Path| {
+        let binary = bin.join("claude.py");
+        let cli = json!({ "preset": "claude", "binary": binary, "auth_home": auth_home });
+        json!({ "kind": "cli", "default_model": "m", "cli": cli })
+    };
+    // Every path starts with the empty one, so that must not count as a login directory.
+    let profiles = json!({ "p": profile(&login), "invalid": profile(Path::new("")) });
+    let content = json!({ "state_dir": state_dir, "providers": profiles });
+    fs::write(&config, content.to_string()).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let sock = state_dir.join("aetherd.sock");
+    let mut daemon = Command::new(env!("CARGO_BIN_EXE_aetherd"))
+        .arg("--config")
+        .arg(&config)
+        .args(["--provider", "deterministic"])
+        .env_remove("AETHER_LLM_BASE_URL")
+        .env_remove("AETHER_SOCKET")
+        .env_remove("AETHER_STATE_DIR")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&sock).await.is_err() {
+        assert!(Instant::now() < deadline, "aetherd did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
     }
 
-    // Nor does a new one.
-    for root in [&login, &ws] {
+    let read = |root: &Path| CapabilityScope::FsRead { root: root.into() };
+    let write = |root: &Path| CapabilityScope::FsWrite { root: root.into() };
+    let (agent, _) = spawn_on(&sock, None, &["deterministic"], vec![write(&ws)]).await;
+    let mut granted = Vec::new();
+    for scope in [read(&login), write(&bin), write(&config_dir)] {
         let grant = SyscallRequest::CapGrant {
             agent_id: agent,
-            scope: read(root),
+            scope: scope.clone(),
             ttl_secs: Some(60),
             require_approval: false,
             max_calls_per_minute: None,
         };
-        let err = call_err(&sock, grant).await;
-        assert_eq!(err.code, ErrorCode::SandboxDenied, "{err:?}");
+        match send_syscall(&sock, grant).await {
+            SyscallResponse::Err(err) => {
+                assert_eq!(err.code, ErrorCode::SandboxDenied, "{scope:?}: {err:?}");
+            }
+            SyscallResponse::Ok(_) => granted.push(scope),
+        }
     }
-    let other = mk_dir_0700(&tmp.path().join("other"));
-    spawn_on(&sock, None, &["m"], vec![read(&other)]).await;
-
-    handle.shutdown();
-    handle.wait().await.unwrap();
+    call_ok(&sock, SyscallRequest::DaemonShutdown).await;
+    assert!(daemon.wait().unwrap().success());
+    assert!(granted.is_empty(), "{granted:?}");
 }
 
 /// `agy` saves every conversation in its login directory, and all agents on a profile share that.

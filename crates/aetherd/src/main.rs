@@ -433,6 +433,13 @@ async fn main() {
             .or(defaults.cpu_quota_percent),
     };
 
+    let file_cli_profiles = file_cfg
+        .providers
+        .iter()
+        .flatten()
+        .filter_map(|(name, profile)| Some((name.clone(), profile.cli.clone()?)))
+        .collect();
+
     let config = DaemonConfig {
         state_dir,
         socket_path,
@@ -454,6 +461,8 @@ async fn main() {
         cgroup_mode,
         resource_limits,
         audit_hmac_key_path: cli.audit_hmac_key.or(file_cfg.audit_hmac_key_path),
+        config_path,
+        file_cli_profiles,
         approval_timeout_ms: 60_000,
         min_trigger_interval_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_INTERVAL_MS,
         min_trigger_cooldown_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_COOLDOWN_MS,

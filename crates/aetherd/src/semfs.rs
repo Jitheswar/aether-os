@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use aether_kernel::{KernelError, ProtectedPaths};
 use aether_proto::{AgentId, PageId, SemFsHit};
 use aether_sandbox::openat2::{open_dir_path_nosymlink, read_confined_file, SEMFS_MAX_FILE_BYTES};
 use aether_sandbox::SandboxError;
@@ -36,8 +37,8 @@ pub struct SemFsIndexStats {
 
 #[derive(Debug, thiserror::Error)]
 pub enum SemFsError {
-    #[error("sandbox denied: {0}")]
-    SandboxDenied(String),
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
     #[error("capability denied: {0}")]
     CapabilityDenied(String),
     #[error("sandbox error: {0}")]
@@ -329,21 +330,13 @@ impl SemFsStore {
     pub fn index_directory(
         &self,
         root: &Path,
-        protected_paths: &[PathBuf],
+        protected_paths: &ProtectedPaths,
         now_ms: i64,
     ) -> Result<SemFsIndexStats, SemFsError> {
         // Validate root directory via openat2 (no symlinks/magiclinks).
         let _root_fd = open_dir_path_nosymlink(root)?;
         let canonical_root = std::fs::canonicalize(root)?;
-        for prot in protected_paths {
-            if canonical_root.starts_with(prot) || prot.starts_with(&canonical_root) {
-                return Err(SemFsError::SandboxDenied(format!(
-                    "SemFsIndex root {} overlaps protected daemon path {}",
-                    canonical_root.display(),
-                    prot.display()
-                )));
-            }
-        }
+        protected_paths.check(&canonical_root)?;
 
         let mut stats = SemFsIndexStats::default();
         let mut seen_paths: HashSet<String> = HashSet::new();
@@ -480,6 +473,16 @@ impl SemFsStore {
         }
 
         // Prune deleted files under canonical_root using exact Path::starts_with in Rust.
+        stats.files_removed = Self::delete_files(&conn, |path| {
+            Path::new(path).starts_with(&canonical_root) && !seen_paths.contains(path)
+        })?;
+
+        enforce_sqlite_sidecar_0600(&self.db_path);
+        Ok(stats)
+    }
+
+    /// Removes the indexed files whose path `obsolete` picks, and returns how many there were.
+    fn delete_files(conn: &Connection, obsolete: impl Fn(&str) -> bool) -> Result<u64, SemFsError> {
         let mut to_remove = Vec::new();
         {
             let mut stmt =
@@ -491,9 +494,7 @@ impl SemFsStore {
             })?;
             for row in rows {
                 let (doc_id, doc_path) = row?;
-                if Path::new(&doc_path).starts_with(&canonical_root)
-                    && !seen_paths.contains(&doc_path)
-                {
+                if obsolete(&doc_path) {
                     to_remove.push(doc_id);
                 }
             }
@@ -513,11 +514,26 @@ impl SemFsStore {
                 let _ = conn.execute_batch("ROLLBACK");
             }
             del_res?;
-            stats.files_removed = to_remove.len() as u64;
         }
+        Ok(to_remove.len() as u64)
+    }
 
-        enforce_sqlite_sidecar_0600(&self.db_path);
-        Ok(stats)
+    /// Forgets the files in `dirs`, and returns how many there were. Nothing of them stays in the
+    /// database: neither their words in the full-text index, which keeps those of a deleted file
+    /// until it is merged, nor their text in free pages.
+    pub fn forget_files_in(&self, dirs: &[PathBuf]) -> Result<u64, SemFsError> {
+        let conn = self.write_conn.lock().map_err(|_| SemFsError::Poisoned)?;
+        conn.execute_batch("PRAGMA secure_delete = ON")?;
+        let removed = Self::delete_files(&conn, |path| {
+            dirs.iter().any(|d| Path::new(path).starts_with(d))
+        })?;
+        if removed > 0 {
+            conn.execute_batch(
+                "INSERT INTO semfs_fts(semfs_fts) VALUES('optimize');
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+        }
+        Ok(removed)
     }
 
     /// Indexes an evicted Zone 1 VCM page under `vcm:<agent_id>/<page_id>`.
@@ -878,35 +894,28 @@ mod tests {
         let store = SemFsStore::open(state.join("semfs.db")).unwrap();
 
         // Protected path rejected.
+        let protected = ProtectedPaths::new(vec![state.clone()], vec![]);
         assert!(matches!(
-            store.index_directory(&state, std::slice::from_ref(&state), 100),
-            Err(SemFsError::SandboxDenied(_))
+            store.index_directory(&state, &protected, 100),
+            Err(SemFsError::Kernel(KernelError::SandboxDenied(_)))
         ));
 
-        let s1 = store
-            .index_directory(&ws, std::slice::from_ref(&state), 100)
-            .unwrap();
+        let s1 = store.index_directory(&ws, &protected, 100).unwrap();
         assert_eq!(s1.files_updated, 2); // good.txt + empty.txt
         assert_eq!(s1.files_removed, 0);
 
         // Index sibling workspace ws2.
-        store
-            .index_directory(&ws2, std::slice::from_ref(&state), 101)
-            .unwrap();
+        store.index_directory(&ws2, &protected, 101).unwrap();
 
         // Re-index ws unchanged: delta skips good.txt and empty.txt.
-        let s2 = store
-            .index_directory(&ws, std::slice::from_ref(&state), 102)
-            .unwrap();
+        let s2 = store.index_directory(&ws, &protected, 102).unwrap();
         assert_eq!(s2.files_updated, 0);
         assert_eq!(s2.files_removed, 0);
 
         // Modify good.txt and delete empty.txt -> updates 1, removes 1, does NOT prune ws2!
         std::fs::write(ws.join("good.txt"), "rust capability kernel updated").unwrap();
         std::fs::remove_file(ws.join("empty.txt")).unwrap();
-        let s3 = store
-            .index_directory(&ws, std::slice::from_ref(&state), 103)
-            .unwrap();
+        let s3 = store.index_directory(&ws, &protected, 103).unwrap();
         assert_eq!(s3.files_updated, 1);
         assert_eq!(s3.files_removed, 1);
 
@@ -921,6 +930,41 @@ mod tests {
             )
             .unwrap();
         assert_eq!(ws2_hits.len(), 1);
+    }
+
+    #[test]
+    fn forgotten_files_leave_nothing_in_the_database() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        let login = ws.join("login");
+        std::fs::create_dir_all(&login).unwrap();
+        std::fs::write(login.join("auth.json"), "refresh tok5f2c81").unwrap();
+        std::fs::write(ws.join("login-notes"), "refresh weekly").unwrap();
+        let db = dir.path().join("semfs.db");
+        let store = SemFsStore::open(&db).unwrap();
+        store
+            .index_directory(&ws, &ProtectedPaths::default(), 100)
+            .unwrap();
+        let in_database = || {
+            [&db, &dir.path().join("semfs.db-wal")]
+                .into_iter()
+                .any(|file| {
+                    let bytes = std::fs::read(file).unwrap_or_default();
+                    String::from_utf8_lossy(&bytes).contains("tok5f2c81")
+                })
+        };
+        assert!(in_database());
+
+        let login = [login];
+        assert_eq!(store.forget_files_in(&login).unwrap(), 1);
+        assert!(!in_database());
+        let ws = [ws];
+        let hits = store
+            .query(AgentId::new(), "refresh", &ws, &ws, 10)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].path.ends_with("login-notes"), "{hits:?}");
+        assert_eq!(store.forget_files_in(&login).unwrap(), 0);
     }
 
     #[test]
@@ -943,7 +987,9 @@ mod tests {
         std::fs::write(public.join("doc.txt"), "public alpha_needle note").unwrap();
 
         let store = SemFsStore::open(dir.path().join("semfs.db")).unwrap();
-        store.index_directory(&ws, &[], 100).unwrap();
+        store
+            .index_directory(&ws, &ProtectedPaths::default(), 100)
+            .unwrap();
 
         let aid = AgentId::new();
         // Missing SemFsQuery prefix fails closed.
