@@ -892,6 +892,7 @@ pub(crate) async fn handle_vcm_compact(
     let combined_cancel = super::protocol::combine_cancel(&cancel_toks);
 
     let req_for_budget = req.clone();
+    let mut failed_run_tokens = 0;
     let inf_start = Instant::now();
     let resp = tokio::select! {
         _ = combined_cancel.0.cancelled() => {
@@ -906,22 +907,17 @@ pub(crate) async fn handle_vcm_compact(
                 // Only an Elephant can be compacted.
                 is_goldfish: false,
             },
-            |fb_model| {
+            |fb_model, failed_runs| {
+                failed_run_tokens =
+                    charge_failed_cli_runs(ctx, actor_uid, agent_id, failed_runs, &req_for_budget);
                 // Operator VcmCompact bypasses HITL approval on fallback but still enforces allowed_models + rate quota.
                 authorize_infer_fallback(ctx, agent_id, fb_model, false, read_now_ms(ctx, actor_uid))
             },
         ) => match r {
             Ok(v) => v,
             Err(re) => {
-                charge_failed_cli_runs(
-                    ctx,
-                    actor_uid,
-                    agent_id,
-                    turn_gen,
-                    re.failed_cli_runs,
-                    &req_for_budget,
-                )
-                .await;
+                let failed_runs = re.failed_cli_runs;
+                charge_failed_cli_runs(ctx, actor_uid, agent_id, failed_runs, &req_for_budget);
                 let pe = map_kernel_err(re.err);
                 audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "VcmCompact", &pe).await;
                 return Err(pe);
@@ -936,7 +932,8 @@ pub(crate) async fn handle_vcm_compact(
         .inference_latency
         .record_ms(inf_start.elapsed().as_millis() as u64);
 
-    let tokens_charged = compute_step_tokens(&routed, &req_for_budget, &resp);
+    let step_tokens = compute_step_tokens(&routed, &req_for_budget, &resp);
+    let tokens_charged = step_tokens.saturating_add(failed_run_tokens);
     let raw_summary = resp.content.unwrap_or_default().trim().to_string();
     let empty_summary = raw_summary.is_empty();
     let summary_content = format!("{wrapper_prefix}{raw_summary}{wrapper_suffix}");
@@ -965,7 +962,7 @@ pub(crate) async fn handle_vcm_compact(
                 .map(|v| v.chars_per_token_milli)
                 .unwrap_or(DEFAULT_CHARS_PER_TOKEN_MILLI);
             (
-                a.token_budget_used.saturating_add(tokens_charged),
+                a.token_budget_used.saturating_add(step_tokens),
                 a.token_budget_total,
                 cpt,
             )
@@ -1005,7 +1002,7 @@ pub(crate) async fn handle_vcm_compact(
             .map_err(map_kernel_err)?;
             {
                 let mut k = lock_kernel(&ctx.kernel)?;
-                let _ = k.charge_tokens(agent_id, tokens_charged, commit_ts);
+                let _ = k.charge_tokens(agent_id, step_tokens, commit_ts);
                 let _ = k.transition_agent(agent_id, AgentState::Ready, commit_ts);
             }
             turn_guard.disarm();
@@ -1049,7 +1046,7 @@ pub(crate) async fn handle_vcm_compact(
 
                     {
                         let mut k = lock_kernel(&ctx.kernel)?;
-                        let _ = k.charge_tokens(agent_id, tokens_charged, commit_ts);
+                        let _ = k.charge_tokens(agent_id, step_tokens, commit_ts);
                         k.commit_compaction(prep.clone()).map_err(map_kernel_err)?;
                         k.transition_agent(agent_id, AgentState::Ready, commit_ts)
                             .map_err(map_kernel_err)?;
@@ -1087,7 +1084,7 @@ pub(crate) async fn handle_vcm_compact(
                     .map_err(map_kernel_err)?;
                     {
                         let mut k = lock_kernel(&ctx.kernel)?;
-                        let _ = k.charge_tokens(agent_id, tokens_charged, commit_ts);
+                        let _ = k.charge_tokens(agent_id, step_tokens, commit_ts);
                         let _ = k.transition_agent(agent_id, AgentState::Ready, commit_ts);
                     }
                     turn_guard.disarm();

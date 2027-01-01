@@ -172,14 +172,6 @@ fn chars_to_tokens(chars: usize) -> u64 {
         .max(1)
 }
 
-/// The tokens to charge for CLI runs that were given `req` and then failed.
-fn failed_cli_run_tokens(failed_cli_runs: u32, req: &InferenceRequest) -> u64 {
-    if failed_cli_runs == 0 {
-        return 0;
-    }
-    u64::from(failed_cli_runs).saturating_mul(chars_to_tokens(measure_prompt_chars(req)))
-}
-
 /// The tokens to charge for an answered inference request.
 ///
 /// A CLI can leave its usage out or report 0, so its agent pays for at least the estimated size of
@@ -190,7 +182,7 @@ pub(crate) fn compute_step_tokens(
     resp: &InferenceResponse,
 ) -> u64 {
     let reported = u64::from(resp.prompt_tokens).saturating_add(u64::from(resp.completion_tokens));
-    let answered = if routed.provider_kind == "cli" {
+    if routed.provider_kind == "cli" {
         let mut chars = measure_prompt_chars(req);
         if let Some(content) = &resp.content {
             chars = chars.saturating_add(content.chars().count());
@@ -203,48 +195,51 @@ pub(crate) fn compute_step_tokens(
         reported.max(chars_to_tokens(chars))
     } else {
         reported
-    };
-    answered.saturating_add(failed_cli_run_tokens(routed.failed_cli_runs, req))
+    }
 }
 
-/// Charges the agent for CLI runs when none of them answered, so that it can't keep spending the
-/// user's subscription for free. Does nothing if the turn has ended in the meantime.
-pub(crate) async fn charge_failed_cli_runs(
+/// Charges the agent for CLI runs that were given `req` and then failed, so that it can't keep
+/// spending the user's subscription for free. Returns how many tokens that were.
+pub(crate) fn charge_failed_cli_runs(
     ctx: &DaemonCtx,
     actor_uid: u32,
     agent_id: AgentId,
-    turn_gen: u64,
     failed_cli_runs: u32,
     req: &InferenceRequest,
-) {
-    let tokens = failed_cli_run_tokens(failed_cli_runs, req);
-    if tokens == 0 {
-        return;
+) -> u64 {
+    if failed_cli_runs == 0 {
+        return 0;
     }
-    let _mut = ctx.mutation_lock.lock().await;
+    let prompt_tokens = chars_to_tokens(measure_prompt_chars(req));
+    let tokens = u64::from(failed_cli_runs).saturating_mul(prompt_tokens);
     let now = read_now_ms(ctx, actor_uid);
-    let charged = lock_kernel(&ctx.kernel).ok().and_then(|k| {
-        let a = k.get_agent(agent_id)?;
-        let in_turn = k.current_turn_gen(agent_id) == Some(turn_gen)
-            && matches!(a.state, AgentState::Inferring | AgentState::WaitingTool);
-        let used = a.token_budget_used.saturating_add(tokens);
-        in_turn.then_some((used.min(a.token_budget_total), a.state))
+    let charged =
+        lock_kernel(&ctx.kernel).is_ok_and(|mut k| k.charge_tokens(agent_id, tokens, now).is_ok());
+    if !charged {
+        return 0;
+    }
+
+    // The charge counts from now on, even if it can't be saved.
+    let (kernel, state) = (ctx.kernel.clone(), ctx.state.clone());
+    let mutation_lock = ctx.mutation_lock.clone();
+    ctx.active_supervisors.spawn(async move {
+        let _mut = mutation_lock.lock().await;
+        let agent = lock_kernel(&kernel).ok().and_then(|k| {
+            k.get_agent(agent_id)
+                .map(|a| (a.token_budget_used, a.state))
+        });
+        let Some((used, agent_state)) = agent else {
+            return;
+        };
+        let saved = tokio::task::spawn_blocking(move || {
+            state.update_agent_budget_and_state(agent_id, used, agent_state, now)
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            tracing::error!(%agent_id, "the charge for a failed CLI run could not be saved");
+        }
     });
-    let Some((used, state)) = charged else {
-        return;
-    };
-    let st = ctx.state.clone();
-    let saved = tokio::task::spawn_blocking(move || {
-        st.update_agent_budget_and_state(agent_id, used, state, now)
-    })
-    .await;
-    // The charge counts from now on even if it could not be saved.
-    if !matches!(saved, Ok(Ok(()))) {
-        tracing::error!(%agent_id, "the charge for a failed CLI run could not be saved");
-    }
-    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
-        let _ = k.charge_tokens(agent_id, tokens, now);
-    }
+    tokens
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -668,21 +663,16 @@ pub(crate) async fn handle_ask_inner(
                     actor_uid,
                     is_goldfish,
                 },
-                |fb_model| {
+                |fb_model, failed_runs| {
+                    turn_tokens_used +=
+                        charge_failed_cli_runs(ctx, actor_uid, agent_id, failed_runs, &req_for_budget);
                     authorize_infer_fallback(ctx, agent_id, fb_model, true, read_now_ms(ctx, actor_uid))
                 },
             ) => match res {
                 Ok(v) => v,
                 Err(re) => {
-                    charge_failed_cli_runs(
-                        ctx,
-                        actor_uid,
-                        agent_id,
-                        turn_gen,
-                        re.failed_cli_runs,
-                        &req_for_budget,
-                    )
-                    .await;
+                    let failed_runs = re.failed_cli_runs;
+                    charge_failed_cli_runs(ctx, actor_uid, agent_id, failed_runs, &req_for_budget);
                     let pe = map_kernel_err(re.err);
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "Ask", &pe).await;
                     return Err(pe);

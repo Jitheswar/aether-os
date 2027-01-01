@@ -110,6 +110,7 @@ Apply before you audit. In the other order, a failed audit write returns early a
 
 - An agent can be paused, killed or rewound at any `.await` in its turn. Before writing its state afterwards, check that `current_turn_gen` hasn't changed, the turn isn't cancelled, and the agent is still `Inferring` or `WaitingTool`. Without that check, a killed agent comes back to life.
 - Every tool call the model makes needs a tool reply in the history, even if the call was cancelled.
+- When a vendor CLI fails and a fallback takes over, `complete_routed` tells your `authorize_fallback` closure how many runs to charge for. Charge them there with `charge_failed_cli_runs`, not after the fallback has answered, because the turn can end before that.
 - A vendor CLI keeps its `auth_home` locked until every process in its sandbox is gone. Whatever has to happen after a run belongs in `CliInferenceProvider::supervise`, which finishes even if the turn is dropped.
 
 ### Security

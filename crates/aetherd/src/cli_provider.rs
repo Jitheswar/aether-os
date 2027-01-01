@@ -332,8 +332,8 @@ struct RunRecord {
     stderr_bytes: usize,
 }
 
-/// The tasks that run vendor CLIs. Shutdown waits for them, so that every CLI is gone, every
-/// `auth_home` is unlocked and every run is audited before the audit log closes.
+/// The tasks that run vendor CLIs and charge for them. Shutdown waits for them, so that every CLI
+/// is gone, every `auth_home` is unlocked and every run is audited before the audit log closes.
 pub struct ActiveSupervisors {
     /// `None` once shutdown has started to wait. No CLI may start after that.
     tasks: Mutex<Option<JoinSet<()>>>,
@@ -352,7 +352,7 @@ impl ActiveSupervisors {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
+    pub(crate) fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
         if let Some(tasks) = self.lock().as_mut() {
             while tasks.try_join_next().is_some() {}
             tasks.spawn(task);
@@ -695,14 +695,16 @@ impl VendorReply {
     }
 }
 
-/// Reads `usage.{input,output}_tokens`. A missing count is 0: the token estimate in
-/// `compute_step_tokens` covers for it.
-fn extract_usage(obj: &Value) -> (u32, u32) {
-    let count = |key: &str| {
-        let n = obj["usage"][key].as_u64().unwrap_or(0);
+/// Reads the sizes of the prompt and the answer from `usage`. `cached` names the counts of cached
+/// prompt tokens that the vendor leaves out of `input_tokens`. A missing count is 0: the token
+/// estimate in `compute_step_tokens` covers for it.
+fn extract_usage(obj: &Value, cached: &[&str]) -> (u32, u32) {
+    let count = |key: &&str| {
+        let n = obj["usage"][*key].as_u64().unwrap_or(0);
         u32::try_from(n).unwrap_or(u32::MAX)
     };
-    (count("input_tokens"), count("output_tokens"))
+    let input = ["input_tokens"].iter().chain(cached).map(count);
+    (input.fold(0, u32::saturating_add), count(&"output_tokens"))
 }
 
 fn parse_json_object(text: &str) -> Option<Value> {
@@ -761,9 +763,10 @@ fn unwrap_claude(text: &str) -> VendorReply {
             &result["api_error_type"],
         ]));
     }
+    let cached = ["cache_creation_input_tokens", "cache_read_input_tokens"];
     VendorReply::from_envelope(
         structured_or_text(&result["structured_output"], &result["result"]),
-        extract_usage(&result),
+        extract_usage(&result, &cached),
     )
 }
 
@@ -783,7 +786,8 @@ fn unwrap_codex(text: &str) -> VendorReply {
             Some("turn.completed") => {
                 // An `error` event can also announce a retry, which then succeeded.
                 error = None;
-                let (input, output) = extract_usage(event);
+                // Its `input_tokens` include the cached ones.
+                let (input, output) = extract_usage(event, &[]);
                 usage = (
                     usage.0.saturating_add(input),
                     usage.1.saturating_add(output),
@@ -817,9 +821,10 @@ fn unwrap_agy(text: &str) -> VendorReply {
     if result["status"] != "SUCCESS" {
         return VendorReply::Error(join_error_fields(&[&result["error"]]));
     }
+    let cached = ["cache_write_tokens", "cache_read_tokens"];
     VendorReply::from_envelope(
         structured_or_text(&result["structured_output"], &result["response"]),
-        extract_usage(result),
+        extract_usage(result, &cached),
     )
 }
 
@@ -828,7 +833,7 @@ fn unwrap_custom(text: &str) -> VendorReply {
     let Some(mut envelope) = parse_json_object(text) else {
         return VendorReply::Malformed;
     };
-    let usage = extract_usage(&envelope);
+    let usage = extract_usage(&envelope, &[]);
     if let Some(obj) = envelope.as_object_mut() {
         obj.remove("usage");
     }
@@ -1646,17 +1651,18 @@ mod tests {
 
     #[test]
     fn reads_the_reply_out_of_each_vendors_output() {
-        let claude = r#"{"stop_reason":"tool_use","usage":{"input_tokens":1234,"cache_read_input_tokens":0,"output_tokens":56},"is_error":false,"subtype":"success","api_error_status":null,"result":"{\"content\":\"hi\",\"tool_calls\":[]}","structured_output":{"content":"hi","tool_calls":[]},"type":"result"}"#;
+        // `claude` and `agy` count the cached part of the prompt separately.
+        let claude = r#"{"stop_reason":"tool_use","usage":{"input_tokens":4,"cache_creation_input_tokens":230,"cache_read_input_tokens":1000,"output_tokens":56},"is_error":false,"subtype":"success","api_error_status":null,"result":"{\"content\":\"hi\",\"tool_calls\":[]}","structured_output":{"content":"hi","tool_calls":[]},"type":"result"}"#;
         let codex = r#"{"type":"thread.started","thread_id":"01a2"}
 {"type":"item.completed","item":{"id":"item_0","type":"error","message":"Model metadata not found.","severity":"warning"}}
 {"type":"turn.started"}
 {"type":"error","message":"Reconnecting... 1/5 (unexpected status 401 Unauthorized)"}
 {"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"content\": \"hi\", \"tool_calls\": []}"}}
-{"type":"turn.completed","usage":{"input_tokens":1234,"cached_input_tokens":0,"output_tokens":56}}
+{"type":"turn.completed","usage":{"input_tokens":1234,"cached_input_tokens":1000,"output_tokens":56}}
 "#;
         let agy = r#"{"event":"init","conversation_id":"9e22","init":{"model":"m","tools":["read_file"]}}
 {"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":1,"output_tokens":1}}}
-{"event":"result","result":{"status":"SUCCESS","response":"{\"content\":\"hi\",\"tool_calls\":[]}\n","structured_output":{"content":"hi","tool_calls":[]},"usage":{"input_tokens":1234,"output_tokens":56,"total_tokens":1290}}}
+{"event":"result","result":{"status":"SUCCESS","response":"{\"content\":\"hi\",\"tool_calls\":[]}\n","structured_output":{"content":"hi","tool_calls":[]},"usage":{"input_tokens":234,"output_tokens":56,"thinking_tokens":40,"cache_read_tokens":1000,"total_tokens":290}}}
 "#;
         let custom =
             r#"{"content":"hi","tool_calls":[],"usage":{"input_tokens":1234,"output_tokens":56}}"#;

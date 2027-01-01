@@ -60,8 +60,6 @@ pub struct RoutedMeta {
     pub provider_kind: &'static str,
     pub model: String,
     pub used_fallback: bool,
-    /// See [`RoutedError::failed_cli_runs`]. Not 0 if a fallback answered after the primary failed.
-    pub failed_cli_runs: u32,
 }
 
 /// Error returned by [`ProviderRegistry::complete_routed`].
@@ -69,7 +67,8 @@ pub struct RoutedMeta {
 pub struct RoutedError {
     pub err: KernelError,
     /// How many vendor CLIs were given the prompt and then failed. The caller charges the agent
-    /// for each, because the vendor may have spent quota on it.
+    /// for each, because the vendor may have spent quota on it. Those that the caller's
+    /// `authorize_fallback` was told about are not among them.
     pub failed_cli_runs: u32,
 }
 
@@ -567,8 +566,10 @@ impl ProviderRegistry {
     /// Routes `req` to the profile claiming `req.model` (or the default profile if unknown).
     ///
     /// On primary outage (`KernelError::InferenceUnavailable` or open circuit breaker), executes
-    /// at most one fallback hop if configured and `authorize_fallback(&fb_model)` returns `Ok`.
-    /// Non-outage errors propagate immediately without fallback.
+    /// at most one fallback hop if configured and `authorize_fallback(&fb_model, failed_cli_runs)`
+    /// returns `Ok`. It has to charge the agent for the failed runs there and then, because the
+    /// turn can end before the fallback answers. Non-outage errors propagate immediately without
+    /// fallback.
     ///
     /// A Goldfish is refused any profile with `unverified_tool_isolation`, on both hops.
     pub async fn complete_routed<F>(
@@ -579,7 +580,7 @@ impl ProviderRegistry {
         authorize_fallback: F,
     ) -> Result<(InferenceResponse, RoutedMeta), RoutedError>
     where
-        F: FnOnce(&str) -> Result<FallbackAuth, KernelError>,
+        F: FnOnce(&str, u32) -> Result<FallbackAuth, KernelError>,
     {
         let primary_name = self
             .model_to_profile
@@ -610,7 +611,6 @@ impl ProviderRegistry {
                             provider_kind: primary.provider.name(),
                             model,
                             used_fallback: false,
-                            failed_cli_runs: 0,
                         },
                     ));
                 }
@@ -626,34 +626,25 @@ impl ProviderRegistry {
             return Err(primary_err);
         };
         let failed_cli_runs = primary_err.failed_cli_runs;
-        let refuse = |err: KernelError| RoutedError {
+        fb.authorize_caller(caller).map_err(|err| RoutedError {
             err,
             failed_cli_runs,
-        };
-        fb.authorize_caller(caller).map_err(refuse)?;
+        })?;
         let fb_model = primary
             .fallback_model
             .clone()
             .unwrap_or_else(|| fb.default_model.clone());
-        let auth = authorize_fallback(&fb_model).map_err(refuse)?;
+        let auth = authorize_fallback(&fb_model, failed_cli_runs)?;
 
         fallback_req.max_tokens = fallback_req.max_tokens.min(auth.max_tokens_per_turn);
-        match fb.dispatch(fallback_req, &fb_model, cancel, caller).await {
-            Ok(resp) => Ok((
-                resp,
-                RoutedMeta {
-                    provider_name: fb.name.clone(),
-                    provider_kind: fb.provider.name(),
-                    model: fb_model,
-                    used_fallback: true,
-                    failed_cli_runs,
-                },
-            )),
-            Err(e) => Err(RoutedError {
-                err: e.err,
-                failed_cli_runs: failed_cli_runs + e.failed_cli_runs,
-            }),
-        }
+        let resp = fb.dispatch(fallback_req, &fb_model, cancel, caller).await?;
+        let meta = RoutedMeta {
+            provider_name: fb.name.clone(),
+            provider_kind: fb.provider.name(),
+            model: fb_model,
+            used_fallback: true,
+        };
+        Ok((resp, meta))
     }
 }
 
@@ -876,9 +867,12 @@ mod tests {
         assert!(!reg.is_default_serving_degraded());
 
         let (resp, meta) = reg
-            .complete_routed(sample_req("deterministic", 64), &cancel, caller(), |_| {
-                panic!("fallback must not be called")
-            })
+            .complete_routed(
+                sample_req("deterministic", 64),
+                &cancel,
+                caller(),
+                |_, _| panic!("fallback must not be called"),
+            )
             .await
             .unwrap();
         assert!(resp.content.is_some());
@@ -916,7 +910,7 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let (r1, m1) = reg
-            .complete_routed(sample_req("smart-2", 100), &cancel, caller(), |_| {
+            .complete_routed(sample_req("smart-2", 100), &cancel, caller(), |_, _| {
                 panic!("no fallback")
             })
             .await
@@ -932,7 +926,7 @@ mod tests {
                 sample_req("totally-unknown", 100),
                 &cancel,
                 caller(),
-                |_| panic!("no fallback"),
+                |_, _| panic!("no fallback"),
             )
             .await
             .unwrap();
@@ -974,12 +968,17 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let (resp, meta) = reg
-            .complete_routed(sample_req("smart-1", 256), &cancel, caller(), |fb_model| {
-                assert_eq!(fb_model, "backup-1");
-                Ok(FallbackAuth {
-                    max_tokens_per_turn: 64,
-                })
-            })
+            .complete_routed(
+                sample_req("smart-1", 256),
+                &cancel,
+                caller(),
+                |fb_model, _| {
+                    assert_eq!(fb_model, "backup-1");
+                    Ok(FallbackAuth {
+                        max_tokens_per_turn: 64,
+                    })
+                },
+            )
             .await
             .unwrap();
         assert_eq!(resp.content.as_deref(), Some("from-backup"));
@@ -992,7 +991,7 @@ mod tests {
 
         // Denial propagates directly without invoking backup again.
         let err = reg
-            .complete_routed(sample_req("smart-1", 256), &cancel, caller(), |_| {
+            .complete_routed(sample_req("smart-1", 256), &cancel, caller(), |_, _| {
                 Err(KernelError::CapabilityDenied("denied".into()))
             })
             .await
@@ -1046,7 +1045,7 @@ mod tests {
         );
         let cancel = CancellationToken::new();
         let err = reg
-            .complete_routed(sample_req("m1", 32), &cancel, caller(), |_| {
+            .complete_routed(sample_req("m1", 32), &cancel, caller(), |_, _| {
                 panic!("must not authorize fallback on InferenceFailed")
             })
             .await
@@ -1090,7 +1089,7 @@ mod tests {
             ],
         );
         let err2 = reg2
-            .complete_routed(sample_req("m1", 32), &cancel, caller(), |fb_model| {
+            .complete_routed(sample_req("m1", 32), &cancel, caller(), |fb_model, _| {
                 assert_eq!(fb_model, "m2");
                 Ok(FallbackAuth {
                     max_tokens_per_turn: 32,
@@ -1134,12 +1133,17 @@ mod tests {
         );
         let cancel = CancellationToken::new();
         let (resp, meta) = reg
-            .complete_routed(sample_req("smart-1", 100), &cancel, caller(), |fb_model| {
-                assert_eq!(fb_model, "backup-1");
-                Ok(FallbackAuth {
-                    max_tokens_per_turn: 80,
-                })
-            })
+            .complete_routed(
+                sample_req("smart-1", 100),
+                &cancel,
+                caller(),
+                |fb_model, _| {
+                    assert_eq!(fb_model, "backup-1");
+                    Ok(FallbackAuth {
+                        max_tokens_per_turn: 80,
+                    })
+                },
+            )
             .await
             .unwrap();
         assert_eq!(resp.content.as_deref(), Some("from-backup"));
@@ -1513,12 +1517,17 @@ mod tests {
 
         let cancel = CancellationToken::new();
         let (_resp, meta) = reg
-            .complete_routed(sample_req("smart-1", 256), &cancel, caller(), |fb_model| {
-                assert_eq!(fb_model, "backup-1");
-                Ok(FallbackAuth {
-                    max_tokens_per_turn: 64,
-                })
-            })
+            .complete_routed(
+                sample_req("smart-1", 256),
+                &cancel,
+                caller(),
+                |fb_model, _| {
+                    assert_eq!(fb_model, "backup-1");
+                    Ok(FallbackAuth {
+                        max_tokens_per_turn: 64,
+                    })
+                },
+            )
             .await
             .unwrap();
         assert!(meta.used_fallback);

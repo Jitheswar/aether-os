@@ -9230,6 +9230,97 @@ else:
     handle.wait().await.unwrap();
 }
 
+/// The vendor was given the prompt, whatever becomes of the turn after that.
+#[tokio::test]
+async fn v5_audit_timed_out_run_is_charged_before_its_fallback_answers() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let mock = tmp.path().join("claude.py");
+    write_mock_claude(
+        &mock,
+        r#"
+only_a = prompt == "SLOW_A" and "--model=m-a" in sys.argv
+if only_a or prompt == "SLOW" or req["mode"] == "text_only":
+    open(login_dir + "/started", "w").close()
+    time.sleep(30)
+reply("ok")
+"#,
+    );
+    let login = |name: &str| mk_dir_0700(&tmp.path().join(name));
+    let (login_a, login_b) = (login("a"), login("b"));
+    let started = login_b.join("started");
+    let profiles = || {
+        let a = CliProviderConfig {
+            timeout_ms: 400,
+            ..claude_cli(&mock, &login_a)
+        };
+        let a = ProviderProfileSpec {
+            fallback_provider: Some("b".into()),
+            ..cli_profile(a, "m-a")
+        };
+        [
+            ("a", a),
+            ("b", cli_profile(claude_cli(&mock, &login_b), "m-b")),
+        ]
+    };
+    let handle = start_with_profiles(&state_dir, profiles()).await.unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let (agent_id, _) = spawn_on(&sock, None, &["m-a", "m-b"], vec![]).await;
+    let used = || async { inspect(&sock, agent_id).await.0.token_budget_used };
+
+    // Only once, if the fallback does answer.
+    let (direct, _) = spawn_on(&sock, None, &["m-b"], vec![]).await;
+    let (_, one_run) = ask_ok(&sock, direct, "SLOW_A").await;
+    let (_, two_runs) = ask_ok(&sock, agent_id, "SLOW_A").await;
+    assert!(one_run < two_runs && two_runs <= 2 * one_run);
+    assert_eq!(used().await, two_runs);
+
+    for _ in 0..3 {
+        ask_ok(&sock, agent_id, &"HELLO ".repeat(100)).await;
+    }
+
+    let compact = SyscallRequest::VcmCompact {
+        agent_id,
+        preserve_recent_pages: Some(2),
+        max_summary_tokens: Some(128),
+        model: None,
+    };
+    for request in [ask(agent_id, "SLOW"), compact] {
+        let before = used().await;
+        let (socket, call) = (sock.clone(), request.clone());
+        let turn = tokio::spawn(async move { send_syscall(&socket, call).await });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !started.exists() {
+            assert!(Instant::now() < deadline, "no fallback: {request:?}");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let charged = used().await;
+        assert!(charged > before, "{request:?}");
+        call_ok(&sock, SyscallRequest::PauseAgent { agent_id }).await;
+        match turn.await.unwrap() {
+            SyscallResponse::Ok(ResponsePayload::AskResult {
+                outcome: AskOutcome::Cancelled,
+                tokens_used,
+                ..
+            }) => assert_eq!(tokens_used, charged - before),
+            SyscallResponse::Err(err) => assert!(err.message.contains("cancelled"), "{err:?}"),
+            other => panic!("{request:?}: {other:?}"),
+        }
+        assert_eq!(used().await, charged);
+        call_ok(&sock, SyscallRequest::ResumeAgent { agent_id }).await;
+        fs::remove_file(&started).unwrap();
+    }
+
+    // A restart doesn't give it back.
+    let before = used().await;
+    handle.shutdown();
+    handle.wait().await.unwrap();
+    let handle = start_with_profiles(&state_dir, profiles()).await.unwrap();
+    assert_eq!(used().await, before);
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
 #[tokio::test]
 async fn v5_cuj31_goldfish_refused_unverified_cli_direct_and_fallback() {
     let tmp = short_tempdir();
