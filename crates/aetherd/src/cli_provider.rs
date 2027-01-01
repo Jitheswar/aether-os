@@ -770,6 +770,15 @@ fn unwrap_claude(text: &str) -> VendorReply {
     )
 }
 
+/// Whether an event of `codex` shows that it used a tool of its own. Its `exec`, which runs a
+/// script, counts even though a script reaches nothing by itself: not every tool that one calls
+/// has an event of its own.
+fn shows_codex_tool(event: &Value) -> bool {
+    let only_text = ["agent_message", "reasoning", "todo_list", "error"];
+    let item = event["item"]["type"].as_str();
+    item.is_some_and(|item| !only_text.contains(&item))
+}
+
 /// `codex exec --json` prints one event per line, and the last agent message is the reply.
 fn unwrap_codex(text: &str) -> VendorReply {
     let Some(events) = parse_json_lines(text) else {
@@ -804,6 +813,11 @@ fn unwrap_codex(text: &str) -> VendorReply {
     }
     match error {
         Some(error) => VendorReply::Error(error),
+        None if events.iter().any(shows_codex_tool) => {
+            // Without its name, because nothing that a CLI printed may leave this file.
+            tracing::warn!("codex used a tool of its own, so its answer was dropped");
+            VendorReply::Malformed
+        }
         None => VendorReply::from_envelope(message.and_then(parse_json_object), usage),
     }
 }
@@ -959,8 +973,10 @@ const CLAUDE_ARGS: &[&str] = &[
     "json",
 ];
 
-/// Arguments that make `codex` answer once without the user's settings. It has no switch for
-/// its built-in tools, so its own read-only sandbox and ours have to contain them.
+/// Arguments that make `codex` answer once without the user's settings, and with its own tools
+/// switched off as far as possible. It doesn't start if it doesn't know one of the switches. The
+/// tools that are left can't show a file to the model, and its read-only sandbox refuses changes.
+/// A later version can bring new ones: see `shows_codex_tool`.
 const CODEX_ARGS: &[&str] = &[
     "exec",
     "-c",
@@ -974,6 +990,25 @@ const CODEX_ARGS: &[&str] = &[
     "--web-search",
     "disabled",
     "--no-subagents",
+    // They read files, and the login is one.
+    "--disable",
+    "shell_tool",
+    "--disable",
+    "view_image",
+    // They bring in what the user connected to their ChatGPT account, such as their mail.
+    "--disable",
+    "apps",
+    "--disable",
+    "plugins",
+    // It lets OpenAI switch on other features.
+    "--disable",
+    "statsig_gates",
+    "--disable",
+    "image_generation",
+    "--disable",
+    "goals",
+    "--disable",
+    "sleep_tool",
     "--json",
 ];
 
@@ -1667,6 +1702,10 @@ mod tests {
 "#;
         let custom =
             r#"{"content":"hi","tool_calls":[],"usage":{"input_tokens":1234,"output_tokens":56}}"#;
+        let codex_after = |item: &str| {
+            let event = json!({ "type": "item.started", "item": { "id": "item_0", "type": item } });
+            format!("{event}\n{codex}")
+        };
         let outputs = [
             (CliPreset::Claude, claude.to_string()),
             // Without a checked object, text that is exactly one JSON object will do.
@@ -1678,6 +1717,7 @@ mod tests {
                 ),
             ),
             (CliPreset::Codex, codex.to_string()),
+            (CliPreset::Codex, codex_after("reasoning")),
             (CliPreset::Agy, agy.to_string()),
             (CliPreset::Custom, custom.to_string()),
         ];
@@ -1706,6 +1746,10 @@ mod tests {
             ),
             (CliPreset::Codex, "{\"type\":\"turn.completed\"}"),
             (CliPreset::Codex, "not json"),
+            // It used a tool of its own, which no capability covers.
+            (CliPreset::Codex, &codex_after("command_execution")),
+            (CliPreset::Codex, &codex_after("mcp_tool_call")),
+            (CliPreset::Codex, &codex_after("tool_call")),
             (CliPreset::Agy, "{\"event\":\"init\"}"),
             (
                 CliPreset::Agy,
@@ -1805,6 +1849,17 @@ mod tests {
                 CliPreset::Codex,
                 1,
                 codex("You've hit your usage limit."),
+                QuotaLimited,
+            ),
+            // Even if it used a tool of its own before that.
+            (
+                CliPreset::Codex,
+                1,
+                format!(
+                    "{}\n{}",
+                    json!({ "type": "item.started", "item": { "type": "tool_call" } }),
+                    codex("You've hit your usage limit.")
+                ),
                 QuotaLimited,
             ),
             (
@@ -2128,6 +2183,11 @@ mod tests {
             ["-m", "some-model", "-"]
         );
         assert!(codex.args.contains(&CODEX_SCHEMA_PATH.to_string()));
+        // Without these, the model gets a shell and the apps of the user's ChatGPT account.
+        for feature in ["shell_tool", "apps", "plugins", "statsig_gates"] {
+            let is_off = |pair: &[String]| pair == ["--disable", feature];
+            assert!(codex.args.windows(2).any(is_off), "{feature}");
+        }
         assert_eq!(
             codex.files,
             [(CODEX_SCHEMA_PATH.into(), CLI_TEXT_ONLY_SCHEMA_JSON.into())]

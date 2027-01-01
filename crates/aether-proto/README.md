@@ -35,7 +35,7 @@ Frames use a 4-byte big-endian `u32` payload length prefix followed by UTF-8 JSO
 
 ## Key v5.0 Additions
 
-- **`ProviderProfileInfo`**: `unverified_tool_isolation` marks a vendor CLI profile whose built-in tools can't be switched off, and `last_error_class` names the last way its CLI failed. Paths of the binary and the login directory are never part of it.
+- **`ProviderProfileInfo`**: `unverified_tool_isolation` marks a vendor CLI profile whose built-in tools can't all be switched off, and `last_error_class` names the last way its CLI failed. Paths of the binary and the login directory are never part of it.
 - **MetricsSnapshot (46 fields -> 50 Prometheus series)**: 44 scalar `u64` fields + 2 `LatencyStats` structs (`inference_latency`, `exec_latency`, each expanding to `_count`, `_sum_ms`, `_max_ms`). v5.0 adds 4 counters.
 - No new syscall, response, scope or error code.
 
