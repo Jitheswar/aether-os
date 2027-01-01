@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 
 /// Safe-Rust wrapper for write-only secrets whose `Debug` output is redacted
 /// and whose buffer is cleared on drop (no `Display` implementation).
@@ -574,6 +574,10 @@ pub struct ProviderProfileInfo {
     pub circuit_open: bool,
     pub fallback_provider: Option<String>,
     pub fallback_model: Option<String>,
+    #[serde(default)]
+    pub unverified_tool_isolation: bool,
+    #[serde(default)]
+    pub last_error_class: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +694,14 @@ pub struct MetricsSnapshot {
     pub budget_topups_total: u64,
     #[serde(default)]
     pub agents_pruned_total: u64,
+    #[serde(default)]
+    pub cli_spawns_total: u64,
+    #[serde(default)]
+    pub cli_failures_total: u64,
+    #[serde(default)]
+    pub cli_output_truncations_total: u64,
+    #[serde(default)]
+    pub cli_auth_lock_wait_ms_total: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -920,14 +932,15 @@ mod tests {
 
     #[test]
     fn roundtrip_v1_structs_and_legacy_defaults() {
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
         assert!(is_supported_protocol_version(1));
         assert!(is_supported_protocol_version(2));
         assert!(is_supported_protocol_version(3));
         assert!(is_supported_protocol_version(4));
         assert!(is_supported_protocol_version(5));
+        assert!(is_supported_protocol_version(6));
         assert!(!is_supported_protocol_version(0));
-        assert!(!is_supported_protocol_version(6));
+        assert!(!is_supported_protocol_version(7));
 
         // Legacy v1.0 Net scope without `allowed_methods` defaults to [Get, Head].
         let legacy_net = r#"{
@@ -1054,6 +1067,10 @@ mod tests {
         assert_eq!(lm.provider_fallbacks_total, 0);
         assert_eq!(lm.budget_topups_total, 0);
         assert_eq!(lm.agents_pruned_total, 0);
+        assert_eq!(lm.cli_spawns_total, 0);
+        assert_eq!(lm.cli_failures_total, 0);
+        assert_eq!(lm.cli_output_truncations_total, 0);
+        assert_eq!(lm.cli_auth_lock_wait_ms_total, 0);
 
         let metrics = MetricsSnapshot {
             uptime_ms: 500,
@@ -1102,6 +1119,10 @@ mod tests {
             provider_fallbacks_total: 5,
             budget_topups_total: 6,
             agents_pruned_total: 7,
+            cli_spawns_total: 8,
+            cli_failures_total: 9,
+            cli_output_truncations_total: 10,
+            cli_auth_lock_wait_ms_total: 11,
         };
         assert_eq!(
             metrics,
@@ -1414,15 +1435,32 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&meta).unwrap()).unwrap()
         );
 
+        // Legacy v5 ProviderProfileInfo omitting v6 fields defaults cleanly.
+        let legacy_prof = serde_json::json!({
+            "name": "legacy-openai",
+            "kind": "openai",
+            "default_model": "smart-1",
+            "models": ["smart-1"],
+            "is_default": true,
+            "circuit_open": false,
+            "fallback_provider": null,
+            "fallback_model": null
+        });
+        let legacy_prof: ProviderProfileInfo = serde_json::from_value(legacy_prof).unwrap();
+        assert!(!legacy_prof.unverified_tool_isolation);
+        assert_eq!(legacy_prof.last_error_class, None);
+
         let prof = ProviderProfileInfo {
             name: "primary".into(),
-            kind: "openai".into(),
+            kind: "cli".into(),
             default_model: "smart-1".into(),
             models: vec!["smart-1".into()],
             is_default: true,
             circuit_open: false,
             fallback_provider: Some("backup".into()),
             fallback_model: Some("fast-1".into()),
+            unverified_tool_isolation: true,
+            last_error_class: Some("quota_limited".into()),
         };
         assert_eq!(
             prof,

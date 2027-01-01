@@ -14,16 +14,26 @@ pub(crate) struct CircuitBreaker {
     state: Mutex<BreakerState>,
     failure_threshold: u32,
     cooldown: Duration,
+    label: &'static str,
 }
 
 impl CircuitBreaker {
     pub(crate) fn new(failure_threshold: u32, cooldown: Duration) -> Self {
+        Self::with_label(failure_threshold, cooldown, "OpenAI")
+    }
+
+    pub(crate) fn with_label(
+        failure_threshold: u32,
+        cooldown: Duration,
+        label: &'static str,
+    ) -> Self {
         Self {
             state: Mutex::new(BreakerState::Closed {
                 consecutive_failures: 0,
             }),
             failure_threshold: failure_threshold.max(1),
             cooldown,
+            label,
         }
     }
 
@@ -57,16 +67,18 @@ impl CircuitBreaker {
                         resolved: false,
                     }))
                 } else {
-                    Err(KernelError::InferenceUnavailable(
-                        "OpenAI circuit breaker is open".to_string(),
-                    ))
+                    Err(KernelError::InferenceUnavailable(format!(
+                        "{} circuit breaker is open",
+                        self.label
+                    )))
                 }
             }
             BreakerState::HalfOpen { probe_in_flight } => {
                 if *probe_in_flight {
-                    Err(KernelError::InferenceUnavailable(
-                        "OpenAI circuit breaker half-open probe already in flight".to_string(),
-                    ))
+                    Err(KernelError::InferenceUnavailable(format!(
+                        "{} circuit breaker half-open probe already in flight",
+                        self.label
+                    )))
                 } else {
                     *st = BreakerState::HalfOpen {
                         probe_in_flight: true,
@@ -114,6 +126,16 @@ impl CircuitBreaker {
         }
     }
 
+    /// Immediately transitions the breaker to `Open` regardless of `failure_threshold`
+    /// (used for `CliFailureClass::AuthExpired` to avoid repeated dead-auth spawns).
+    pub(crate) fn trip_immediately(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            *st = BreakerState::Open {
+                opened_at: Instant::now(),
+            };
+        }
+    }
+
     fn reset_aborted_probe(&self) {
         if let Ok(mut st) = self.state.lock() {
             if matches!(*st, BreakerState::HalfOpen { .. }) {
@@ -140,6 +162,11 @@ impl ProbeGuard {
     pub(crate) fn fail(mut self) {
         self.resolved = true;
         self.breaker.record_upstream_failure();
+    }
+
+    pub(crate) fn fail_immediately(mut self) {
+        self.resolved = true;
+        self.breaker.trip_immediately();
     }
 
     pub(crate) fn neutral(mut self) {

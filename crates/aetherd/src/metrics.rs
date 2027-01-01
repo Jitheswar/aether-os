@@ -58,6 +58,10 @@ pub struct Metrics {
     pub provider_fallbacks_total: AtomicU64,
     pub budget_topups_total: AtomicU64,
     pub agents_pruned_total: AtomicU64,
+    pub cli_spawns_total: AtomicU64,
+    pub cli_failures_total: AtomicU64,
+    pub cli_output_truncations_total: AtomicU64,
+    pub cli_auth_lock_wait_ms_total: AtomicU64,
     pub inference_retries_total: Arc<AtomicU64>,
     pub inference_latency: LatencyRecorder,
     pub exec_latency: LatencyRecorder,
@@ -101,6 +105,10 @@ impl Metrics {
             provider_fallbacks_total: AtomicU64::new(0),
             budget_topups_total: AtomicU64::new(0),
             agents_pruned_total: AtomicU64::new(0),
+            cli_spawns_total: AtomicU64::new(0),
+            cli_failures_total: AtomicU64::new(0),
+            cli_output_truncations_total: AtomicU64::new(0),
+            cli_auth_lock_wait_ms_total: AtomicU64::new(0),
             inference_retries_total: Arc::new(AtomicU64::new(0)),
             inference_latency: LatencyRecorder::default(),
             exec_latency: LatencyRecorder::default(),
@@ -164,6 +172,10 @@ impl Metrics {
             provider_fallbacks_total: self.provider_fallbacks_total.load(Ordering::Relaxed),
             budget_topups_total: self.budget_topups_total.load(Ordering::Relaxed),
             agents_pruned_total: self.agents_pruned_total.load(Ordering::Relaxed),
+            cli_spawns_total: self.cli_spawns_total.load(Ordering::Relaxed),
+            cli_failures_total: self.cli_failures_total.load(Ordering::Relaxed),
+            cli_output_truncations_total: self.cli_output_truncations_total.load(Ordering::Relaxed),
+            cli_auth_lock_wait_ms_total: self.cli_auth_lock_wait_ms_total.load(Ordering::Relaxed),
         }
     }
 }
@@ -207,6 +219,12 @@ mod tests {
         m.provider_fallbacks_total.fetch_add(4, Ordering::Relaxed);
         m.budget_topups_total.fetch_add(5, Ordering::Relaxed);
         m.agents_pruned_total.fetch_add(6, Ordering::Relaxed);
+        m.cli_spawns_total.fetch_add(7, Ordering::Relaxed);
+        m.cli_failures_total.fetch_add(8, Ordering::Relaxed);
+        m.cli_output_truncations_total
+            .fetch_add(9, Ordering::Relaxed);
+        m.cli_auth_lock_wait_ms_total
+            .fetch_add(10, Ordering::Relaxed);
         let p = Path::new("/nonexistent/x.db");
         let snap = m.snapshot(Instant::now(), 0, 0, 0, 0, 0, 0, p, p, p);
         assert_eq!(snap.secrets_stored, 3);
@@ -216,6 +234,10 @@ mod tests {
         assert_eq!(snap.provider_fallbacks_total, 4);
         assert_eq!(snap.budget_topups_total, 5);
         assert_eq!(snap.agents_pruned_total, 6);
+        assert_eq!(snap.cli_spawns_total, 7);
+        assert_eq!(snap.cli_failures_total, 8);
+        assert_eq!(snap.cli_output_truncations_total, 9);
+        assert_eq!(snap.cli_auth_lock_wait_ms_total, 10);
     }
 
     #[test]

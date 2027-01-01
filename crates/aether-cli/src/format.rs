@@ -155,6 +155,18 @@ pub fn format_metrics_prometheus(m: &MetricsSnapshot) -> String {
         ),
         ("budget_topups_total", "counter", m.budget_topups_total),
         ("agents_pruned_total", "counter", m.agents_pruned_total),
+        ("cli_spawns_total", "counter", m.cli_spawns_total),
+        ("cli_failures_total", "counter", m.cli_failures_total),
+        (
+            "cli_output_truncations_total",
+            "counter",
+            m.cli_output_truncations_total,
+        ),
+        (
+            "cli_auth_lock_wait_ms_total",
+            "counter",
+            m.cli_auth_lock_wait_ms_total,
+        ),
     ];
 
     let mut lines = Vec::with_capacity(entries.len() * 2);
@@ -523,7 +535,7 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             out
         }
         ResponsePayload::Metrics(m) => format!(
-            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nSWARMS_ACTIVE: {}\nSWARM_POSTS_TOTAL: {}\nPARALLEL_DELEGATIONS_TOTAL: {}\nTURN_QUEUE_DEPTH: {}\nCHECKPOINTS_TOTAL: {}\nVCM_COMPACTIONS_TOTAL: {}\nAPPROVALS_PENDING: {} | APPROVED: {} | DENIED: {} | EXPIRED: {}\nTRIGGERS_ACTIVE: {} | FIRES: {} | SKIPS: {} | AUTO_PAUSES: {}\nSECRETS_STORED: {} | INJECTIONS: {} | DENIALS: {}\nRATE_LIMIT_DENIALS_TOTAL: {}\nPROVIDER_FALLBACKS_TOTAL: {}\nBUDGET_TOPUPS_TOTAL: {}\nAGENTS_PRUNED_TOTAL: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
+            "UPTIME_MS: {}\nAGENTS: {} (active: {})\nSYSCALLS_TOTAL: {} (errors: {})\nACTIVE_CONNECTIONS: {}\nACTIVE_TURNS: {}\nTURNS_COMPLETED: {} | PREEMPTED: {} | CANCELLED: {}\nTOOLS_EXECUTED: {}\nSANDBOX_DENIALS: {}\nNET_REQUESTS_TOTAL: {} (denials: {})\nDELEGATIONS_TOTAL: {}\nSWARMS_ACTIVE: {}\nSWARM_POSTS_TOTAL: {}\nPARALLEL_DELEGATIONS_TOTAL: {}\nTURN_QUEUE_DEPTH: {}\nCHECKPOINTS_TOTAL: {}\nVCM_COMPACTIONS_TOTAL: {}\nAPPROVALS_PENDING: {} | APPROVED: {} | DENIED: {} | EXPIRED: {}\nTRIGGERS_ACTIVE: {} | FIRES: {} | SKIPS: {} | AUTO_PAUSES: {}\nSECRETS_STORED: {} | INJECTIONS: {} | DENIALS: {}\nRATE_LIMIT_DENIALS_TOTAL: {}\nPROVIDER_FALLBACKS_TOTAL: {}\nBUDGET_TOPUPS_TOTAL: {}\nAGENTS_PRUNED_TOTAL: {}\nCLI_SPAWNS_TOTAL: {} | FAILURES: {} | OUTPUT_TRUNCATIONS: {} | AUTH_LOCK_WAIT_MS: {}\nINFERENCE_RETRIES_TOTAL: {}\nINFERENCE_LATENCY: count={} sum_ms={} max_ms={}\nEXEC_LATENCY: count={} sum_ms={} max_ms={}\nSTATE_DB_BYTES: {}\nAUDIT_DB_BYTES: {}\nSEMFS_DB_BYTES: {}",
             m.uptime_ms,
             m.agent_count,
             m.active_agent_count,
@@ -560,6 +572,10 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             m.provider_fallbacks_total,
             m.budget_topups_total,
             m.agents_pruned_total,
+            m.cli_spawns_total,
+            m.cli_failures_total,
+            m.cli_output_truncations_total,
+            m.cli_auth_lock_wait_ms_total,
             m.inference_retries_total,
             m.inference_latency.count,
             m.inference_latency.sum_ms,
@@ -927,6 +943,8 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
                         p.is_default.to_string(),
                         p.circuit_open.to_string(),
                         fallback,
+                        p.unverified_tool_isolation.to_string(),
+                        p.last_error_class.as_deref().unwrap_or("-").to_string(),
                     ]
                 })
                 .collect::<Vec<_>>();
@@ -939,6 +957,8 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
                     "DEFAULT",
                     "CIRCUIT_OPEN",
                     "FALLBACK",
+                    "UNVERIFIED",
+                    "LAST_ERR",
                 ],
                 &rows,
             )
@@ -1483,6 +1503,10 @@ mod tests {
             provider_fallbacks_total: 4,
             budget_topups_total: 6,
             agents_pruned_total: 7,
+            cli_spawns_total: 12,
+            cli_failures_total: 2,
+            cli_output_truncations_total: 1,
+            cli_auth_lock_wait_ms_total: 350,
         }
     }
 
@@ -1886,6 +1910,10 @@ mod tests {
             ("provider_fallbacks_total", "counter", 4),
             ("budget_topups_total", "counter", 6),
             ("agents_pruned_total", "counter", 7),
+            ("cli_spawns_total", "counter", 12),
+            ("cli_failures_total", "counter", 2),
+            ("cli_output_truncations_total", "counter", 1),
+            ("cli_auth_lock_wait_ms_total", "counter", 350),
         ] {
             let expected = format!("# TYPE aether_{name} {kind}\naether_{name} {val}");
             assert!(
@@ -1893,7 +1921,7 @@ mod tests {
                 "missing prometheus line: {expected}"
             );
         }
-        assert_eq!(prom.lines().count(), 46 * 2);
+        assert_eq!(prom.lines().count(), 50 * 2);
         assert!(m_out.contains("CHECKPOINTS_TOTAL: 6"));
         assert!(m_out.contains("VCM_COMPACTIONS_TOTAL: 2"));
         assert!(m_out.contains("APPROVALS_PENDING: 1 | APPROVED: 9 | DENIED: 3 | EXPIRED: 1"));
@@ -1903,6 +1931,9 @@ mod tests {
         assert!(m_out.contains("PROVIDER_FALLBACKS_TOTAL: 4"));
         assert!(m_out.contains("BUDGET_TOPUPS_TOTAL: 6"));
         assert!(m_out.contains("AGENTS_PRUNED_TOTAL: 7"));
+        assert!(m_out.contains(
+            "CLI_SPAWNS_TOTAL: 12 | FAILURES: 2 | OUTPUT_TRUNCATIONS: 1 | AUTH_LOCK_WAIT_MS: 350"
+        ));
 
         let backup = ResponsePayload::BackupCompleted(BackupManifest {
             aether_version: "1.0.0".into(),
@@ -2201,6 +2232,8 @@ mod tests {
                 circuit_open: false,
                 fallback_provider: None,
                 fallback_model: None,
+                unverified_tool_isolation: false,
+                last_error_class: None,
             },
             ProviderProfileInfo {
                 name: "primary".into(),
@@ -2211,6 +2244,8 @@ mod tests {
                 circuit_open: true,
                 fallback_provider: Some("fast".into()),
                 fallback_model: Some("fast-1".into()),
+                unverified_tool_isolation: true,
+                last_error_class: Some("quota_limited".into()),
             },
         ]);
         let p_out = format_response(&providers, false);
@@ -2222,11 +2257,15 @@ mod tests {
             "DEFAULT",
             "CIRCUIT_OPEN",
             "FALLBACK",
+            "UNVERIFIED",
+            "LAST_ERR",
         ] {
             assert!(p_out.lines().next().unwrap().contains(col));
         }
         assert!(p_out.contains("fast:fast-1"));
         assert!(p_out.contains("smart-1,smart-2"));
+        assert!(p_out.contains("quota_limited"));
+        assert!(p_out.contains("true"));
         assert_eq!(
             serde_json::from_str::<ResponsePayload>(&format_response(&providers, true)).unwrap(),
             providers
@@ -2318,7 +2357,7 @@ mod tests {
 
         let health = ResponsePayload::Health(HealthReport {
             healthy: true,
-            version: "4.0.0".into(),
+            version: "5.0.0".into(),
             uptime_ms: 99,
             state_db_ok: true,
             audit_db_ok: true,

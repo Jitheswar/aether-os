@@ -44,7 +44,7 @@ enum CgroupModeArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "aetherd", version, about = "AetherOS v4.0 kernel daemon")]
+#[command(name = "aetherd", version, about = "AetherOS v5.0 kernel daemon")]
 struct Cli {
     #[arg(long)]
     config: Option<PathBuf>,

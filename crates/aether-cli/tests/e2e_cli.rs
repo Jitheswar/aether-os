@@ -1289,7 +1289,7 @@ async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
             .contains("DELETED_TRIGGER:"));
     }
 
-    // 6. Prometheus metrics expose all 46 series including v3.0 and v4.0 series.
+    // 6. Prometheus metrics expose all 50 series including v3.0, v4.0, and v5.0 series.
     let out = run_aether(&socket_path, &["daemon", "metrics", "--prometheus"]).await;
     assert!(out.status.success());
     let prom = String::from_utf8(out.stdout).unwrap();
@@ -1297,7 +1297,7 @@ async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
         .lines()
         .filter(|l| l.starts_with("# TYPE aether_"))
         .count();
-    assert_eq!(series_count, 46, "expected 46 prometheus series:\n{prom}");
+    assert_eq!(series_count, 50, "expected 50 prometheus series:\n{prom}");
     for expected in [
         "aether_checkpoints_total 1",
         "aether_vcm_compactions_total 1",
@@ -1316,6 +1316,10 @@ async fn v3_cli_checkpoint_compact_rewind_fork_hitl_triggers_and_metrics() {
         "aether_provider_fallbacks_total 0",
         "aether_budget_topups_total 0",
         "aether_agents_pruned_total 0",
+        "aether_cli_spawns_total 0",
+        "aether_cli_failures_total 0",
+        "aether_cli_output_truncations_total 0",
+        "aether_cli_auth_lock_wait_ms_total 0",
     ] {
         assert!(prom.contains(expected), "missing '{expected}' in:\n{prom}");
     }
@@ -1413,6 +1417,7 @@ async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metric
             provider: ProviderConfig::Deterministic,
             default_model: "fast-1".to_string(),
             models: vec!["fast-1".to_string()],
+            model_aliases: Default::default(),
             fallback_provider: Some("backup".to_string()),
             fallback_model: Some("backup-1".to_string()),
             resilience: None,
@@ -1424,6 +1429,7 @@ async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metric
             provider: ProviderConfig::Deterministic,
             default_model: "backup-1".to_string(),
             models: vec!["backup-1".to_string()],
+            model_aliases: Default::default(),
             fallback_provider: None,
             fallback_model: None,
             resilience: None,
@@ -1828,7 +1834,7 @@ async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metric
         other => panic!("unexpected AgentList: {other:?}"),
     }
 
-    // 9. Verify all 46 Prometheus series reflect v4.0 operations.
+    // 9. Verify all 50 Prometheus series reflect v4.0 and v5.0 counters.
     let out = run_aether(&socket_path, &["daemon", "metrics", "--prometheus"]).await;
     assert_eq!(out.status.code(), Some(0));
     let prom = String::from_utf8(out.stdout).unwrap();
@@ -1836,7 +1842,7 @@ async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metric
         .lines()
         .filter(|l| l.starts_with("# TYPE aether_"))
         .count();
-    assert_eq!(series_count, 46, "expected 46 prometheus series:\n{prom}");
+    assert_eq!(series_count, 50, "expected 50 prometheus series:\n{prom}");
     for expected in [
         "aether_secrets_stored 1",
         "aether_secret_injections_total 1",
@@ -1845,6 +1851,10 @@ async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metric
         "aether_provider_fallbacks_total 0",
         "aether_budget_topups_total 1",
         "aether_agents_pruned_total 1",
+        "aether_cli_spawns_total 0",
+        "aether_cli_failures_total 0",
+        "aether_cli_output_truncations_total 0",
+        "aether_cli_auth_lock_wait_ms_total 0",
     ] {
         assert!(prom.contains(expected), "missing '{expected}' in:\n{prom}");
     }

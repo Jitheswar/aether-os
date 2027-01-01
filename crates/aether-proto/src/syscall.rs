@@ -1008,6 +1008,10 @@ mod tests {
                 provider_fallbacks_total: 0,
                 budget_topups_total: 0,
                 agents_pruned_total: 0,
+                cli_spawns_total: 0,
+                cli_failures_total: 0,
+                cli_output_truncations_total: 0,
+                cli_auth_lock_wait_ms_total: 0,
             }),
             ResponsePayload::BackupCompleted(BackupManifest {
                 aether_version: "1.0.0".into(),
@@ -1273,6 +1277,8 @@ mod tests {
                 circuit_open: false,
                 fallback_provider: None,
                 fallback_model: None,
+                unverified_tool_isolation: false,
+                last_error_class: None,
             }]),
             ResponsePayload::AgentBudgetToppedUp {
                 agent: AgentInfo {
@@ -1391,8 +1397,8 @@ mod tests {
         let err = bad_header.into_request_envelope().unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest);
 
-        // Protocol versions 1..=5 are all accepted; 0 and 6 are rejected.
-        for v in 1u16..=5 {
+        // Protocol versions 1..=6 are all accepted; 0 and 7 are rejected.
+        for v in 1u16..=6 {
             let env_json = serde_json::json!({
                 "protocol_version": v,
                 "request_id": req_id,
@@ -1402,14 +1408,14 @@ mod tests {
             let env = header.into_request_envelope().unwrap();
             assert_eq!(env.protocol_version, v);
         }
-        let v6_json = serde_json::json!({
-            "protocol_version": 6,
+        let v7_json = serde_json::json!({
+            "protocol_version": 7,
             "request_id": req_id,
             "syscall": "Ping"
         });
-        let v6_header: RawRequestHeader = serde_json::from_value(v6_json).unwrap();
+        let v7_header: RawRequestHeader = serde_json::from_value(v7_json).unwrap();
         assert_eq!(
-            v6_header.into_request_envelope().unwrap_err().code,
+            v7_header.into_request_envelope().unwrap_err().code,
             ErrorCode::UnsupportedProtocolVersion
         );
 

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
@@ -7,16 +8,22 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use aether_proto::{
-    read_frame, write_frame, AgentRole, AgentState, AskOutcome, AuditEntryView, BackupManifest,
-    CapabilityScope, ErrorCode, HttpMethod, MessageRole, ProtocolError, RequestEnvelope,
-    ResponseEnvelope, ResponsePayload, SyscallRequest, SyscallResponse, VcmZone,
+    read_frame, write_frame, AgentId, AgentInfo, AgentRole, AgentState, AskOutcome, AuditEntryView,
+    BackupManifest, CapabilityRecord, CapabilityScope, ErrorCode, HttpMethod, MessageRole,
+    ProtocolError, ProviderProfileInfo, RequestEnvelope, ResponseEnvelope, ResponsePayload,
+    SecretString, SyscallRequest, SyscallResponse, VcmInspectInfo, VcmZone,
 };
-use aetherd::{start_daemon, DaemonConfig, DaemonError, DaemonHandle, ProviderConfig};
+use aetherd::{
+    start_daemon, CliPreset, CliProviderConfig, DaemonConfig, DaemonError, DaemonHandle,
+    ProviderConfig, ProviderProfileSpec, ProviderRegistryConfig,
+};
 use rusqlite::{Connection, OpenFlags};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
+use tracing_subscriber::util::SubscriberInitExt;
 
 fn short_tempdir() -> TempDir {
     Builder::new()
@@ -5141,23 +5148,23 @@ async fn v3_cuj20_protocol_v1_to_v4_compat_and_chars_per_token_persistence() {
     let handle = boot_daemon(state_dir.clone()).await;
     let sock = handle.socket_path().to_path_buf();
 
-    // protocol_version 1..=5 accepted returning 5.
-    for pv in 1..=5u16 {
+    // protocol_version 1..=6 accepted returning 6.
+    for pv in 1..=6u16 {
         let req = serde_json::json!({
             "protocol_version": pv,
             "request_id": uuid::Uuid::new_v4(),
             "syscall": "Ping"
         });
         let resp = send_raw_json(&sock, &req).await;
-        assert_eq!(resp.protocol_version, 5);
+        assert_eq!(resp.protocol_version, 6);
         assert!(matches!(
             resp.result,
             SyscallResponse::Ok(ResponsePayload::Pong(_))
         ));
     }
 
-    // protocol_version 0 and 6 rejected with UnsupportedProtocolVersion.
-    for pv in [0u16, 6u16] {
+    // protocol_version 0 and 7 rejected with UnsupportedProtocolVersion.
+    for pv in [0u16, 7u16] {
         let req = serde_json::json!({
             "protocol_version": pv,
             "request_id": uuid::Uuid::new_v4(),
@@ -6535,6 +6542,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
             provider: ProviderConfig::Deterministic,
             default_model: "fast-1".into(),
             models: vec!["fast-1".into()],
+            model_aliases: BTreeMap::new(),
             fallback_provider: None,
             fallback_model: None,
             resilience: None,
@@ -6550,6 +6558,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
             },
             default_model: "smart-1".into(),
             models: vec!["smart-1".into()],
+            model_aliases: BTreeMap::new(),
             fallback_provider: Some("backup_det".into()),
             fallback_model: Some("backup-1".into()),
             resilience: Some(ProviderResilienceConfig {
@@ -6566,6 +6575,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
             provider: ProviderConfig::Deterministic,
             default_model: "backup-1".into(),
             models: vec!["backup-1".into()],
+            model_aliases: BTreeMap::new(),
             fallback_provider: None,
             fallback_model: None,
             resilience: None,
@@ -7838,6 +7848,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             },
             default_model: "m-prim".into(),
             models: vec!["m-prim".into()],
+            model_aliases: BTreeMap::new(),
             fallback_provider: Some("p_bk".into()),
             fallback_model: Some("m-bk".into()),
             resilience: Some(ProviderResilienceConfig {
@@ -7854,6 +7865,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             provider: ProviderConfig::Deterministic,
             default_model: "m-bk".into(),
             models: vec!["m-bk".into()],
+            model_aliases: BTreeMap::new(),
             fallback_provider: None,
             fallback_model: None,
             resilience: None,
@@ -7982,7 +7994,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             }),
         )
         .await;
-        assert_eq!(pv.protocol_version, 5);
+        assert_eq!(pv.protocol_version, 6);
         let new_ver: i32 = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
@@ -7991,4 +8003,1100 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
         lh.shutdown();
         lh.wait().await.unwrap();
     }
+}
+
+// ============================================================================
+// AetherOS v5.0 offline journeys (v5_cuj26 .. v5_cuj32). CUJ 33 is in aether-cli's e2e_cli.rs.
+// ============================================================================
+
+/// Writes a stand-in for the `claude` CLI. `body` is Python that finds the request in `req` and
+/// its last message in `prompt`, and answers with `reply(content, tool_calls, usage)`.
+fn write_mock_claude(path: &Path, body: &str) {
+    let prelude = r#"#!/usr/bin/python3
+import json, os, signal, sys, time
+
+req = json.load(sys.stdin)
+prompt = req["messages"][-1]["content"]
+login_dir = os.environ["CLAUDE_CONFIG_DIR"]
+
+def reply(content, tool_calls=(), usage=(10, 5)):
+    print(json.dumps({
+        "type": "result",
+        "is_error": False,
+        "structured_output": {"content": content, "tool_calls": list(tool_calls)},
+        "usage": {"input_tokens": usage[0], "output_tokens": usage[1]},
+    }))
+
+def record(event):
+    with open(login_dir + "/events.log", "a") as f:
+        f.write(f"{prompt} {event}\n")
+"#;
+    fs::write(path, format!("{prelude}\n{body}")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn mk_dir_0700(path: &Path) -> PathBuf {
+    fs::create_dir_all(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    path.to_path_buf()
+}
+
+fn claude_cli(binary: &Path, auth_home: &Path) -> CliProviderConfig {
+    CliProviderConfig {
+        preset: CliPreset::Claude,
+        binary: binary.into(),
+        auth_home: Some(auth_home.into()),
+        ..Default::default()
+    }
+}
+
+fn cli_profile(cli: CliProviderConfig, default_model: &str) -> ProviderProfileSpec {
+    ProviderProfileSpec {
+        provider: ProviderConfig::Cli(cli),
+        default_model: default_model.into(),
+        models: vec![],
+        model_aliases: BTreeMap::new(),
+        fallback_provider: None,
+        fallback_model: None,
+        resilience: None,
+    }
+}
+
+/// Starts a daemon whose default profile is the first of `profiles`.
+async fn start_with_profiles<const N: usize>(
+    state_dir: &Path,
+    profiles: [(&str, ProviderProfileSpec); N],
+) -> Result<DaemonHandle, DaemonError> {
+    start_daemon(DaemonConfig {
+        state_dir: state_dir.into(),
+        socket_path: state_dir.join("aetherd.sock"),
+        provider_registry: Some(ProviderRegistryConfig {
+            default_provider: profiles[0].0.into(),
+            profiles: profiles.map(|(name, p)| (name.into(), p)).into(),
+        }),
+        max_concurrent_turns: 4,
+        ..DaemonConfig::default()
+    })
+    .await
+}
+
+/// Spawns an Elephant, or a Goldfish if it has a `parent`. It may use `models`, the first by
+/// default, and holds `scopes` as well.
+async fn spawn_on(
+    sock: &Path,
+    parent: Option<AgentId>,
+    models: &[&str],
+    scopes: Vec<CapabilityScope>,
+) -> (AgentId, Vec<CapabilityRecord>) {
+    let infer = CapabilityScope::Infer {
+        max_tokens_per_turn: 256,
+        allowed_models: models.iter().map(|m| m.to_string()).collect(),
+    };
+    let spawn = SyscallRequest::SpawnAgent {
+        name: "cli-user".into(),
+        role: match parent {
+            Some(_) => AgentRole::Goldfish,
+            None => AgentRole::Elephant,
+        },
+        parent_id: parent,
+        system_prompt: "sys".into(),
+        token_budget: if parent.is_some() { 2_000 } else { 20_000 },
+        max_context_tokens: None,
+        priority: None,
+        initial_scopes: [vec![infer], scopes].concat(),
+        path_bounds: None,
+        ttl_secs: None,
+        require_approval: false,
+        model: Some(models[0].into()),
+        max_calls_per_minute: None,
+    };
+    match call_ok(sock, spawn).await {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent.agent_id, capabilities),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+fn ask(agent_id: AgentId, prompt: &str) -> SyscallRequest {
+    SyscallRequest::Ask {
+        agent_id,
+        prompt: prompt.into(),
+        max_steps: Some(4),
+        recall_query: None,
+        recall_k: None,
+        model: None,
+    }
+}
+
+/// Runs a turn that must complete. Returns its answer and the tokens it was charged.
+async fn ask_ok(sock: &Path, agent_id: AgentId, prompt: &str) -> (String, u64) {
+    match call_ok(sock, ask(agent_id, prompt)).await {
+        ResponsePayload::AskResult {
+            outcome: AskOutcome::Completed,
+            answer: Some(answer),
+            tokens_used,
+            ..
+        } => (answer, tokens_used),
+        other => panic!("{prompt}: {other:?}"),
+    }
+}
+
+/// Starts a turn without waiting for it, and returns once the agent is `Inferring`.
+async fn ask_in_background(
+    sock: &Path,
+    agent_id: AgentId,
+    prompt: &str,
+) -> tokio::task::JoinHandle<ResponsePayload> {
+    let (socket, request) = (sock.to_path_buf(), ask(agent_id, prompt));
+    let turn = tokio::spawn(async move { call_ok(&socket, request).await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while inspect(sock, agent_id).await.0.state != AgentState::Inferring {
+        assert!(Instant::now() < deadline, "{prompt} did not start");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    turn
+}
+
+async fn inspect(sock: &Path, agent_id: AgentId) -> (AgentInfo, VcmInspectInfo) {
+    match call_ok(sock, SyscallRequest::InspectAgent { agent_id }).await {
+        ResponsePayload::AgentInspected { agent, vcm, .. } => (agent, vcm),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+async fn provider_info(sock: &Path, name: &str) -> ProviderProfileInfo {
+    match call_ok(sock, SyscallRequest::ProviderList).await {
+        ResponsePayload::ProviderList(list) => list.into_iter().find(|p| p.name == name).unwrap(),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+/// An agent's audit entries of one type, oldest first.
+async fn audit_payloads(
+    sock: &Path,
+    agent_id: AgentId,
+    event_type: &str,
+) -> Vec<serde_json::Value> {
+    let query = SyscallRequest::AuditQuery {
+        agent_id: Some(agent_id),
+        event_type: Some(event_type.into()),
+        since_ms: None,
+        until_ms: None,
+        after_seq: None,
+        limit: Some(100),
+    };
+    match call_ok(sock, query).await {
+        ResponsePayload::AuditQueryResult { entries, .. } => {
+            entries.into_iter().map(|e| e.payload).collect()
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+fn read_lines(path: &Path) -> Vec<String> {
+    let text = fs::read_to_string(path).unwrap_or_default();
+    text.lines().map(str::to_string).collect()
+}
+
+async fn wait_for_line(path: &Path, line: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !read_lines(path).iter().any(|l| l == line) {
+        assert!(Instant::now() < deadline, "no {line:?} in {path:?}");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+#[tokio::test]
+async fn v5_cuj26_sandboxed_cli_synthetic_home_and_af_unix_blocking() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let auth_home = mk_dir_0700(&tmp.path().join("auth"));
+    let ws = mk_dir_0700(&tmp.path().join("ws"));
+    fs::write(auth_home.join("cred.txt"), "dummy-cred").unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let _ = conn.write_all(b"OK").await;
+        }
+    });
+
+    let probe = format!(
+        r#"
+import errno, socket
+
+def attempt(action):
+    try:
+        action()
+        return "ok"
+    except OSError as e:
+        return errno.errorcode[e.errno]
+
+def connect():
+    with socket.create_connection(("127.0.0.1", {port}), timeout=3) as s:
+        assert s.recv(2) == b"OK"
+
+def env_names(pid):
+    with open(f"/proc/{{pid}}/environ") as f:
+        return [var.split("=", 1)[0] for var in f.read().split("\0") if var]
+"#,
+        port = addr.port()
+    );
+    let mock = tmp.path().join("claude.py");
+    let report = format!(
+        r#"{probe}
+reply(json.dumps({{
+    "argv": sys.argv[1:],
+    "protocol": req["protocol"],
+    "prompt": prompt,
+    "env": sorted(os.environ),
+    "pid1_env": env_names(1),
+    "home": os.environ["HOME"],
+    "home_entries": os.listdir(os.environ["HOME"]),
+    "login_dir": login_dir,
+    "login": open(login_dir + "/cred.txt").read(),
+    "cwd": [os.getcwd(), os.listdir(".")],
+    "host_file": attempt(lambda: open("{state_db}")),
+    "unix_socket": attempt(lambda: socket.socket(socket.AF_UNIX)),
+    "unix_pair": attempt(lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)),
+    "tcp": attempt(connect),
+}}))"#,
+        state_db = state_dir.join("state.db").display()
+    );
+    write_mock_claude(&mock, &report);
+
+    let cli = cli_profile(claude_cli(&mock, &auth_home), "sonnet-mock");
+    let handle = start_with_profiles(&state_dir, [("claude", cli)])
+        .await
+        .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let exec = CapabilityScope::Exec {
+        allowed_bins: vec!["/usr/bin/python3".into()],
+        workdir: ws.clone(),
+        ro_binds: vec![ws],
+        rw_binds: vec![],
+    };
+    let (agent, caps) = spawn_on(&sock, None, &["sonnet-mock"], vec![exec]).await;
+
+    let (answer, _) = ask_ok(&sock, agent, "PROBE_PROMPT_987").await;
+    let mut seen: serde_json::Value = serde_json::from_str(&answer).unwrap();
+    let argv = seen["argv"].take().to_string();
+    assert!(argv.contains("--model=sonnet-mock"), "{argv}");
+    assert!(!argv.contains("PROBE_PROMPT_987"), "{argv}");
+    // Process 1 is bubblewrap itself, started with an environment of the daemon's choosing.
+    let pid1_env = seen["pid1_env"].take().to_string();
+    for name in ["\"HOME\"", "\"PATH\"", "\"USER\"", "CARGO"] {
+        assert!(!pid1_env.contains(name), "{name} in {pid1_env}");
+    }
+    assert_eq!(
+        seen,
+        json!({
+            "argv": null,
+            "protocol": "aether-cli-v1",
+            "prompt": "PROBE_PROMPT_987",
+            "env": [
+                "CLAUDE_CODE_MAX_RETRIES",
+                "CLAUDE_CONFIG_DIR",
+                "DISABLE_INSTALLATION_CHECKS",
+                "DISABLE_UPDATES",
+                "HOME",
+                "LC_ALL",
+                "PATH",
+                "PWD",
+            ],
+            "pid1_env": null,
+            "home": "/home/aether",
+            "home_entries": [".claude-cfg"],
+            "login_dir": "/home/aether/.claude-cfg",
+            "login": "dummy-cred",
+            "cwd": ["/work", []],
+            "host_file": "ENOENT",
+            "unix_socket": "EPERM",
+            "unix_pair": "EPERM",
+            "tcp": "ok",
+        })
+    );
+    let left: Vec<_> = fs::read_dir(&auth_home).unwrap().collect();
+    assert_eq!(left.len(), 1, "the sandbox left files behind: {left:?}");
+
+    // An agent's own programs still have no network.
+    let cap = caps
+        .iter()
+        .find(|c| matches!(c.scope, CapabilityScope::Exec { .. }))
+        .unwrap();
+    let exec = SyscallRequest::Exec {
+        agent_id: agent,
+        cap_id: cap.cap_id,
+        bin: "/usr/bin/python3".into(),
+        args: vec!["-c".into(), format!("{probe}\nprint(attempt(connect))")],
+        timeout_ms: Some(10_000),
+    };
+    match call_ok(&sock, exec).await {
+        ResponsePayload::ExecResult { stdout, .. } => assert_eq!(stdout.trim(), "ECONNREFUSED"),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("the listener still accepts connections from the host");
+
+    server.abort();
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v5_cuj27_strict_envelope_tool_calls_and_vcm_compact() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let auth_home = mk_dir_0700(&tmp.path().join("auth"));
+    let ws = mk_dir_0700(&tmp.path().join("ws"));
+    fs::write(ws.join("hello.txt"), "hello-from-v5").unwrap();
+
+    let mock = tmp.path().join("claude.py");
+    write_mock_claude(
+        &mock,
+        r#"
+def call(name, arguments):
+    return {"id": "model_spoof", "name": name, "arguments_json": arguments}
+
+read = call("fs_read", '{"rel_path": "hello.txt"}')
+last = req["messages"][-1]
+if req["mode"] == "text_only":
+    assert req["tools"] == []
+    if "STUBBORN" in prompt:
+        reply(None, [read])
+    else:
+        reply("a summary", usage=(0, 0))
+elif last["role"] == "tool":
+    assert last["tool_call_id"].startswith("cli_"), last
+    assert req["messages"][-2]["tool_calls"][0]["call_id"] == last["tool_call_id"]
+    reply("read: " + prompt)
+elif prompt == "PROSE":
+    print('Sure! {"content":"x","tool_calls":[]}')
+elif prompt == "CUT_OFF":
+    print('{"is_error": false, "structured_output": {"content": "x"')
+elif prompt == "UNKNOWN_TOOL":
+    reply(None, [call("no_such_tool", "{}")])
+elif prompt == "TOO_MANY_CALLS":
+    reply(None, [read] * 17)
+elif prompt == "NOT_AN_OBJECT":
+    reply(None, [call("fs_read", "[1, 2]")])
+else:
+    reply(None, [read])
+"#,
+    );
+
+    let cli = cli_profile(claude_cli(&mock, &auth_home), "m-env");
+    let handle = start_with_profiles(&state_dir, [("cli", cli)])
+        .await
+        .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let reader = || {
+        let scope = CapabilityScope::FsRead { root: ws.clone() };
+        spawn_on(&sock, None, &["m-env"], vec![scope])
+    };
+
+    // (a) The daemon runs the call, under an ID of its own.
+    let (agent, _) = reader().await;
+    for _ in 0..3 {
+        let (answer, _) = ask_ok(&sock, agent, "read hello").await;
+        assert!(answer.contains("hello-from-v5"), "{answer}");
+    }
+    assert_eq!(audit_payloads(&sock, agent, "ToolExec").await.len(), 3);
+
+    // (b) Anything else is refused. That says nothing about the vendor, so however often it
+    // happens the breaker stays closed.
+    let (broken, _) = reader().await;
+    let replies = [
+        "PROSE",
+        "CUT_OFF",
+        "UNKNOWN_TOOL",
+        "TOO_MANY_CALLS",
+        "NOT_AN_OBJECT",
+    ];
+    for reply in replies {
+        let err = call_err(&sock, ask(broken, reply)).await;
+        assert_eq!(err.code, ErrorCode::Internal, "{reply}: {err:?}");
+    }
+    assert!(audit_payloads(&sock, broken, "ToolExec").await.is_empty());
+    for run in audit_payloads(&sock, broken, "CliInference").await {
+        assert_eq!(run["failure_class"], "malformed_output");
+    }
+    assert!(!provider_info(&sock, "cli").await.circuit_open);
+
+    // (c) A summary is charged even if the CLI reports no usage, and can't call tools.
+    let compact = |agent_id| SyscallRequest::VcmCompact {
+        agent_id,
+        preserve_recent_pages: Some(2),
+        max_summary_tokens: Some(128),
+        model: None,
+    };
+    match call_ok(&sock, compact(agent)).await {
+        ResponsePayload::VcmCompacted(res) => {
+            assert!(res.compacted && res.tokens_charged > 0, "{res:?}");
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    let (stubborn, _) = reader().await;
+    for _ in 0..3 {
+        ask_ok(&sock, stubborn, "STUBBORN").await;
+    }
+    let (before, pages) = inspect(&sock, stubborn).await;
+    let err = call_err(&sock, compact(stubborn)).await;
+    assert_eq!(err.code, ErrorCode::Internal, "{err:?}");
+    let (after, pages_after) = inspect(&sock, stubborn).await;
+    assert_eq!(pages_after, pages);
+    assert!(after.token_budget_used > before.token_budget_used);
+    assert_eq!(after.state, AgentState::Ready);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v5_cuj28_lock_contention_and_drop_safe_cancel_reaping() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let shared_home = mk_dir_0700(&tmp.path().join("shared"));
+    let busy_home = mk_dir_0700(&tmp.path().join("busy"));
+    let mock = tmp.path().join("claude.py");
+    write_mock_claude(
+        &mock,
+        r#"
+def save_login(*_):
+    time.sleep(0.3)
+    record("saved")
+    sys.exit(1)
+
+signal.signal(signal.SIGTERM, signal.SIG_IGN if prompt == "STUBBORN" else save_login)
+record("start")
+if prompt in ("SLOW", "STUBBORN", "UNFINISHED"):
+    for _ in range(600):
+        time.sleep(0.05)
+        record("beat")
+reply("ok")
+"#,
+    );
+    let shared = claude_cli(&mock, &shared_home);
+    let busy = CliProviderConfig {
+        lock_timeout_ms: 300,
+        ..claude_cli(&mock, &busy_home)
+    };
+    let handle = start_with_profiles(
+        &state_dir,
+        [
+            ("shared", cli_profile(shared, "m-shared")),
+            ("busy", cli_profile(busy, "m-busy")),
+        ],
+    )
+    .await
+    .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let spawn = |model| spawn_on(&sock, None, model, vec![]);
+    let cancelled = |turn: ResponsePayload| {
+        let outcome = AskOutcome::Cancelled;
+        assert!(
+            matches!(&turn, ResponsePayload::AskResult { outcome: o, .. } if *o == outcome),
+            "{turn:?}"
+        );
+    };
+    let log = shared_home.join("events.log");
+
+    // (a) The next CLI starts only when the cancelled one is gone. One saves its login when it
+    // is told to stop, the other ignores that and has to be killed.
+    let (paused, _) = spawn(&["m-shared"]).await;
+    let (killed, _) = spawn(&["m-shared"]).await;
+    let (next, _) = spawn(&["m-shared"]).await;
+    for (agent_id, prompt, stop) in [
+        (
+            paused,
+            "SLOW",
+            SyscallRequest::PauseAgent { agent_id: paused },
+        ),
+        (
+            killed,
+            "STUBBORN",
+            SyscallRequest::KillAgent { agent_id: killed },
+        ),
+    ] {
+        fs::remove_file(&log).ok();
+        let turn = ask_in_background(&sock, agent_id, prompt).await;
+        wait_for_line(&log, &format!("{prompt} start")).await;
+        let queued = ask_in_background(&sock, next, "NEXT").await;
+        call_ok(&sock, stop).await;
+        cancelled(turn.await.unwrap());
+        let answer = queued.await.unwrap();
+        assert!(
+            matches!(&answer, ResponsePayload::AskResult { answer: Some(a), .. } if a == "ok"),
+            "{answer:?}"
+        );
+
+        let events = read_lines(&log);
+        let (before, after) = events.split_at(events.len() - 1);
+        assert_eq!(after, ["NEXT start"], "{events:?}");
+        let last = before.last().unwrap();
+        let expected = if prompt == "SLOW" { "saved" } else { "beat" };
+        assert_eq!(*last, format!("{prompt} {expected}"), "{events:?}");
+        let runs = audit_payloads(&sock, agent_id, "CliInference").await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0]["failure_class"], "cancelled");
+    }
+
+    // A turn that waits for the login can be cancelled too, long before its 30 s are up.
+    let lock = |home: &Path| {
+        let dir = aether_sandbox::openat2::open_confined_dir(home).unwrap();
+        aether_sandbox::openat2::AuthDirLock::try_lock(dir)
+            .unwrap()
+            .expect("no CLI is running")
+    };
+    let other_process = lock(&shared_home);
+    let waiting = ask_in_background(&sock, next, "WAITING").await;
+    let started = Instant::now();
+    call_ok(&sock, SyscallRequest::PauseAgent { agent_id: next }).await;
+    cancelled(waiting.await.unwrap());
+    assert!(started.elapsed() < Duration::from_secs(10));
+    drop(other_process);
+
+    // (b) Another process keeps the login for too long.
+    let (unlucky, _) = spawn(&["m-busy"]).await;
+    let other_process = lock(&busy_home);
+    let err = call_err(&sock, ask(unlucky, "HELLO")).await;
+    assert_eq!(err.code, ErrorCode::Internal, "{err:?}");
+    let info = provider_info(&sock, "busy").await;
+    assert_eq!(info.last_error_class.as_deref(), Some("lock_timeout"));
+    assert!(!info.circuit_open);
+    let runs = audit_payloads(&sock, unlucky, "CliInference").await;
+    assert_eq!(runs[0]["failure_class"], "lock_timeout");
+    assert_eq!(runs[0]["exit_code"], json!(null));
+    drop(other_process);
+    assert!(read_lines(&busy_home.join("events.log")).is_empty());
+    ask_ok(&sock, unlucky, "HELLO").await;
+
+    // The daemon doesn't leave a CLI behind when it stops.
+    let (last, _) = spawn(&["m-shared"]).await;
+    let turn = ask_in_background(&sock, last, "UNFINISHED").await;
+    wait_for_line(&log, "UNFINISHED start").await;
+    handle.shutdown();
+    handle.wait().await.unwrap();
+    turn.abort();
+    let events = read_lines(&log);
+    assert_eq!(events.last().unwrap(), "UNFINISHED saved");
+    assert!(!events.iter().any(|e| e.starts_with("WAITING")));
+}
+
+#[tokio::test]
+async fn v5_cuj29_validation_refusals() {
+    let tmp = short_tempdir();
+    let dir = |name: &str, mode| {
+        let path = mk_dir_0700(&tmp.path().join(name));
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+    let bin = |name: &str, mode| {
+        let path = tmp.path().join(name);
+        write_mock_claude(&path, "record('start')\nreply('ok')");
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        path
+    };
+    let login = dir("login", 0o700);
+    let state_dir = dir("st", 0o700);
+    let link = tmp.path().join("link");
+    symlink(&login, &link).unwrap();
+    let good_bin = bin("good.py", 0o755);
+
+    // The daemon does not start with a login directory or program that others could replace.
+    for (home, program, reason) in [
+        (link, good_bin.clone(), "non-symlink"),
+        (dir("open", 0o755), good_bin.clone(), "mode"),
+        (
+            dir("st/inside", 0o700),
+            good_bin.clone(),
+            "overlap state_dir",
+        ),
+        (login.clone(), bin("group.py", 0o775), "writable"),
+        (login.clone(), bin("world.py", 0o757), "writable"),
+        (login.clone(), bin("data.py", 0o644), "executable"),
+        (login.clone(), tmp.path().join("missing.py"), "binary"),
+    ] {
+        let profile = cli_profile(claude_cli(&program, &home), "m");
+        let started = start_with_profiles(&state_dir, [("c", profile)]).await;
+        let err = started.err().expect(reason).to_string();
+        assert!(err.contains(reason), "{reason}: {err}");
+    }
+    let nested = mk_dir_0700(&login.join("nested"));
+    let good = |home: &Path, model| cli_profile(claude_cli(&good_bin, home), model);
+    let profiles = [("a", good(&login, "m-a")), ("b", good(&nested, "m-b"))];
+    let err = start_with_profiles(&state_dir, profiles)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("overlap"), "{err}");
+    // It would reach the CLI as an option.
+    let started = start_with_profiles(&state_dir, [("a", good(&login, "-m"))]).await;
+    let err = started.err().unwrap();
+    assert!(err.to_string().contains("model"), "{err}");
+
+    // Nor with a profile that is wrong in itself.
+    for (kind, cli) in [
+        (
+            "cassette",
+            json!({ "preset": "claude", "binary": good_bin, "auth_home": login }),
+        ),
+        (
+            "cli",
+            json!({ "preset": "claude", "binary": "claude", "auth_home": login }),
+        ),
+        (
+            "cli",
+            json!({ "preset": "codex", "binary": good_bin, "auth_home": login }),
+        ),
+        (
+            "cli",
+            json!({ "preset": "agy", "binary": good_bin, "auth_home": login }),
+        ),
+        ("cli", json!({ "preset": "custom", "binary": good_bin })),
+    ] {
+        let profile = json!({ "kind": kind, "default_model": "m", "cli": cli });
+        let config = json!({ "providers": { "c": profile } });
+        let parsed = serde_json::from_value(config.clone()).unwrap();
+        let registry =
+            aetherd::config::file_config_to_registry_config(&parsed, &state_dir, |_| None);
+        assert!(registry.is_err(), "{config}");
+    }
+
+    // What changes after the start is checked again before each run.
+    let profile = cli_profile(claude_cli(&good_bin, &login), "m");
+    let handle = start_with_profiles(&state_dir, [("c", profile)])
+        .await
+        .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let (agent, _) = spawn_on(&sock, None, &["m"], vec![]).await;
+    for (path, good, bad) in [(&login, 0o700, 0o750), (&good_bin, 0o755, 0o775)] {
+        fs::set_permissions(path, fs::Permissions::from_mode(bad)).unwrap();
+        let err = call_err(&sock, ask(agent, "hi")).await;
+        assert_eq!(err.code, ErrorCode::Internal, "{err:?}");
+        fs::set_permissions(path, fs::Permissions::from_mode(good)).unwrap();
+    }
+    for run in audit_payloads(&sock, agent, "CliInference").await {
+        assert_eq!(run["failure_class"], "spawn_error");
+    }
+    assert!(read_lines(&login.join("events.log")).is_empty());
+    ask_ok(&sock, agent, "hi").await;
+    assert_eq!(read_lines(&login.join("events.log")), ["hi start"]);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+/// A login directory holds the credentials of the user's subscription.
+#[tokio::test]
+async fn v5_audit_agents_cannot_reach_login_directories() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let ws = mk_dir_0700(&tmp.path().join("ws"));
+    let login = mk_dir_0700(&ws.join("account"));
+    fs::write(login.join("token"), "subscription-token").unwrap();
+    let mock = tmp.path().join("claude.py");
+    write_mock_claude(
+        &mock,
+        r#"
+if req["messages"][-1]["role"] == "tool":
+    reply("tool said: " + prompt)
+else:
+    reply(None, [{"name": "fs_read", "arguments_json": '{"rel_path": "account/token"}'}])
+"#,
+    );
+    let cli = cli_profile(claude_cli(&mock, &login), "m");
+    let no_cli = ProviderProfileSpec {
+        provider: ProviderConfig::Deterministic,
+        ..cli_profile(claude_cli(&mock, &login), "m")
+    };
+    let read = |root: &Path| CapabilityScope::FsRead { root: root.into() };
+
+    // Until a profile uses it, it is a directory like any other.
+    let handle = start_with_profiles(&state_dir, [("p", no_cli)])
+        .await
+        .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let (agent, caps) = spawn_on(&sock, None, &["m"], vec![read(&ws)]).await;
+    let fs_read = SyscallRequest::FsRead {
+        agent_id: agent,
+        cap_id: caps[1].cap_id,
+        rel_path: "account/token".into(),
+    };
+    call_ok(&sock, fs_read.clone()).await;
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    // Then the capability that the agent still holds no longer works, for a syscall or a tool.
+    let handle = start_with_profiles(&state_dir, [("p", cli)]).await.unwrap();
+    let err = call_err(&sock, fs_read).await;
+    assert_eq!(err.code, ErrorCode::SandboxDenied, "{err:?}");
+    let (answer, _) = ask_ok(&sock, agent, "read the token").await;
+    assert!(!answer.contains("subscription-token"), "{answer}");
+    let denials = audit_payloads(&sock, agent, "SandboxDenied").await;
+    assert_eq!(denials.len(), 2, "{denials:?}");
+    // The model does not learn where the login is.
+    for text in [err.message, answer] {
+        assert!(!text.contains(login.to_str().unwrap()), "{text}");
+    }
+
+    // Nor does a new one.
+    for root in [&login, &ws] {
+        let grant = SyscallRequest::CapGrant {
+            agent_id: agent,
+            scope: read(root),
+            ttl_secs: Some(60),
+            require_approval: false,
+            max_calls_per_minute: None,
+        };
+        let err = call_err(&sock, grant).await;
+        assert_eq!(err.code, ErrorCode::SandboxDenied, "{err:?}");
+    }
+    let other = mk_dir_0700(&tmp.path().join("other"));
+    spawn_on(&sock, None, &["m"], vec![read(&other)]).await;
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+/// `agy` saves every conversation in its login directory, and all agents on a profile share that.
+#[tokio::test]
+async fn v5_audit_agy_conversations_do_not_reach_other_agents() {
+    let tmp = short_tempdir();
+    let login = mk_dir_0700(&tmp.path().join("login"));
+    let app = mk_dir_0700(&login.join("antigravity-cli"));
+    fs::create_dir(app.join("conversations")).unwrap();
+    fs::write(app.join("conversations/of-the-user"), "private").unwrap();
+    let mock = tmp.path().join("agy.py");
+    let script = r#"#!/usr/bin/python3
+import json, os, sys
+
+app = os.environ["HOME"] + "/.gemini/antigravity-cli"
+request = sys.stdin.read()
+found = []
+for name in ("conversations", "brain"):
+    os.makedirs(f"{app}/{name}", exist_ok=True)
+    found += os.listdir(f"{app}/{name}")
+    with open(f"{app}/{name}/saved", "w") as f:
+        f.write(request)
+with open(app + "/token.tmp", "w") as f:
+    f.write("renewed")
+os.rename(app + "/token.tmp", app + "/token")
+reply = {"content": json.dumps(found), "tool_calls": []}
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "structured_output": reply}}))
+"#;
+    fs::write(&mock, script).unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = CliProviderConfig {
+        preset: CliPreset::Agy,
+        allow_unverified_tool_isolation: true,
+        ..claude_cli(&mock, &login)
+    };
+    let handle = start_with_profiles(&tmp.path().join("st"), [("p", cli_profile(cli, "m"))])
+        .await
+        .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    for _ in 0..2 {
+        let (agent, _) = spawn_on(&sock, None, &["m"], vec![]).await;
+        let (answer, _) = ask_ok(&sock, agent, "for this agent only").await;
+        assert_eq!(answer, "[]");
+    }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    let names = |dir: &str| -> Vec<_> {
+        let entries = fs::read_dir(app.join(dir)).unwrap();
+        entries.map(|e| e.unwrap().file_name()).collect()
+    };
+    assert_eq!(names("conversations"), ["of-the-user"]);
+    assert!(names("brain").is_empty());
+    // A renewed login is kept.
+    assert_eq!(fs::read_to_string(app.join("token")).unwrap(), "renewed");
+}
+
+#[tokio::test]
+async fn v5_cuj30_error_classification_breaker_and_model_aliases() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let account = |name: &str, body: &str| {
+        let home = mk_dir_0700(&tmp.path().join(name));
+        let bin = tmp.path().join(format!("{name}.py"));
+        write_mock_claude(&bin, &format!("record('start')\n{body}"));
+        (claude_cli(&bin, &home), home.join("events.log"))
+    };
+    // `sys.exit` prints a string to stderr and exits with 1.
+    let (acct_a, log_a) = account(
+        "acct-a",
+        r#"
+if prompt == "MALFORMED":
+    print("auth 401 429 quota")
+elif prompt == "QUOTA":
+    sys.exit("usage limit exceeded")
+elif prompt == "EXPIRED":
+    sys.exit("not logged in")
+else:
+    reply("from-a")
+"#,
+    );
+    let (acct_slow, log_slow) = account("slow", "time.sleep(60)");
+    let (acct_b, log_b) = account(
+        "acct-b",
+        r#"reply("from-b:" + next(a for a in sys.argv if a.startswith("--model=")))"#,
+    );
+    let acct_slow = CliProviderConfig {
+        timeout_ms: 300,
+        ..acct_slow
+    };
+
+    // The same upstream model, under a name for each account.
+    let profile = |cli, alias: &str, fallback: bool| ProviderProfileSpec {
+        model_aliases: [(alias.to_string(), "claude-sonnet-4-6".to_string())].into(),
+        fallback_provider: fallback.then(|| "acct-b".into()),
+        fallback_model: fallback.then(|| "sonnet-b".into()),
+        ..cli_profile(cli, alias)
+    };
+    let handle = start_with_profiles(
+        &state_dir,
+        [
+            ("acct-a", profile(acct_a, "sonnet-a", true)),
+            ("acct-slow", profile(acct_slow, "sonnet-slow", true)),
+            ("acct-b", profile(acct_b, "sonnet-b", false)),
+        ],
+    )
+    .await
+    .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let spawn = |models| spawn_on(&sock, None, models, vec![]);
+    let from_b = "from-b:--model=claude-sonnet-4-6";
+    let starts = |log: &Path, prompt: &str| {
+        let start = format!("{prompt} start");
+        read_lines(log).iter().filter(|l| **l == start).count()
+    };
+
+    // (a) Garbage is not an outage, whatever words are in it.
+    let (agent, _) = spawn(&["sonnet-a", "sonnet-b"]).await;
+    for _ in 0..6 {
+        let err = call_err(&sock, ask(agent, "MALFORMED")).await;
+        assert_eq!(err.code, ErrorCode::Internal, "{err:?}");
+    }
+    let info = provider_info(&sock, "acct-a").await;
+    assert_eq!(info.last_error_class.as_deref(), Some("malformed_output"));
+    assert!(!info.circuit_open);
+    assert!(read_lines(&log_b).is_empty());
+
+    // (c), (d) Both fall back without a retry, but only a dead login opens the breaker at once.
+    for (prompt, class, opens) in [
+        ("QUOTA", "quota_limited", false),
+        ("EXPIRED", "auth_expired", true),
+    ] {
+        assert_eq!(ask_ok(&sock, agent, prompt).await.0, from_b);
+        assert_eq!(starts(&log_a, prompt), 1);
+        let info = provider_info(&sock, "acct-a").await;
+        assert_eq!(info.last_error_class.as_deref(), Some(class));
+        assert_eq!(info.circuit_open, opens, "{prompt}");
+    }
+    assert_eq!(ask_ok(&sock, agent, "HELLO").await.0, from_b);
+    assert_eq!(starts(&log_a, "HELLO"), 0);
+
+    let runs: Vec<_> = audit_payloads(&sock, agent, "CliInference")
+        .await
+        .iter()
+        .map(|run| json!([run["profile"], run["failure_class"]]))
+        .collect();
+    let mut expected = vec![json!(["acct-a", "malformed_output"]); 6];
+    expected.extend([
+        json!(["acct-a", "quota_limited"]),
+        json!(["acct-b", null]),
+        json!(["acct-a", "auth_expired"]),
+        json!(["acct-b", null]),
+        json!(["acct-b", null]),
+    ]);
+    assert_eq!(runs, expected);
+
+    // (b) A timeout falls back too, is charged, and opens the breaker when it keeps happening.
+    let (direct, _) = spawn(&["sonnet-b"]).await;
+    let (_, direct_tokens) = ask_ok(&sock, direct, "HELLO").await;
+    let (agent, _) = spawn(&["sonnet-slow", "sonnet-b"]).await;
+    for run in 1..=6 {
+        let (answer, tokens) = ask_ok(&sock, agent, "HELLO").await;
+        assert_eq!(answer, from_b);
+        assert!(tokens > direct_tokens, "{tokens} > {direct_tokens}");
+        assert_eq!(starts(&log_slow, "HELLO"), run.min(5));
+        let info = provider_info(&sock, "acct-slow").await;
+        assert_eq!(info.last_error_class.as_deref(), Some("timeout"));
+        assert_eq!(info.circuit_open, run >= 5, "run {run}");
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v5_cuj31_goldfish_refused_unverified_cli_direct_and_fallback() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let auth_claude = mk_dir_0700(&tmp.path().join("claude"));
+    let auth_codex = mk_dir_0700(&tmp.path().join("codex"));
+    let bin_claude = tmp.path().join("claude.py");
+    write_mock_claude(&bin_claude, "sys.exit('usage limit exceeded')");
+    let bin_codex = tmp.path().join("codex.py");
+    let touch = "#!/usr/bin/python3\nopen('/home/aether/.codex/spawned', 'w')\n";
+    fs::write(&bin_codex, touch).unwrap();
+    fs::set_permissions(&bin_codex, fs::Permissions::from_mode(0o755)).unwrap();
+    let spawned = auth_codex.join("spawned");
+
+    let claude = ProviderProfileSpec {
+        fallback_provider: Some("codex".into()),
+        fallback_model: Some("m-codex".into()),
+        ..cli_profile(claude_cli(&bin_claude, &auth_claude), "m-claude")
+    };
+    let codex = CliProviderConfig {
+        preset: CliPreset::Codex,
+        allow_unverified_tool_isolation: true,
+        ..claude_cli(&bin_codex, &auth_codex)
+    };
+    let handle = start_with_profiles(
+        &state_dir,
+        [("claude", claude), ("codex", cli_profile(codex, "m-codex"))],
+    )
+    .await
+    .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    assert!(
+        !provider_info(&sock, "claude")
+            .await
+            .unverified_tool_isolation
+    );
+    assert!(
+        provider_info(&sock, "codex")
+            .await
+            .unverified_tool_isolation
+    );
+
+    // (a) as its own model, and (b) as the fallback of a model it may use.
+    let (elephant, _) = spawn_on(&sock, None, &["m-claude", "m-codex"], vec![]).await;
+    for models in [["m-codex", "m-claude"], ["m-claude", "m-codex"]] {
+        let (goldfish, _) = spawn_on(&sock, Some(elephant), &models, vec![]).await;
+        let err = call_err(&sock, ask(goldfish, "hi")).await;
+        assert_eq!(err.code, ErrorCode::CapabilityDenied, "{models:?}: {err:?}");
+        assert_eq!(
+            audit_payloads(&sock, goldfish, "SandboxDenied").await.len(),
+            1
+        );
+        assert!(!spawned.exists(), "{models:?}");
+    }
+
+    // An Elephant reaches the same program both ways.
+    for models in [["m-codex", "m-claude"], ["m-claude", "m-codex"]] {
+        let (elephant, _) = spawn_on(&sock, None, &models, vec![]).await;
+        let err = call_err(&sock, ask(elephant, "hi")).await;
+        assert_eq!(err.code, ErrorCode::Internal, "{models:?}: {err:?}");
+        fs::remove_file(&spawned).unwrap();
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v5_cuj32_zero_leakage_budget_floor_failed_spawn_charge_and_calibration_guard() {
+    const TOKEN: &str = "sk-ant-api03-TESTSECRETVALUE";
+    const REGISTERED: &str = "registered-secret-5f2c81";
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let auth_home = mk_dir_0700(&tmp.path().join("login"));
+    let daemon_log = tmp.path().join("daemon.log");
+    let writer = std::sync::Mutex::new(fs::File::create(&daemon_log).unwrap());
+    let _logging = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(writer)
+        .finish()
+        .set_default();
+    tracing::info!("log capture works");
+
+    let mock = tmp.path().join("claude.py");
+    let body = format!(
+        r#"
+leak = "fatal: {TOKEN} {REGISTERED}"
+if prompt == "FAIL":
+    sys.exit(leak)
+elif prompt == "GARBLED":
+    print(leak)
+elif prompt == "ERROR":
+    print(json.dumps({{"is_error": True, "result": leak}}))
+elif prompt == "HIDDEN_PROMPT":
+    reply("ok", usage=(5000, 5))
+else:
+    reply("ok", usage=(0, 0))
+"#
+    );
+    write_mock_claude(&mock, &body);
+    let cli = cli_profile(claude_cli(&mock, &auth_home), "m");
+    let handle = start_with_profiles(&state_dir, [("cli", cli)])
+        .await
+        .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let secret = SyscallRequest::SecretSet {
+        name: "vendor".into(),
+        value: SecretString::new(REGISTERED),
+    };
+    call_ok(&sock, secret).await;
+    let (agent, _) = spawn_on(&sock, None, &["m"], vec![]).await;
+    let (_, vcm) = inspect(&sock, agent).await;
+
+    // (a) The charge is the larger of what the CLI reports and what the kernel estimates. The
+    // report counts the vendor's own prompt as well, so it must not move the estimate.
+    let (_, tokens) = ask_ok(&sock, agent, &"hello ".repeat(50)).await;
+    assert!((75..5000).contains(&tokens), "{tokens}");
+    let (_, tokens) = ask_ok(&sock, agent, "HIDDEN_PROMPT").await;
+    assert_eq!(tokens, 5005);
+    let (mut info, vcm_after) = inspect(&sock, agent).await;
+    assert_eq!(vcm_after.chars_per_token_milli, vcm.chars_per_token_milli);
+
+    // (b) A failed run is charged, and what the CLI printed goes nowhere.
+    let mut shown = Vec::new();
+    for prompt in ["FAIL", "GARBLED", "ERROR"] {
+        let err = call_err(&sock, ask(agent, prompt)).await;
+        assert_eq!(err.code, ErrorCode::Internal, "{prompt}: {err:?}");
+        shown.push(format!("{err:?}"));
+        let (after, _) = inspect(&sock, agent).await;
+        assert!(after.token_budget_used > info.token_budget_used, "{prompt}");
+        info = after;
+    }
+    assert_eq!(audit_payloads(&sock, agent, "CliInference").await.len(), 5);
+    for request in [
+        SyscallRequest::AuditTail { limit: Some(500) },
+        SyscallRequest::SubscribeEvents {
+            after_seq: 0,
+            limit: Some(500),
+            wait_ms: None,
+        },
+        SyscallRequest::ProviderList,
+        SyscallRequest::ListAgents,
+    ] {
+        shown.push(format!("{:?}", call_ok(&sock, request).await));
+    }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    let read = |path: PathBuf| String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
+    let log = read(daemon_log);
+    assert!(log.contains("log capture works"));
+    shown.extend([
+        log,
+        read(state_dir.join("audit.db")),
+        read(state_dir.join("semfs.db")),
+    ]);
+    for text in &shown {
+        for value in [TOKEN, REGISTERED, auth_home.to_str().unwrap()] {
+            assert!(!text.contains(value), "{value} in {text}");
+        }
+    }
+    // The secrets table holds the registered value, so only the token can be looked for here.
+    assert!(!read(state_dir.join("state.db")).contains(TOKEN));
 }

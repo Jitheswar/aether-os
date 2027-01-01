@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,9 +9,14 @@ use aether_kernel::infer::{
     CassetteProvider, DeterministicProvider, InferenceProvider, InferenceRequest, InferenceResponse,
 };
 use aether_kernel::KernelError;
-use aether_proto::{ProviderHealth, ProviderProfileInfo};
+use aether_proto::{AgentId, ProviderHealth, ProviderProfileInfo};
+use aether_sandbox::{CgroupMode, SeccompMode};
+use tokio_util::sync::CancellationToken;
 
-use crate::daemon::DaemonError;
+use crate::audit::AuditActor;
+use crate::cli_provider::{ActiveSupervisors, CliInferenceProvider};
+use crate::daemon::{DaemonError, MonotonicClock};
+use crate::metrics::Metrics;
 use crate::openai::OpenAiCompatProvider;
 use crate::{
     FileCassetteStore, ProviderConfig, ProviderProfileSpec, ProviderRegistryConfig,
@@ -23,6 +28,31 @@ pub const MAX_PROVIDERS: usize = 16;
 /// Maximum byte length of a provider profile name.
 pub const MAX_PROVIDER_NAME_LEN: usize = 64;
 
+/// The parts of the daemon that `kind: "cli"` inference providers use.
+#[derive(Clone)]
+pub struct SandboxRuntime {
+    pub state_dir: PathBuf,
+    pub socket_path: PathBuf,
+    pub real_home: Option<PathBuf>,
+    pub bwrap_bin: PathBuf,
+    pub systemd_run_bin: PathBuf,
+    pub seccomp_mode: SeccompMode,
+    pub effective_cgroup_mode: CgroupMode,
+    pub metrics: Arc<Metrics>,
+    pub clock: Arc<MonotonicClock>,
+    pub audit: AuditActor,
+    pub active_supervisors: Arc<ActiveSupervisors>,
+}
+
+/// On whose behalf an inference request is made.
+#[derive(Debug, Clone, Copy)]
+pub struct InferenceCaller {
+    pub agent_id: AgentId,
+    pub actor_uid: u32,
+    /// Goldfish agents may not use profiles with `unverified_tool_isolation`.
+    pub is_goldfish: bool,
+}
+
 /// Metadata describing which provider profile and model actually answered a routed request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutedMeta {
@@ -30,6 +60,26 @@ pub struct RoutedMeta {
     pub provider_kind: &'static str,
     pub model: String,
     pub used_fallback: bool,
+    /// See [`RoutedError::failed_cli_runs`]. Not 0 if a fallback answered after the primary failed.
+    pub failed_cli_runs: u32,
+}
+
+/// Error returned by [`ProviderRegistry::complete_routed`].
+#[derive(Debug)]
+pub struct RoutedError {
+    pub err: KernelError,
+    /// How many vendor CLIs were given the prompt and then failed. The caller charges the agent
+    /// for each, because the vendor may have spent quota on it.
+    pub failed_cli_runs: u32,
+}
+
+impl From<KernelError> for RoutedError {
+    fn from(err: KernelError) -> Self {
+        Self {
+            err,
+            failed_cli_runs: 0,
+        }
+    }
 }
 
 /// Capability authorization returned by the caller's `authorize_fallback` closure.
@@ -38,13 +88,90 @@ pub struct FallbackAuth {
     pub max_tokens_per_turn: u32,
 }
 
+/// Internal backend allowing `ProviderRegistry` to forward cancellation and Goldfish
+/// checks directly to CLI profiles without altering `InferenceProvider`.
+pub enum ProviderBackend {
+    Standard(Arc<dyn InferenceProvider>),
+    Cli(Arc<CliInferenceProvider>),
+}
+
+impl ProviderBackend {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Standard(p) => p.name(),
+            Self::Cli(p) => p.name(),
+        }
+    }
+
+    async fn complete(
+        &self,
+        req: InferenceRequest,
+        cancel: &CancellationToken,
+        caller: InferenceCaller,
+    ) -> Result<InferenceResponse, RoutedError> {
+        match self {
+            Self::Standard(p) => Ok(p.complete(req).await?),
+            Self::Cli(p) => p.complete(req, cancel, caller).await,
+        }
+    }
+
+    pub fn is_circuit_open(&self) -> bool {
+        match self {
+            Self::Standard(p) => p.is_circuit_open(),
+            Self::Cli(p) => p.is_circuit_open(),
+        }
+    }
+
+    pub fn last_error_class(&self) -> Option<&'static str> {
+        match self {
+            Self::Standard(_) => None,
+            Self::Cli(p) => p.last_error_class(),
+        }
+    }
+
+    pub fn canonical_auth_home(&self) -> Option<&Path> {
+        match self {
+            Self::Standard(_) => None,
+            Self::Cli(p) => p.canonical_auth_home(),
+        }
+    }
+}
+
 struct ProviderProfile {
     name: String,
-    provider: Arc<dyn InferenceProvider>,
+    provider: ProviderBackend,
     default_model: String,
     models: Vec<String>,
+    model_aliases: BTreeMap<String, String>,
+    unverified_tool_isolation: bool,
     fallback_provider: Option<String>,
     fallback_model: Option<String>,
+}
+
+impl ProviderProfile {
+    fn authorize_caller(&self, caller: InferenceCaller) -> Result<(), KernelError> {
+        if caller.is_goldfish && self.unverified_tool_isolation {
+            return Err(KernelError::CapabilityDenied(
+                "Goldfish agents cannot use CLI profiles with unverified tool isolation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Sends `req` under the name that the provider knows `model` by.
+    async fn dispatch(
+        &self,
+        mut req: InferenceRequest,
+        model: &str,
+        cancel: &CancellationToken,
+        caller: InferenceCaller,
+    ) -> Result<InferenceResponse, RoutedError> {
+        req.model = match self.model_aliases.get(model) {
+            Some(upstream) => upstream.clone(),
+            None => model.to_string(),
+        };
+        self.provider.complete(req, cancel, caller).await
+    }
 }
 
 /// Multi-provider router with fail-closed fallback authorization.
@@ -76,15 +203,17 @@ pub fn validate_provider_name(name: &str) -> Result<(), DaemonError> {
     Ok(())
 }
 
-/// Constructs a single `InferenceProvider` and its resolved default model string.
+/// Constructs a single [`ProviderBackend`] and its resolved default model string.
 pub fn build_provider(
     cfg: ProviderConfig,
     retries_counter: Arc<AtomicU64>,
     resilience: Option<&ProviderResilienceConfig>,
-) -> Result<(Arc<dyn InferenceProvider>, String), DaemonError> {
+    sandbox: Option<&SandboxRuntime>,
+    profile_name: &str,
+) -> Result<(ProviderBackend, String), DaemonError> {
     match cfg {
         ProviderConfig::Deterministic => Ok((
-            Arc::new(DeterministicProvider::new()),
+            ProviderBackend::Standard(Arc::new(DeterministicProvider::new())),
             "deterministic".into(),
         )),
         ProviderConfig::OpenAi {
@@ -103,15 +232,39 @@ pub fn build_provider(
                 );
             }
             let m = p.model().to_string();
-            Ok((Arc::new(p), m))
+            Ok((ProviderBackend::Standard(Arc::new(p)), m))
         }
         ProviderConfig::Cassette { dir, mode, inner } => {
-            let (inner_p, model) = build_provider(*inner, retries_counter, resilience)?;
+            if matches!(inner.as_ref(), ProviderConfig::Cli(_)) {
+                return Err(DaemonError::InvalidConfig(format!(
+                    "cassette provider '{profile_name}' forbids cli wrapping in v5.0"
+                )));
+            }
+            let (inner_backend, model) =
+                build_provider(*inner, retries_counter, resilience, sandbox, profile_name)?;
+            let ProviderBackend::Standard(inner_p) = inner_backend else {
+                return Err(DaemonError::InvalidConfig(format!(
+                    "cassette provider '{profile_name}' forbids cli wrapping in v5.0"
+                )));
+            };
             let store = FileCassetteStore::new(dir)?;
             Ok((
-                Arc::new(CassetteProvider::new(inner_p, Arc::new(store), mode)),
+                ProviderBackend::Standard(Arc::new(CassetteProvider::new(
+                    inner_p,
+                    Arc::new(store),
+                    mode,
+                ))),
                 model,
             ))
+        }
+        ProviderConfig::Cli(cli_cfg) => {
+            let Some(rt) = sandbox else {
+                return Err(DaemonError::InvalidConfig(format!(
+                    "cli provider '{profile_name}' requires SandboxRuntime"
+                )));
+            };
+            let cli_p = CliInferenceProvider::new(profile_name.to_string(), cli_cfg, rt.clone())?;
+            Ok((ProviderBackend::Cli(Arc::new(cli_p)), String::new()))
         }
     }
 }
@@ -122,6 +275,7 @@ impl ProviderRegistry {
         cfg: ProviderRegistryConfig,
         _state_dir: &Path,
         retries_counter: Arc<AtomicU64>,
+        sandbox: Option<&SandboxRuntime>,
     ) -> Result<Self, DaemonError> {
         let ProviderRegistryConfig {
             default_provider,
@@ -140,9 +294,10 @@ impl ProviderRegistry {
             )));
         }
 
-        // First pass: validate names, model ownership, and build provider instances.
+        // First pass: validate names, model ownership, aliases, and build provider instances.
         let mut model_to_profile: BTreeMap<String, String> = BTreeMap::new();
         let mut profiles: BTreeMap<String, ProviderProfile> = BTreeMap::new();
+        let mut seen_auth_homes: Vec<(String, PathBuf)> = Vec::new();
 
         for (name, spec) in specs {
             validate_provider_name(&name)?;
@@ -152,26 +307,55 @@ impl ProviderRegistry {
                 provider,
                 default_model,
                 models,
+                model_aliases,
                 fallback_provider,
                 fallback_model,
                 resilience,
             } = spec;
 
-            let mut dedup_models = Vec::with_capacity(models.len() + 1);
+            let unverified_tool_isolation = match &provider {
+                ProviderConfig::Cli(c) => c.allow_unverified_tool_isolation,
+                _ => false,
+            };
+
+            let mut dedup_models = Vec::with_capacity(models.len() + model_aliases.len() + 1);
             dedup_models.push(default_model.clone());
             for m in models {
                 if !dedup_models.contains(&m) {
                     dedup_models.push(m);
                 }
             }
+            for alias in model_aliases.keys() {
+                if !dedup_models.contains(alias) {
+                    dedup_models.push(alias.clone());
+                }
+            }
 
-            let (built, _) = build_provider(provider, retries_counter.clone(), resilience.as_ref())
-                .map_err(|e| match e {
-                    DaemonError::Kernel(ke) => DaemonError::InvalidConfig(format!(
-                        "provider '{name}' configuration invalid: {ke}"
-                    )),
-                    other => other,
-                })?;
+            let (built, _) = build_provider(
+                provider,
+                retries_counter.clone(),
+                resilience.as_ref(),
+                sandbox,
+                &name,
+            )
+            .map_err(|e| match e {
+                DaemonError::Kernel(ke) => DaemonError::InvalidConfig(format!(
+                    "provider '{name}' configuration invalid: {ke}"
+                )),
+                other => other,
+            })?;
+
+            // Reject overlapping canonical auth_home paths across CLI profiles.
+            if let Some(auth_path) = built.canonical_auth_home() {
+                for (other_name, other_path) in &seen_auth_homes {
+                    if auth_path.starts_with(other_path) || other_path.starts_with(auth_path) {
+                        return Err(DaemonError::InvalidConfig(format!(
+                            "CLI profiles '{other_name}' and '{name}' have overlapping auth_home paths"
+                        )));
+                    }
+                }
+                seen_auth_homes.push((name.clone(), auth_path.to_path_buf()));
+            }
 
             profiles.insert(
                 name.clone(),
@@ -180,6 +364,8 @@ impl ProviderRegistry {
                     provider: built,
                     default_model,
                     models: dedup_models,
+                    model_aliases,
+                    unverified_tool_isolation,
                     fallback_provider,
                     fallback_model,
                 },
@@ -239,8 +425,13 @@ impl ProviderRegistry {
         cfg: ProviderConfig,
         retries_counter: Arc<AtomicU64>,
     ) -> Result<Self, DaemonError> {
-        let (provider, default_model) = build_provider(cfg, retries_counter, None)?;
         let name = "default".to_string();
+        if matches!(cfg, ProviderConfig::Cli(_)) {
+            return Err(DaemonError::InvalidConfig(
+                "a cli provider needs a named profile with a default_model".into(),
+            ));
+        }
+        let (provider, default_model) = build_provider(cfg, retries_counter, None, None, &name)?;
         let mut profiles = BTreeMap::new();
         let mut model_to_profile = BTreeMap::new();
         model_to_profile.insert(default_model.clone(), name.clone());
@@ -251,6 +442,8 @@ impl ProviderRegistry {
                 provider,
                 default_model: default_model.clone(),
                 models: vec![default_model],
+                model_aliases: BTreeMap::new(),
+                unverified_tool_isolation: false,
                 fallback_provider: None,
                 fallback_model: None,
             },
@@ -292,9 +485,11 @@ impl ProviderRegistry {
                 name.clone(),
                 ProviderProfile {
                     name,
-                    provider,
+                    provider: ProviderBackend::Standard(provider),
                     default_model,
                     models: dedup_models,
+                    model_aliases: BTreeMap::new(),
+                    unverified_tool_isolation: false,
                     fallback_provider,
                     fallback_model,
                 },
@@ -315,6 +510,15 @@ impl ProviderRegistry {
         &self.profiles[&self.default_provider].default_model
     }
 
+    /// The login directories of all CLI profiles.
+    pub fn login_dirs(&self) -> Vec<PathBuf> {
+        self.profiles
+            .values()
+            .filter_map(|p| p.provider.canonical_auth_home())
+            .map(Path::to_path_buf)
+            .collect()
+    }
+
     pub fn knows_model(&self, model: &str) -> bool {
         self.model_to_profile.contains_key(model)
     }
@@ -332,6 +536,8 @@ impl ProviderRegistry {
                 circuit_open: p.provider.is_circuit_open(),
                 fallback_provider: p.fallback_provider.clone(),
                 fallback_model: p.fallback_model.clone(),
+                unverified_tool_isolation: p.unverified_tool_isolation,
+                last_error_class: p.provider.last_error_class().map(String::from),
             })
             .collect()
     }
@@ -372,11 +578,15 @@ impl ProviderRegistry {
     /// On primary outage (`KernelError::InferenceUnavailable` or open circuit breaker), executes
     /// at most one fallback hop if configured and `authorize_fallback(&fb_model)` returns `Ok`.
     /// Non-outage errors propagate immediately without fallback.
+    ///
+    /// A Goldfish is refused any profile with `unverified_tool_isolation`, on both hops.
     pub async fn complete_routed<F>(
         &self,
         req: InferenceRequest,
+        cancel: &CancellationToken,
+        caller: InferenceCaller,
         authorize_fallback: F,
-    ) -> Result<(InferenceResponse, RoutedMeta), KernelError>
+    ) -> Result<(InferenceResponse, RoutedMeta), RoutedError>
     where
         F: FnOnce(&str) -> Result<FallbackAuth, KernelError>,
     {
@@ -385,77 +595,74 @@ impl ProviderRegistry {
             .get(&req.model)
             .unwrap_or(&self.default_provider);
         let primary = &self.profiles[primary_name];
+        primary.authorize_caller(caller)?;
 
-        let (primary_err, fallback_req_base) = if primary.provider.is_circuit_open() {
-            (
-                KernelError::InferenceUnavailable(format!(
-                    "provider '{}' circuit breaker is open",
-                    primary.name
-                )),
-                req,
-            )
+        let (primary_err, mut fallback_req) = if primary.provider.is_circuit_open() {
+            let err = KernelError::InferenceUnavailable(format!(
+                "provider '{}' circuit breaker is open",
+                primary.name
+            ));
+            (RoutedError::from(err), req)
         } else {
-            let saved_req = if primary.fallback_provider.is_some() {
-                Some(req.clone())
-            } else {
-                None
-            };
-            let used_model = if req.model.trim().is_empty() {
+            let saved_req = primary.fallback_provider.is_some().then(|| req.clone());
+            let model = if req.model.trim().is_empty() {
                 primary.default_model.clone()
             } else {
                 req.model.clone()
             };
-            match primary.provider.complete(req).await {
+            match primary.dispatch(req, &model, cancel, caller).await {
                 Ok(resp) => {
                     return Ok((
                         resp,
                         RoutedMeta {
                             provider_name: primary.name.clone(),
                             provider_kind: primary.provider.name(),
-                            model: used_model,
+                            model,
                             used_fallback: false,
+                            failed_cli_runs: 0,
                         },
                     ));
                 }
-                Err(err) => {
-                    if !matches!(err, KernelError::InferenceUnavailable(_)) {
-                        return Err(err);
-                    }
-                    match saved_req {
-                        Some(r) => (err, r),
-                        None => return Err(err),
-                    }
-                }
+                Err(e) => match saved_req {
+                    Some(r) if matches!(e.err, KernelError::InferenceUnavailable(_)) => (e, r),
+                    _ => return Err(e),
+                },
             }
         };
 
-        let Some(fb_name) = &primary.fallback_provider else {
+        let fallback = primary.fallback_provider.as_ref();
+        let Some(fb) = fallback.and_then(|name| self.profiles.get(name)) else {
             return Err(primary_err);
         };
-        let Some(fb) = self.profiles.get(fb_name) else {
-            return Err(primary_err);
+        let failed_cli_runs = primary_err.failed_cli_runs;
+        let refuse = |err: KernelError| RoutedError {
+            err,
+            failed_cli_runs,
         };
-
+        fb.authorize_caller(caller).map_err(refuse)?;
         let fb_model = primary
             .fallback_model
             .clone()
             .unwrap_or_else(|| fb.default_model.clone());
-        let auth = authorize_fallback(&fb_model)?;
+        let auth = authorize_fallback(&fb_model).map_err(refuse)?;
 
-        let mut fallback_req = fallback_req_base;
-        fallback_req.model = fb_model.clone();
         fallback_req.max_tokens = fallback_req.max_tokens.min(auth.max_tokens_per_turn);
-
-        let resp = fb.provider.complete(fallback_req).await?;
-        Ok((
-            resp,
-            RoutedMeta {
-                provider_name: fb.name.clone(),
-                provider_kind: fb.provider.name(),
-                model: fb_model,
-                used_fallback: true,
-            },
-        ))
+        match fb.dispatch(fallback_req, &fb_model, cancel, caller).await {
+            Ok(resp) => Ok((
+                resp,
+                RoutedMeta {
+                    provider_name: fb.name.clone(),
+                    provider_kind: fb.provider.name(),
+                    model: fb_model,
+                    used_fallback: true,
+                    failed_cli_runs,
+                },
+            )),
+            Err(e) => Err(RoutedError {
+                err: e.err,
+                failed_cli_runs: failed_cli_runs + e.failed_cli_runs,
+            }),
+        }
     }
 }
 
@@ -477,9 +684,22 @@ fn validate_provider_spec_models_and_kind(
         })?;
         claim_model(name, m, model_to_profile)?;
     }
+    for (alias, target) in &spec.model_aliases {
+        validate_model_name(alias).map_err(|e| {
+            DaemonError::InvalidConfig(format!(
+                "provider '{name}' has invalid model_aliases key '{alias}': {e}"
+            ))
+        })?;
+        validate_model_name(target).map_err(|e| {
+            DaemonError::InvalidConfig(format!(
+                "provider '{name}' has invalid model_aliases target '{target}' for '{alias}': {e}"
+            ))
+        })?;
+        claim_model(name, alias, model_to_profile)?;
+    }
 
     match &spec.provider {
-        ProviderConfig::Deterministic => {}
+        ProviderConfig::Deterministic | ProviderConfig::Cli(_) => {}
         ProviderConfig::OpenAi { base_url, .. } => {
             if base_url.trim().is_empty() {
                 return Err(DaemonError::InvalidConfig(format!(
@@ -488,6 +708,11 @@ fn validate_provider_spec_models_and_kind(
             }
         }
         ProviderConfig::Cassette { inner, .. } => {
+            if matches!(inner.as_ref(), ProviderConfig::Cli(_)) {
+                return Err(DaemonError::InvalidConfig(format!(
+                    "cassette provider '{name}' forbids cli wrapping in v5.0"
+                )));
+            }
             if let ProviderConfig::OpenAi { base_url, .. } = inner.as_ref() {
                 if base_url.trim().is_empty() {
                     return Err(DaemonError::InvalidConfig(format!(
@@ -520,6 +745,7 @@ fn claim_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli_provider::CliProviderConfig;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::atomic::AtomicBool;
@@ -542,6 +768,14 @@ mod tests {
             tools: vec![],
             max_tokens,
             temperature: 0.0,
+        }
+    }
+
+    fn caller() -> InferenceCaller {
+        InferenceCaller {
+            agent_id: AgentId::new(),
+            actor_uid: 0,
+            is_goldfish: false,
         }
     }
 
@@ -631,6 +865,7 @@ mod tests {
             provider: ProviderConfig::Deterministic,
             default_model: default_model.to_string(),
             models: models.into_iter().map(String::from).collect(),
+            model_aliases: BTreeMap::new(),
             fallback_provider: None,
             fallback_model: None,
             resilience: None,
@@ -640,6 +875,7 @@ mod tests {
     #[tokio::test]
     async fn from_single_preserves_deterministic_and_openai_defaults() {
         let retries = Arc::new(AtomicU64::new(0));
+        let cancel = CancellationToken::new();
         let reg =
             ProviderRegistry::from_single(ProviderConfig::Deterministic, retries.clone()).unwrap();
         assert_eq!(reg.default_provider_kind(), "deterministic");
@@ -649,7 +885,7 @@ mod tests {
         assert!(!reg.is_default_serving_degraded());
 
         let (resp, meta) = reg
-            .complete_routed(sample_req("deterministic", 64), |_| {
+            .complete_routed(sample_req("deterministic", 64), &cancel, caller(), |_| {
                 panic!("fallback must not be called")
             })
             .await
@@ -687,8 +923,11 @@ mod tests {
             ],
         );
 
+        let cancel = CancellationToken::new();
         let (r1, m1) = reg
-            .complete_routed(sample_req("smart-2", 100), |_| panic!("no fallback"))
+            .complete_routed(sample_req("smart-2", 100), &cancel, caller(), |_| {
+                panic!("no fallback")
+            })
             .await
             .unwrap();
         assert_eq!(r1.content.as_deref(), Some("from-smart"));
@@ -698,9 +937,12 @@ mod tests {
         assert!(!m1.used_fallback);
 
         let (r2, m2) = reg
-            .complete_routed(sample_req("totally-unknown", 100), |_| {
-                panic!("no fallback")
-            })
+            .complete_routed(
+                sample_req("totally-unknown", 100),
+                &cancel,
+                caller(),
+                |_| panic!("no fallback"),
+            )
             .await
             .unwrap();
         assert_eq!(r2.content.as_deref(), Some("from-fast"));
@@ -739,8 +981,9 @@ mod tests {
             ],
         );
 
+        let cancel = CancellationToken::new();
         let (resp, meta) = reg
-            .complete_routed(sample_req("smart-1", 256), |fb_model| {
+            .complete_routed(sample_req("smart-1", 256), &cancel, caller(), |fb_model| {
                 assert_eq!(fb_model, "backup-1");
                 Ok(FallbackAuth {
                     max_tokens_per_turn: 64,
@@ -758,11 +1001,12 @@ mod tests {
 
         // Denial propagates directly without invoking backup again.
         let err = reg
-            .complete_routed(sample_req("smart-1", 256), |_| {
+            .complete_routed(sample_req("smart-1", 256), &cancel, caller(), |_| {
                 Err(KernelError::CapabilityDenied("denied".into()))
             })
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .err;
         assert!(matches!(err, KernelError::CapabilityDenied(_)));
         assert_eq!(backup.seen().len(), 1);
     }
@@ -809,12 +1053,14 @@ mod tests {
                 ),
             ],
         );
+        let cancel = CancellationToken::new();
         let err = reg
-            .complete_routed(sample_req("m1", 32), |_| {
+            .complete_routed(sample_req("m1", 32), &cancel, caller(), |_| {
                 panic!("must not authorize fallback on InferenceFailed")
             })
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .err;
         assert!(matches!(err, KernelError::InferenceFailed(_)));
 
         // Single hop: b1 -> b2 does NOT trigger when p already hopped to b1.
@@ -853,14 +1099,15 @@ mod tests {
             ],
         );
         let err2 = reg2
-            .complete_routed(sample_req("m1", 32), |fb_model| {
+            .complete_routed(sample_req("m1", 32), &cancel, caller(), |fb_model| {
                 assert_eq!(fb_model, "m2");
                 Ok(FallbackAuth {
                     max_tokens_per_turn: 32,
                 })
             })
             .await
-            .unwrap_err();
+            .unwrap_err()
+            .err;
         assert!(matches!(err2, KernelError::InferenceUnavailable(_)));
         assert!(backup2.seen().is_empty());
     }
@@ -894,8 +1141,9 @@ mod tests {
                 ),
             ],
         );
+        let cancel = CancellationToken::new();
         let (resp, meta) = reg
-            .complete_routed(sample_req("smart-1", 100), |fb_model| {
+            .complete_routed(sample_req("smart-1", 100), &cancel, caller(), |fb_model| {
                 assert_eq!(fb_model, "backup-1");
                 Ok(FallbackAuth {
                     max_tokens_per_turn: 80,
@@ -996,7 +1244,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let retries = Arc::new(AtomicU64::new(0));
 
-        let build = |cfg| ProviderRegistry::build(cfg, dir.path(), retries.clone());
+        let build = |cfg| ProviderRegistry::build(cfg, dir.path(), retries.clone(), None);
 
         // Empty profiles.
         assert!(matches!(
@@ -1052,6 +1300,24 @@ mod tests {
             }),
             Err(DaemonError::InvalidConfig(_))
         ));
+
+        // Aliases with a bad name on either side, and one that is another profile's model.
+        for (alias, target) in [("bad name", "x"), ("ok", "-x"), ("mb", "x")] {
+            let mut spec = det_spec("ma", vec![]);
+            spec.model_aliases.insert(alias.into(), target.into());
+            let built = build(ProviderRegistryConfig {
+                default_provider: "a".into(),
+                profiles: [
+                    ("a".to_string(), spec),
+                    ("b".to_string(), det_spec("mb", vec![])),
+                ]
+                .into(),
+            });
+            assert!(
+                matches!(built, Err(DaemonError::InvalidConfig(_))),
+                "{alias} -> {target}"
+            );
+        }
 
         // Missing default_provider.
         let mut m = BTreeMap::new();
@@ -1131,6 +1397,7 @@ mod tests {
                 },
                 default_model: "m1".into(),
                 models: vec![],
+                model_aliases: BTreeMap::new(),
                 fallback_provider: None,
                 fallback_model: None,
                 resilience: None,
@@ -1143,6 +1410,24 @@ mod tests {
             }),
             Err(DaemonError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn cli_provider_needs_a_profile_of_its_own() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let retries = Arc::new(AtomicU64::new(0));
+        let cli = || ProviderConfig::Cli(CliProviderConfig::default());
+        let cassette = ProviderConfig::Cassette {
+            dir: dir.path().join("cassettes"),
+            mode: CassetteMode::Replay,
+            inner: Box::new(cli()),
+        };
+        // Recorded and replayed runs would skip its sandbox, its audit entry and its breaker.
+        let wrapped = build_provider(cassette, retries.clone(), None, None, "rec");
+        let single = ProviderRegistry::from_single(cli(), retries);
+        for err in [wrapped.err(), single.err()] {
+            assert!(matches!(err, Some(DaemonError::InvalidConfig(_))));
+        }
     }
 
     #[test]
@@ -1159,6 +1444,7 @@ mod tests {
                 },
                 default_model: "cas-1".into(),
                 models: vec![],
+                model_aliases: BTreeMap::new(),
                 fallback_provider: None,
                 fallback_model: None,
                 resilience: None,
@@ -1171,6 +1457,7 @@ mod tests {
             },
             dir.path(),
             Arc::new(AtomicU64::new(0)),
+            None,
         )
         .unwrap();
         assert_eq!(reg.default_provider_kind(), "cassette");
@@ -1208,6 +1495,7 @@ mod tests {
                 },
                 default_model: "smart-1".into(),
                 models: vec!["smart-1".into()],
+                model_aliases: BTreeMap::new(),
                 fallback_provider: Some("backup_det".into()),
                 fallback_model: Some("backup-1".into()),
                 resilience: Some(ProviderResilienceConfig {
@@ -1228,11 +1516,13 @@ mod tests {
             },
             dir.path(),
             Arc::new(AtomicU64::new(0)),
+            None,
         )
         .unwrap();
 
+        let cancel = CancellationToken::new();
         let (_resp, meta) = reg
-            .complete_routed(sample_req("smart-1", 256), |fb_model| {
+            .complete_routed(sample_req("smart-1", 256), &cancel, caller(), |fb_model| {
                 assert_eq!(fb_model, "backup-1");
                 Ok(FallbackAuth {
                     max_tokens_per_turn: 64,

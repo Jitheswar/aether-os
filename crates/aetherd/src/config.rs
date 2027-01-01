@@ -46,20 +46,68 @@ pub struct ResourceLimitsFile {
     pub cpu_quota_percent: Option<u32>,
 }
 
-/// One named provider profile inside `FileConfig.providers` (AetherOS v4.0).
+/// One named provider profile inside `FileConfig.providers` (AetherOS v5.0).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProviderProfileConfig {
-    pub kind: String, // "deterministic" | "openai" | "cassette"
+    pub kind: String, // "deterministic" | "openai" | "cassette" | "cli"
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
     pub default_model: String,
     #[serde(default)]
     pub models: Vec<String>,
+    #[serde(default)]
+    pub model_aliases: BTreeMap<String, String>,
     pub cassette_dir: Option<PathBuf>,
     pub cassette_mode: Option<String>, // "record" | "replay"
     pub fallback_provider: Option<String>,
     pub fallback_model: Option<String>,
+    pub cli: Option<CliProfileConfig>,
+}
+
+/// Configuration for a subscription-backed `kind: "cli"` provider profile.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliProfileConfig {
+    pub preset: String, // "claude" | "codex" | "agy" | "custom"
+    pub binary: PathBuf,
+    pub auth_home: Option<PathBuf>, // required for claude|codex|agy
+    #[serde(default)]
+    pub args: Vec<String>, // allowed for custom only
+    #[serde(default)]
+    pub allow_unverified_tool_isolation: bool, // required true for codex|agy|custom
+    pub timeout_ms: Option<u64>,
+    pub lock_timeout_ms: Option<u64>,
+    pub max_output_bytes: Option<usize>,
+    pub memory_max_bytes: Option<u64>,
+    pub tasks_max: Option<u32>,
+}
+
+impl fmt::Debug for CliProfileConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliProfileConfig")
+            .field("preset", &self.preset)
+            .field("binary", &self.binary)
+            .field("auth_home", &self.auth_home.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "args",
+                &if self.args.is_empty() {
+                    "[]"
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field(
+                "allow_unverified_tool_isolation",
+                &self.allow_unverified_tool_isolation,
+            )
+            .field("timeout_ms", &self.timeout_ms)
+            .field("lock_timeout_ms", &self.lock_timeout_ms)
+            .field("max_output_bytes", &self.max_output_bytes)
+            .field("memory_max_bytes", &self.memory_max_bytes)
+            .field("tasks_max", &self.tasks_max)
+            .finish()
+    }
 }
 
 /// JSON configuration file loaded via `--config` / `AETHER_CONFIG`.
@@ -178,17 +226,18 @@ where
                     || p.api_key_env.is_some()
                     || p.cassette_dir.is_some()
                     || p.cassette_mode.is_some()
+                    || p.cli.is_some()
                 {
                     return Err(format!(
-                        "deterministic provider '{name}' forbids base_url, api_key_env, cassette_dir, and cassette_mode"
+                        "deterministic provider '{name}' forbids base_url, api_key_env, cassette_dir, cassette_mode, and cli"
                     ));
                 }
                 crate::ProviderConfig::Deterministic
             }
             "openai" => {
-                if p.cassette_dir.is_some() || p.cassette_mode.is_some() {
+                if p.cassette_dir.is_some() || p.cassette_mode.is_some() || p.cli.is_some() {
                     return Err(format!(
-                        "openai provider '{name}' forbids cassette_dir and cassette_mode"
+                        "openai provider '{name}' forbids cassette_dir, cassette_mode, and cli"
                     ));
                 }
                 let base_url = p
@@ -205,6 +254,11 @@ where
                 }
             }
             "cassette" => {
+                if p.cli.is_some() {
+                    return Err(format!(
+                        "cassette provider '{name}' forbids cli wrapping in v5.0"
+                    ));
+                }
                 let dir = p
                     .cassette_dir
                     .clone()
@@ -240,9 +294,25 @@ where
                     inner: Box::new(inner),
                 }
             }
+            "cli" => {
+                if p.base_url.is_some()
+                    || p.api_key_env.is_some()
+                    || p.cassette_dir.is_some()
+                    || p.cassette_mode.is_some()
+                {
+                    return Err(format!(
+                        "cli provider '{name}' forbids base_url, api_key_env, cassette_dir, and cassette_mode"
+                    ));
+                }
+                let cli_cfg = p
+                    .cli
+                    .as_ref()
+                    .ok_or_else(|| format!("cli provider '{name}' requires 'cli' config object"))?;
+                crate::ProviderConfig::Cli(cli_provider_config(name, cli_cfg)?)
+            }
             other => {
                 return Err(format!(
-                    "provider '{name}' has unsupported kind '{other}' (expected 'deterministic', 'openai', or 'cassette')"
+                    "provider '{name}' has unsupported kind '{other}' (expected 'deterministic', 'openai', 'cassette', or 'cli')"
                 ));
             }
         };
@@ -253,6 +323,7 @@ where
                 provider,
                 default_model: p.default_model.clone(),
                 models: p.models.clone(),
+                model_aliases: p.model_aliases.clone(),
                 fallback_provider: p.fallback_provider.clone(),
                 fallback_model: p.fallback_model.clone(),
                 resilience: None,
@@ -264,6 +335,31 @@ where
         default_provider,
         profiles,
     })
+}
+
+fn cli_provider_config(
+    profile_name: &str,
+    raw: &CliProfileConfig,
+) -> Result<crate::CliProviderConfig, String> {
+    let preset = crate::CliPreset::parse(&raw.preset)
+        .map_err(|e| format!("cli provider '{profile_name}': {e}"))?;
+    let defaults = crate::CliProviderConfig::default();
+    let config = crate::CliProviderConfig {
+        preset,
+        binary: raw.binary.clone(),
+        auth_home: raw.auth_home.clone(),
+        args: raw.args.clone(),
+        allow_unverified_tool_isolation: raw.allow_unverified_tool_isolation,
+        timeout_ms: raw.timeout_ms.unwrap_or(defaults.timeout_ms),
+        lock_timeout_ms: raw.lock_timeout_ms.unwrap_or(defaults.lock_timeout_ms),
+        max_output_bytes: raw.max_output_bytes.unwrap_or(defaults.max_output_bytes),
+        memory_max_bytes: raw.memory_max_bytes.unwrap_or(defaults.memory_max_bytes),
+        tasks_max: raw.tasks_max.unwrap_or(defaults.tasks_max),
+    };
+    config
+        .validate()
+        .map_err(|e| format!("cli provider '{profile_name}' {e}"))?;
+    Ok(config)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -600,6 +696,38 @@ mod tests {
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("secret-123"));
 
+        // A CLI profile: omitted limits get their defaults, and the login path is not printed.
+        let cli: FileConfig = serde_json::from_str(
+            r#"{
+                "providers": {
+                    "sub": {
+                        "kind": "cli",
+                        "default_model": "main",
+                        "model_aliases": { "main": "sonnet" },
+                        "cli": {
+                            "preset": "Claude",
+                            "binary": "/usr/bin/claude",
+                            "auth_home": "/home/u/.claude-work",
+                            "timeout_ms": 5000
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let reg = file_config_to_registry_config(&cli, state_dir, |_| None).unwrap();
+        let profile = &reg.profiles["sub"];
+        assert_eq!(profile.model_aliases["main"], "sonnet");
+        let crate::ProviderConfig::Cli(cfg) = &profile.provider else {
+            panic!("expected Cli, got {:?}", profile.provider);
+        };
+        assert_eq!(cfg.preset, crate::CliPreset::Claude);
+        assert_eq!(cfg.timeout_ms, 5000);
+        assert_eq!(cfg.tasks_max, crate::CliProviderConfig::default().tasks_max);
+        for dbg in [format!("{cli:?}"), format!("{reg:?}")] {
+            assert!(!dbg.contains(".claude-work"), "{dbg}");
+        }
+
         // Kind field rules.
         for bad_json in [
             r#"{"providers":{"a":{"kind":"deterministic","base_url":"http://127.0.0.1","default_model":"m"}}}"#,
@@ -613,6 +741,13 @@ mod tests {
             r#"{"providers":{"a":{"kind":"cassette","cassette_mode":"invalid","default_model":"m"}}}"#,
             r#"{"providers":{"a":{"kind":"unknown","default_model":"m"}}}"#,
             r#"{"providers":{"a":{"kind":"openai","base_url":"http://127.0.0.1","resilience":{},"default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"cli","default_model":"m"}}}"#,
+            r#"{"providers":{"a":{"kind":"cli","base_url":"http://127.0.0.1","default_model":"m","cli":{"preset":"claude","binary":"/b","auth_home":"/a"}}}}"#,
+            r#"{"providers":{"a":{"kind":"cli","default_model":"m","cli":{"preset":"grok","binary":"/b","auth_home":"/a"}}}}"#,
+            r#"{"providers":{"a":{"kind":"cli","default_model":"m","cli":{"preset":"codex","binary":"/b","auth_home":"/a"}}}}"#,
+            r#"{"providers":{"a":{"kind":"cli","default_model":"m","cli":{"preset":"claude","binary":"/b","auth_home":"/a","shell":true}}}}"#,
+            r#"{"providers":{"a":{"kind":"cassette","default_model":"m","cli":{"preset":"claude","binary":"/b","auth_home":"/a"}}}}"#,
+            r#"{"providers":{"a":{"kind":"deterministic","default_model":"m","cli":{"preset":"claude","binary":"/b","auth_home":"/a"}}}}"#,
         ] {
             let parsed: Result<FileConfig, _> = serde_json::from_str(bad_json);
             let rejected = match parsed {

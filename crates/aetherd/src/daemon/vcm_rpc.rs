@@ -13,7 +13,9 @@ use aether_proto::{
 };
 use serde_json::json;
 
-use super::ask::handle_preempt;
+use crate::providers::InferenceCaller;
+
+use super::ask::{charge_failed_cli_runs, compute_step_tokens, handle_preempt};
 use super::protocol::{
     audit_critical, audit_if_sandbox_denied, authorize_infer_fallback, canonicalize_scope_blocking,
     lock_kernel, map_kernel_err, proto_err, record_provider_fallback,
@@ -889,18 +891,38 @@ pub(crate) async fn handle_vcm_compact(
     cancel_toks.extend(infer_tokens);
     let combined_cancel = super::protocol::combine_cancel(&cancel_toks);
 
+    let req_for_budget = req.clone();
     let inf_start = Instant::now();
     let resp = tokio::select! {
         _ = combined_cancel.0.cancelled() => {
             return Err(proto_err(ErrorCode::CapabilityRevoked, "VcmCompact cancelled"));
         }
-        r = ctx.provider_registry.complete_routed(req, |fb_model| {
-            // Operator VcmCompact bypasses HITL approval on fallback but still enforces allowed_models + rate quota.
-            authorize_infer_fallback(ctx, agent_id, fb_model, false, read_now_ms(ctx, actor_uid))
-        }) => match r {
+        r = ctx.provider_registry.complete_routed(
+            req,
+            &combined_cancel.0,
+            InferenceCaller {
+                agent_id,
+                actor_uid,
+                // Only an Elephant can be compacted.
+                is_goldfish: false,
+            },
+            |fb_model| {
+                // Operator VcmCompact bypasses HITL approval on fallback but still enforces allowed_models + rate quota.
+                authorize_infer_fallback(ctx, agent_id, fb_model, false, read_now_ms(ctx, actor_uid))
+            },
+        ) => match r {
             Ok(v) => v,
-            Err(e) => {
-                let pe = map_kernel_err(e);
+            Err(re) => {
+                charge_failed_cli_runs(
+                    ctx,
+                    actor_uid,
+                    agent_id,
+                    turn_gen,
+                    re.failed_cli_runs,
+                    &req_for_budget,
+                )
+                .await;
+                let pe = map_kernel_err(re.err);
                 audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "VcmCompact", &pe).await;
                 return Err(pe);
             }
@@ -914,8 +936,7 @@ pub(crate) async fn handle_vcm_compact(
         .inference_latency
         .record_ms(inf_start.elapsed().as_millis() as u64);
 
-    let tokens_charged =
-        u64::from(resp.prompt_tokens).saturating_add(u64::from(resp.completion_tokens));
+    let tokens_charged = compute_step_tokens(&routed, &req_for_budget, &resp);
     let raw_summary = resp.content.unwrap_or_default().trim().to_string();
     let empty_summary = raw_summary.is_empty();
     let summary_content = format!("{wrapper_prefix}{raw_summary}{wrapper_suffix}");

@@ -2,18 +2,21 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-use aether_kernel::infer::{InferenceMessage, InferenceRequest};
+use aether_kernel::infer::{InferenceMessage, InferenceRequest, InferenceResponse};
 use aether_kernel::vcm::{
-    truncate_to_tokens_with_milli, HistoryPageOptions, PreparedVcmAppend, PRIORITY_SEMFS_RECALL,
+    truncate_to_tokens_with_milli, HistoryPageOptions, PreparedVcmAppend,
+    DEFAULT_CHARS_PER_TOKEN_MILLI, PRIORITY_SEMFS_RECALL,
 };
 use aether_kernel::KernelError;
 use aether_proto::{
-    AgentId, AgentState, AskOutcome, CapabilityScope, ErrorCode, MessageRole, ProtocolError,
-    ResponsePayload,
+    AgentId, AgentRole, AgentState, AskOutcome, CapabilityScope, ErrorCode, MessageRole,
+    ProtocolError, ResponsePayload,
 };
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+use crate::providers::{InferenceCaller, RoutedMeta};
 
 use super::protocol::*;
 use super::tools::*;
@@ -161,6 +164,89 @@ pub(crate) fn measure_prompt_chars(req: &InferenceRequest) -> usize {
     chars
 }
 
+/// Converts a character count to tokens at the default ratio. At least 1, so no call is free.
+fn chars_to_tokens(chars: usize) -> u64 {
+    (chars as u64)
+        .saturating_mul(1000)
+        .div_ceil(u64::from(DEFAULT_CHARS_PER_TOKEN_MILLI))
+        .max(1)
+}
+
+/// The tokens to charge for CLI runs that were given `req` and then failed.
+fn failed_cli_run_tokens(failed_cli_runs: u32, req: &InferenceRequest) -> u64 {
+    if failed_cli_runs == 0 {
+        return 0;
+    }
+    u64::from(failed_cli_runs).saturating_mul(chars_to_tokens(measure_prompt_chars(req)))
+}
+
+/// The tokens to charge for an answered inference request.
+///
+/// A CLI can leave its usage out or report 0, so its agent pays for at least the estimated size of
+/// the prompt and the answer.
+pub(crate) fn compute_step_tokens(
+    routed: &RoutedMeta,
+    req: &InferenceRequest,
+    resp: &InferenceResponse,
+) -> u64 {
+    let reported = u64::from(resp.prompt_tokens).saturating_add(u64::from(resp.completion_tokens));
+    let answered = if routed.provider_kind == "cli" {
+        let mut chars = measure_prompt_chars(req);
+        if let Some(content) = &resp.content {
+            chars = chars.saturating_add(content.chars().count());
+        }
+        if !resp.tool_calls.is_empty() {
+            if let Ok(j) = serde_json::to_string(&resp.tool_calls) {
+                chars = chars.saturating_add(j.chars().count());
+            }
+        }
+        reported.max(chars_to_tokens(chars))
+    } else {
+        reported
+    };
+    answered.saturating_add(failed_cli_run_tokens(routed.failed_cli_runs, req))
+}
+
+/// Charges the agent for CLI runs when none of them answered, so that it can't keep spending the
+/// user's subscription for free. Does nothing if the turn has ended in the meantime.
+pub(crate) async fn charge_failed_cli_runs(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    agent_id: AgentId,
+    turn_gen: u64,
+    failed_cli_runs: u32,
+    req: &InferenceRequest,
+) {
+    let tokens = failed_cli_run_tokens(failed_cli_runs, req);
+    if tokens == 0 {
+        return;
+    }
+    let _mut = ctx.mutation_lock.lock().await;
+    let now = read_now_ms(ctx, actor_uid);
+    let charged = lock_kernel(&ctx.kernel).ok().and_then(|k| {
+        let a = k.get_agent(agent_id)?;
+        let in_turn = k.current_turn_gen(agent_id) == Some(turn_gen)
+            && matches!(a.state, AgentState::Inferring | AgentState::WaitingTool);
+        let used = a.token_budget_used.saturating_add(tokens);
+        in_turn.then_some((used.min(a.token_budget_total), a.state))
+    });
+    let Some((used, state)) = charged else {
+        return;
+    };
+    let st = ctx.state.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        st.update_agent_budget_and_state(agent_id, used, state, now)
+    })
+    .await;
+    // The charge counts from now on even if it could not be saved.
+    if !matches!(saved, Ok(Ok(()))) {
+        tracing::error!(%agent_id, "the charge for a failed CLI run could not be saved");
+    }
+    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+        let _ = k.charge_tokens(agent_id, tokens, now);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_ask_inner(
     ctx: &Arc<DaemonCtx>,
@@ -195,6 +281,7 @@ pub(crate) async fn handle_ask_inner(
     let (
         turn_token,
         turn_gen,
+        agent_role,
         agent_priority,
         resolved_infer,
         infer_max_tokens,
@@ -204,7 +291,14 @@ pub(crate) async fn handle_ask_inner(
         let _mut = ctx.mutation_lock.lock().await;
         let now = read_now_ms(ctx, actor_uid);
         let pre = (|| -> Result<
-            (u8, aether_kernel::cap::ResolvedToolCap, u32, u64, String),
+            (
+                AgentRole,
+                u8,
+                aether_kernel::cap::ResolvedToolCap,
+                u32,
+                u64,
+                String,
+            ),
             ProtocolError,
         > {
                 let k = lock_kernel(&ctx.kernel)?;
@@ -241,6 +335,7 @@ pub(crate) async fn handle_ask_inner(
                     }));
                 }
                 Ok((
+                    agent.role,
                     agent.priority,
                     resolved_infer,
                     infer_max,
@@ -248,7 +343,7 @@ pub(crate) async fn handle_ask_inner(
                     effective_model,
                 ))
             })();
-        let (prio, res_infer, infer_max, cur_turn, eff_model) = match pre {
+        let (role, prio, res_infer, infer_max, cur_turn, eff_model) = match pre {
             Ok(v) => v,
             Err(pe) => {
                 audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "Ask", &pe).await;
@@ -273,8 +368,11 @@ pub(crate) async fn handle_ask_inner(
             json!({ "max_steps": max_steps.max(1), "turn_gen": tgen }),
             now,
         );
-        (tok, tgen, prio, res_infer, infer_max, cur_turn, eff_model)
+        (
+            tok, tgen, role, prio, res_infer, infer_max, cur_turn, eff_model,
+        )
     };
+    let is_goldfish = agent_role == AgentRole::Goldfish;
 
     let _active_turn = ActiveTurnGuard::new(ctx.metrics.clone());
     let mut guard = TurnGuard::new(
@@ -511,6 +609,7 @@ pub(crate) async fn handle_ask_inner(
         };
 
         let prompt_chars = measure_prompt_chars(&req);
+        let req_for_budget = req.clone();
         let inf_start = Instant::now();
         tokio::task::yield_now().await;
         let resp = tokio::select! {
@@ -561,12 +660,30 @@ pub(crate) async fn handle_ask_inner(
                     budget_remaining,
                 });
             }
-            res = ctx.provider_registry.complete_routed(req, |fb_model| {
-                authorize_infer_fallback(ctx, agent_id, fb_model, true, read_now_ms(ctx, actor_uid))
-            }) => match res {
+            res = ctx.provider_registry.complete_routed(
+                req,
+                &combined_cancel.0,
+                InferenceCaller {
+                    agent_id,
+                    actor_uid,
+                    is_goldfish,
+                },
+                |fb_model| {
+                    authorize_infer_fallback(ctx, agent_id, fb_model, true, read_now_ms(ctx, actor_uid))
+                },
+            ) => match res {
                 Ok(v) => v,
-                Err(e) => {
-                    let pe = map_kernel_err(e);
+                Err(re) => {
+                    charge_failed_cli_runs(
+                        ctx,
+                        actor_uid,
+                        agent_id,
+                        turn_gen,
+                        re.failed_cli_runs,
+                        &req_for_budget,
+                    )
+                    .await;
+                    let pe = map_kernel_err(re.err);
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "Ask", &pe).await;
                     return Err(pe);
                 }
@@ -620,7 +737,7 @@ pub(crate) async fn handle_ask_inner(
             }
         }
 
-        let step_tokens = (resp.prompt_tokens as u64).saturating_add(resp.completion_tokens as u64);
+        let step_tokens = compute_step_tokens(&routed, &req_for_budget, &resp);
         let over_budget = {
             let now = read_now_ms(ctx, actor_uid);
             let mut k = lock_kernel(&ctx.kernel)?;

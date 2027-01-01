@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use aether_kernel::sched::TurnGate;
 use aether_kernel::{Kernel, KernelError};
 use aether_proto::{AgentId, AgentState, SandboxCapabilities};
-use aether_sandbox::openat2::open_dir_path_nosymlink;
+use aether_sandbox::openat2::validate_dir_0700_owned;
 use aether_sandbox::{probe_sandbox_capabilities, CgroupMode, ResourceLimits, SeccompMode};
 use reqwest::Client;
 use serde_json::json;
@@ -21,10 +21,11 @@ use tokio_util::sync::CancellationToken;
 
 use crate::audit::{AuditActor, AuditEntry, AuditError};
 use crate::backup::RESTORE_MARKER_FILE;
+use crate::cli_provider::ActiveSupervisors;
 use crate::lock::{InstanceLock, LockError};
 use crate::metrics::Metrics;
 use crate::net::{build_net_client, NET_OP_PERMITS};
-use crate::providers::ProviderRegistry;
+use crate::providers::{ProviderRegistry, SandboxRuntime};
 use crate::semfs::{SemFsError, SemFsStore};
 use crate::state::StateStore;
 use crate::{now_ms as wall_now_ms, DaemonConfig};
@@ -200,6 +201,7 @@ pub(crate) struct DaemonCtx {
     sandbox_caps: SandboxCapabilities,
     pub(crate) clock: Arc<MonotonicClock>,
     pub(crate) metrics: Arc<Metrics>,
+    pub(crate) active_supervisors: Arc<ActiveSupervisors>,
     pub(crate) approval_waiters: ApprovalWaiters,
     pub(crate) approval_timeout_ms: u64,
     pub(crate) trigger_wake: Arc<tokio::sync::Notify>,
@@ -211,9 +213,14 @@ pub(crate) struct DaemonCtx {
 }
 
 pub(crate) fn read_now_ms(ctx: &DaemonCtx, actor_uid: u32) -> i64 {
-    let (ts, entered_rollback) = ctx.clock.now_ms();
+    read_clock_ms(&ctx.clock, &ctx.audit, actor_uid)
+}
+
+/// Like `read_now_ms`, for code that has no `DaemonCtx`.
+pub(crate) fn read_clock_ms(clock: &MonotonicClock, audit: &AuditActor, actor_uid: u32) -> i64 {
+    let (ts, entered_rollback) = clock.now_ms();
     if entered_rollback {
-        let audit = ctx.audit.clone();
+        let audit = audit.clone();
         let wall = wall_now_ms();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
@@ -323,7 +330,7 @@ impl Drop for TurnGuard {
 }
 
 /// N2: Validates directory ownership/mode strictly without following symlinks
-/// via `symlink_metadata` + `open_dir_path_nosymlink` + `fstat`.
+/// via `validate_dir_0700_owned` (`open_confined_dir` + `fstat`).
 pub(crate) fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -349,33 +356,12 @@ pub(crate) fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError>
         Err(e) => return Err(DaemonError::Io(e)),
     }
 
-    let dir_file = fs::File::from(open_dir_path_nosymlink(path).map_err(|e| {
+    validate_dir_0700_owned(path, euid).map_err(|e| {
         DaemonError::PermissionError(format!(
-            "directory {} failed nosymlink validation: {e}",
+            "directory {} failed ownership/mode validation: {e}",
             path.display()
         ))
-    })?);
-    let meta = dir_file.metadata()?;
-    if !meta.is_dir() {
-        return Err(DaemonError::PermissionError(format!(
-            "path is not a directory: {}",
-            path.display()
-        )));
-    }
-    if meta.uid() != euid {
-        return Err(DaemonError::PermissionError(format!(
-            "directory {} is owned by uid {}, expected {euid}",
-            path.display(),
-            meta.uid()
-        )));
-    }
-    if (meta.mode() & 0o077) != 0 {
-        return Err(DaemonError::PermissionError(format!(
-            "directory {} must have mode 0o700 (found {:o})",
-            path.display(),
-            meta.mode() & 0o777
-        )));
-    }
+    })?;
     Ok(())
 }
 
@@ -612,14 +598,35 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     metrics
         .secrets_stored
         .store(initial_secrets, Ordering::Relaxed);
+    let active_supervisors = Arc::new(ActiveSupervisors::default());
+    let real_home = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let sandbox_runtime = SandboxRuntime {
+        state_dir: state_dir.clone(),
+        socket_path: socket_path.clone(),
+        real_home,
+        bwrap_bin: config.bwrap_bin.clone(),
+        systemd_run_bin: config.systemd_run_bin.clone(),
+        seccomp_mode: config.seccomp_mode,
+        effective_cgroup_mode,
+        metrics: metrics.clone(),
+        clock: clock.clone(),
+        audit: audit.clone(),
+        active_supervisors: active_supervisors.clone(),
+    };
     let provider_registry = Arc::new(match config.provider_registry {
-        Some(reg_cfg) => {
-            ProviderRegistry::build(reg_cfg, &state_dir, metrics.inference_retries_total.clone())?
-        }
+        Some(reg_cfg) => ProviderRegistry::build(
+            reg_cfg,
+            &state_dir,
+            metrics.inference_retries_total.clone(),
+            Some(&sandbox_runtime),
+        )?,
         None => {
             ProviderRegistry::from_single(config.provider, metrics.inference_retries_total.clone())?
         }
     });
+    kernel.protect_login_dirs(provider_registry.login_dirs());
     let net_client = build_net_client(config.allow_loopback_net_for_tests)
         .map_err(|e| DaemonError::InvalidConfig(format!("build SSRF-safe HTTP client: {e}")))?;
 
@@ -648,6 +655,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         sandbox_caps,
         clock,
         metrics,
+        active_supervisors,
         approval_waiters: Arc::new(Mutex::new(HashMap::new())),
         approval_timeout_ms: config.approval_timeout_ms,
         trigger_wake: Arc::new(tokio::sync::Notify::new()),
@@ -751,6 +759,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
                 let _ = trigger_task.await;
             }
         }
+        // Vendor CLIs are cancelled by now. Wait until they are gone and audited.
+        task_ctx.active_supervisors.drain().await;
 
         let shutdown_ms = read_now_ms(&task_ctx, task_ctx.daemon_uid);
         let st_shut = task_ctx.state.clone();
@@ -846,6 +856,8 @@ impl Drop for ActiveTurnGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
     use super::*;
     use crate::daemon::backup_rpc::validate_or_create_backup_dir;
     use aether_kernel::SpawnAgentParams;

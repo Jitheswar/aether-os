@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod backup;
 pub mod breaker;
+pub mod cli_provider;
 pub mod config;
 pub mod daemon;
 pub mod lock;
@@ -26,9 +27,10 @@ use aether_sandbox::{CgroupMode, ResourceLimits, SeccompMode};
 use rusqlite::Connection;
 use uuid::Uuid;
 
+pub use cli_provider::{CliFailureClass, CliPreset, CliProviderConfig};
 pub use daemon::{start_daemon, DaemonError, DaemonHandle};
 
-/// Configuration selecting the `InferenceProvider` implementation used by `aetherd`.
+/// Configuration selecting the inference provider implementation used by `aetherd`.
 #[derive(Clone)]
 pub enum ProviderConfig {
     Deterministic,
@@ -42,6 +44,7 @@ pub enum ProviderConfig {
         api_key: Option<String>,
         model: String,
     },
+    Cli(CliProviderConfig),
 }
 
 impl fmt::Debug for ProviderConfig {
@@ -64,6 +67,7 @@ impl fmt::Debug for ProviderConfig {
                 .field("api_key", &api_key.as_ref().map(|_| "[REDACTED]"))
                 .field("model", model)
                 .finish(),
+            ProviderConfig::Cli(cfg) => f.debug_tuple("Cli").field(cfg).finish(),
         }
     }
 }
@@ -84,12 +88,13 @@ pub struct ProviderProfileSpec {
     pub provider: ProviderConfig,
     pub default_model: String,
     pub models: Vec<String>,
+    pub model_aliases: BTreeMap<String, String>,
     pub fallback_provider: Option<String>,
     pub fallback_model: Option<String>,
     pub resilience: Option<ProviderResilienceConfig>,
 }
 
-/// Multi-provider routing configuration (AetherOS v4.0 `ProviderRegistry`).
+/// Multi-provider routing configuration (AetherOS v5.0 `ProviderRegistry`).
 #[derive(Debug, Clone)]
 pub struct ProviderRegistryConfig {
     pub default_provider: String,
