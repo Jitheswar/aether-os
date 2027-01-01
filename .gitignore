@@ -1,8 +1,24 @@
+# Build output
 /target
 **/*.rs.bk
+Cargo.lock.orig
+
+# Local daemon state
+.aether-state/
 *.db
 *.db-wal
 *.db-shm
-.aether-state/
 *.sock
-Cargo.lock.orig
+
+# Local credentials
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+.DS_Store
