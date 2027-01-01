@@ -95,7 +95,7 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
 }
 
-fn push_bwrap_base_args(args: &mut Vec<OsString>, seccomp_fd: Option<RawFd>) {
+pub(crate) fn push_system_ro_binds_and_mounts(args: &mut Vec<OsString>, tmpfs_size_bytes: u64) {
     let push_pair = |args: &mut Vec<OsString>, flag: &str, a: &OsString, b: &OsString| {
         args.push(OsString::from(flag));
         args.push(a.clone());
@@ -117,10 +117,25 @@ fn push_bwrap_base_args(args: &mut Vec<OsString>, seccomp_fd: Option<RawFd>) {
         "--dev",
         "/dev",
         "--size",
-        &TMPFS_SIZE_BYTES.to_string(),
+        &tmpfs_size_bytes.to_string(),
         "--tmpfs",
         "/tmp",
-        "--unshare-all",
+    ] {
+        args.push(OsString::from(tok));
+    }
+}
+
+pub(crate) fn push_isolation_flags(
+    args: &mut Vec<OsString>,
+    share_net: bool,
+    home: &str,
+    seccomp_fd: Option<RawFd>,
+) {
+    args.push(OsString::from("--unshare-all"));
+    if share_net {
+        args.push(OsString::from("--share-net"));
+    }
+    for tok in [
         "--unshare-user",
         "--disable-userns",
         "--cap-drop",
@@ -133,7 +148,7 @@ fn push_bwrap_base_args(args: &mut Vec<OsString>, seccomp_fd: Option<RawFd>) {
         "/usr/bin:/bin",
         "--setenv",
         "HOME",
-        "/tmp",
+        home,
         "--setenv",
         "LC_ALL",
         "C.UTF-8",
@@ -145,6 +160,11 @@ fn push_bwrap_base_args(args: &mut Vec<OsString>, seccomp_fd: Option<RawFd>) {
         args.push(OsString::from("--seccomp"));
         args.push(OsString::from(fd.to_string()));
     }
+}
+
+fn push_bwrap_base_args(args: &mut Vec<OsString>, seccomp_fd: Option<RawFd>) {
+    push_system_ro_binds_and_mounts(args, TMPFS_SIZE_BYTES);
+    push_isolation_flags(args, false, "/tmp", seccomp_fd);
 }
 
 /// Builds the bubblewrap command-line arguments matching the verified Arch/Omarchy
@@ -278,11 +298,12 @@ pub fn probe_sandbox_capabilities(bwrap_bin: &Path, systemd_run_bin: &Path) -> S
     }
 }
 
-async fn read_capped<R: AsyncRead + Unpin>(
+pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
     mut reader: R,
     captured: &mut Vec<u8>,
     truncated: &mut bool,
     max_bytes: usize,
+    stop_on_truncate: bool,
 ) -> Result<(), std::io::Error> {
     let mut buf = [0u8; 8192];
     loop {
@@ -296,12 +317,43 @@ async fn read_capped<R: AsyncRead + Unpin>(
             captured.extend_from_slice(&buf[..take]);
             if take < n {
                 *truncated = true;
+                if stop_on_truncate {
+                    break;
+                }
             }
         } else {
             *truncated = true;
+            if stop_on_truncate {
+                break;
+            }
         }
     }
     Ok(())
+}
+
+pub(crate) fn should_use_cgroup(
+    cgroup_mode: CgroupMode,
+    systemd_run_bin: &Path,
+) -> Result<bool, SandboxError> {
+    match cgroup_mode {
+        CgroupMode::Disabled => Ok(false),
+        CgroupMode::Required => {
+            if !is_executable_file(systemd_run_bin) {
+                return Err(SandboxError::Unavailable(format!(
+                    "systemd-run binary not found or not executable: {}",
+                    systemd_run_bin.display()
+                )));
+            }
+            if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+                return Err(SandboxError::Unavailable(
+                    "cgroup v2 controllers not available at /sys/fs/cgroup/cgroup.controllers"
+                        .to_string(),
+                ));
+            }
+            Ok(true)
+        }
+        CgroupMode::Auto => Ok(cgroup_env_plausible(systemd_run_bin)),
+    }
 }
 
 /// Builds the outer `Command`: `systemd-run --user --scope` when cgroup limiting is
@@ -311,23 +363,71 @@ async fn read_capped<R: AsyncRead + Unpin>(
 /// `bwrap --clearenv` is not enough: it clears the environment of the sandboxed program, but
 /// PID 1 of the sandbox is `bwrap` itself, and the program can read what `bwrap` was started
 /// with in `/proc/1/environ`. That would hand it the daemon's environment, API keys included.
-fn build_outer_command(use_cgroup: bool, spec: &BwrapSpec, bwrap_args: &[OsString]) -> Command {
+pub(crate) fn build_outer_command(
+    use_cgroup: bool,
+    systemd_run_bin: &Path,
+    bwrap_bin: &Path,
+    limits: &ResourceLimits,
+    bwrap_args: &[OsString],
+) -> (Command, Option<String>) {
     if use_cgroup {
         let unit = new_scope_unit_name();
-        let scope_args =
-            build_systemd_scope_args(&unit, &spec.resource_limits, &spec.bwrap_bin, bwrap_args);
-        let mut c = Command::new(&spec.systemd_run_bin);
+        let scope_args = build_systemd_scope_args(&unit, limits, bwrap_bin, bwrap_args);
+        let mut c = Command::new(systemd_run_bin);
         c.args(&scope_args).env_clear();
         for key in SYSTEMD_RUN_ENV {
             if let Some(value) = std::env::var_os(key) {
                 c.env(key, value);
             }
         }
-        c
+        (c, Some(unit))
     } else {
-        let mut c = Command::new(&spec.bwrap_bin);
+        let mut c = Command::new(bwrap_bin);
         c.args(bwrap_args).env_clear();
-        c
+        (c, None)
+    }
+}
+
+/// Installs the shared `pre_exec` hook:
+/// - Clears `FD_CLOEXEC` on `inherited_fds`, which `bwrap` takes by number (never
+///   hardcoding `dup2(..., 3)`, avoiding collisions with Rust's exec-error pipe).
+/// - Applies `RLIMIT_FSIZE` and `RLIMIT_NOFILE`. `RLIMIT_NPROC` is intentionally
+///   omitted because Linux counts all processes/threads per real UID across
+///   namespaces, which would block `bwrap`'s `clone()` on desktop hosts.
+/// - Optionally calls `setpgid(0, 0)` so callers without a cgroup scope can
+///   signal the whole process group.
+pub(crate) fn apply_pre_exec(
+    cmd: &mut Command,
+    inherited_fds: Vec<RawFd>,
+    rlimit_nofile: u64,
+    rlimit_fsize: u64,
+    set_pgid: bool,
+) {
+    unsafe {
+        cmd.pre_exec(move || {
+            for &fd in &inherited_fds {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            if set_pgid && libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let limits: &[(libc::__rlimit_resource_t, u64)] = &[
+                (libc::RLIMIT_FSIZE, rlimit_fsize),
+                (libc::RLIMIT_NOFILE, rlimit_nofile),
+            ];
+            for &(resource, val) in limits {
+                let rlim = libc::rlimit {
+                    rlim_cur: val,
+                    rlim_max: val,
+                };
+                if libc::setrlimit(resource, &rlim) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
     }
 }
 
@@ -369,63 +469,27 @@ pub async fn run_sandboxed(
 
     let bwrap_args = build_bwrap_args(spec, raw_seccomp_fd);
 
-    let use_cgroup = match spec.cgroup_mode {
-        CgroupMode::Disabled => false,
-        CgroupMode::Required => {
-            if !is_executable_file(&spec.systemd_run_bin) {
-                return Err(SandboxError::Unavailable(format!(
-                    "systemd-run binary not found or not executable: {}",
-                    spec.systemd_run_bin.display()
-                )));
-            }
-            if !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
-                return Err(SandboxError::Unavailable(
-                    "cgroup v2 controllers not available at /sys/fs/cgroup/cgroup.controllers"
-                        .to_string(),
-                ));
-            }
-            true
-        }
-        CgroupMode::Auto => cgroup_env_plausible(&spec.systemd_run_bin),
-    };
-
-    let mut cmd = build_outer_command(use_cgroup, spec, &bwrap_args);
+    let use_cgroup = should_use_cgroup(spec.cgroup_mode, &spec.systemd_run_bin)?;
+    let (mut cmd, _unit) = build_outer_command(
+        use_cgroup,
+        &spec.systemd_run_bin,
+        &spec.bwrap_bin,
+        &spec.resource_limits,
+        &bwrap_args,
+    );
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    unsafe {
-        cmd.pre_exec(move || {
-            // Clear FD_CLOEXEC on the exact kernel-assigned seccomp pipe FD without
-            // hardcoding dup2(..., 3), avoiding collisions with Rust's exec-error pipe.
-            if let Some(fd) = raw_seccomp_fd {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            // Note: RLIMIT_NPROC counts ALL processes/threads owned by the real UID across the
-            // host (even across PID/user namespaces), so setting RLIMIT_NPROC=64 causes bwrap's
-            // clone() to fail with EAGAIN on desktop hosts (>64 UID threads). Enforce FSIZE and
-            // NOFILE here (systemd-run --scope rejects Limit* service properties); per-sandbox
-            // PID limits are enforced via cgroup v2 TasksMax.
-            let limits: &[(libc::__rlimit_resource_t, u64)] = &[
-                (libc::RLIMIT_FSIZE, RLIMIT_FSIZE_VAL),
-                (libc::RLIMIT_NOFILE, RLIMIT_NOFILE_VAL),
-            ];
-            for &(resource, val) in limits {
-                let rlim = libc::rlimit {
-                    rlim_cur: val,
-                    rlim_max: val,
-                };
-                if libc::setrlimit(resource, &rlim) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
+    apply_pre_exec(
+        &mut cmd,
+        raw_seccomp_fd.into_iter().collect(),
+        RLIMIT_NOFILE_VAL,
+        RLIMIT_FSIZE_VAL,
+        false,
+    );
 
     let spawn_res = cmd.spawn();
     // Keep seccomp_fd alive strictly until after spawn() completes.
@@ -458,6 +522,7 @@ pub async fn run_sandboxed(
             &mut stdout_bytes,
             &mut stdout_truncated,
             MAX_OUTPUT_BYTES,
+            false,
         );
         tokio::pin!(out_fut);
         let err_fut = read_capped(
@@ -465,6 +530,7 @@ pub async fn run_sandboxed(
             &mut stderr_bytes,
             &mut stderr_truncated,
             MAX_OUTPUT_BYTES,
+            false,
         );
         tokio::pin!(err_fut);
 
@@ -539,6 +605,39 @@ pub async fn run_sandboxed(
     })
 }
 
+/// Asserts that `environ`, the contents of `/proc/1/environ` and `/proc/self/environ` read in a
+/// sandbox, hold nothing from this process beyond what `systemd-run` needs.
+#[cfg(test)]
+pub(crate) fn assert_only_sandbox_env(environ: &str, cgroup_mode: CgroupMode) {
+    assert!(
+        std::env::var_os("PATH").is_some(),
+        "the test needs a parent environment that could leak"
+    );
+    let allowed: &[&str] = match cgroup_mode {
+        // `systemd-run` adds INVOCATION_ID itself.
+        CgroupMode::Required => &[
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "INVOCATION_ID",
+        ],
+        _ => &[],
+    };
+    for entry in environ.split('\0').filter(|e| !e.is_empty()) {
+        let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+        let set_by_bwrap = match key {
+            "PATH" => value == "/usr/bin:/bin",
+            "HOME" => value == "/tmp" || value == "/home/aether",
+            "LC_ALL" => value == "C.UTF-8",
+            "PWD" => true,
+            _ => false,
+        };
+        assert!(
+            set_by_bwrap || allowed.contains(&key),
+            "the sandbox can read {key} from the daemon's environment"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -598,38 +697,6 @@ mod tests {
         assert_eq!(out.stdout, "inside-ok");
         assert!(!out.timed_out);
         assert!(!out.stdout_truncated);
-    }
-
-    /// Asserts that `environ`, the contents of `/proc/1/environ` and `/proc/self/environ` read
-    /// in a sandbox, hold nothing from this process beyond what `systemd-run` needs.
-    fn assert_only_sandbox_env(environ: &str, cgroup_mode: CgroupMode) {
-        assert!(
-            std::env::var_os("PATH").is_some(),
-            "the test needs a parent environment that could leak"
-        );
-        let allowed: &[&str] = match cgroup_mode {
-            // `systemd-run` adds INVOCATION_ID itself.
-            CgroupMode::Required => &[
-                "XDG_RUNTIME_DIR",
-                "DBUS_SESSION_BUS_ADDRESS",
-                "INVOCATION_ID",
-            ],
-            _ => &[],
-        };
-        for entry in environ.split('\0').filter(|e| !e.is_empty()) {
-            let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
-            let set_by_bwrap = match key {
-                "PATH" => value == "/usr/bin:/bin",
-                "HOME" => value == "/tmp",
-                "LC_ALL" => value == "C.UTF-8",
-                "PWD" => true,
-                _ => false,
-            };
-            assert!(
-                set_by_bwrap || allowed.contains(&key),
-                "the sandbox can read {key} from the daemon's environment"
-            );
-        }
     }
 
     #[tokio::test]

@@ -103,6 +103,138 @@ pub fn open_dir_path_nosymlink(path: &Path) -> Result<OwnedFd, SandboxError> {
         .map_err(|e| map_errno(&e, &path.display().to_string()))
 }
 
+/// Opens a regular file at `path` with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`,
+/// returning the opened `OwnedFd` and its `libc::stat` after verifying `S_ISREG`.
+///
+/// Rejects symlinks (`ELOOP` -> `PathEscape`), directories, FIFOs, and device nodes
+/// (`NonRegularFile`) without blocking.
+pub fn open_regular_file_nofollow(path: &Path) -> Result<(OwnedFd, libc::stat), SandboxError> {
+    if path.as_os_str().is_empty() {
+        return Err(SandboxError::PathEscape("file path is empty".to_string()));
+    }
+    let c_path = path_to_cstring(path)?;
+    let raw_fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(map_errno(
+            &std::io::Error::last_os_error(),
+            &path.display().to_string(),
+        ));
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    let st = fstat_fd(fd.as_raw_fd(), &path.display().to_string())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(SandboxError::NonRegularFile(path.display().to_string()));
+    }
+    Ok((fd, st))
+}
+
+fn fstat_fd(fd: RawFd, context: &str) -> Result<libc::stat, SandboxError> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } != 0 {
+        return Err(map_errno(&std::io::Error::last_os_error(), context));
+    }
+    Ok(unsafe { stat.assume_init() })
+}
+
+/// Reads a regular file at `path` without following a leaf symlink or blocking on FIFOs,
+/// bounded by `max_bytes`.
+///
+/// Opens with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`, verifies `fstat` is
+/// `S_ISREG`, and reads at most `max_bytes + 1` bytes (returning
+/// `SandboxError::SizeLimitExceeded` if larger).
+pub fn read_regular_file_nofollow(path: &Path, max_bytes: usize) -> Result<Vec<u8>, SandboxError> {
+    let (fd, _st) = open_regular_file_nofollow(path)?;
+    let file = File::from(fd);
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| map_errno(&e, &path.display().to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(SandboxError::SizeLimitExceeded { limit: max_bytes });
+    }
+    Ok(buf)
+}
+
+/// Validates that `path` is a real directory (no symlinks or magiclinks anywhere in
+/// the path via `open_confined_dir`), owned by `euid`, with mode `<= 0o700`
+/// (`mode & 0o077 == 0`), and returns the non-`O_PATH` directory `OwnedFd` suitable
+/// for `fstat` and `flock`.
+pub fn validate_dir_0700_owned(path: &Path, euid: u32) -> Result<OwnedFd, SandboxError> {
+    let fd = open_confined_dir(path)?;
+    let st = fstat_fd(fd.as_raw_fd(), &path.display().to_string())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(SandboxError::NonRegularFile(format!(
+            "not a directory: {}",
+            path.display()
+        )));
+    }
+    if st.st_uid != euid {
+        return Err(SandboxError::PermissionDenied(format!(
+            "directory {} owned by uid {}, expected {}",
+            path.display(),
+            st.st_uid,
+            euid
+        )));
+    }
+    let perm = st.st_mode & 0o777;
+    if (perm & 0o077) != 0 {
+        return Err(SandboxError::PermissionDenied(format!(
+            "directory {} has insecure mode {perm:o} (expected 0700 or stricter)",
+            path.display()
+        )));
+    }
+    Ok(fd)
+}
+
+/// Advisory cross-process exclusive lock on a validated `auth_home` directory FD
+/// backed by `flock(LOCK_EX | LOCK_NB)`, explicitly calling `flock(LOCK_UN)` on drop.
+pub struct AuthDirLock {
+    fd: OwnedFd,
+}
+
+impl AuthDirLock {
+    /// Attempts a non-blocking exclusive `flock` on an already-opened directory FD
+    /// (must be opened with `open_confined_dir`, never `O_PATH`).
+    ///
+    /// Returns `Ok(None)` on contention (`EWOULDBLOCK` / `EAGAIN`).
+    pub fn try_lock(fd: OwnedFd) -> Result<Option<Self>, SandboxError> {
+        let rc = unsafe { libc::flock(fd.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(Self { fd }));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK) || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Ok(None);
+        }
+        Err(map_errno(&err, "flock auth directory"))
+    }
+
+    /// Validates `path` with `validate_dir_0700_owned` and attempts a non-blocking
+    /// exclusive `flock`.
+    pub fn try_lock_path_0700(path: &Path, euid: u32) -> Result<Option<Self>, SandboxError> {
+        let fd = validate_dir_0700_owned(path, euid)?;
+        Self::try_lock(fd)
+    }
+
+    /// Returns the underlying locked directory descriptor.
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
+impl Drop for AuthDirLock {
+    fn drop(&mut self) {
+        let _ = unsafe { libc::flock(self.fd.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Pre-flight validation for relative paths inside a confined root.
 /// Rejects empty paths, absolute paths, `..` components, `.` alone, and NUL bytes.
 pub fn validate_rel_path(rel_path: &str) -> Result<PathBuf, SandboxError> {
@@ -176,6 +308,31 @@ pub fn read_confined_file(
     Ok(buf)
 }
 
+/// Opens the directory `rel` beneath `dir`, creating the missing parts of it with mode `0o700`.
+/// Refuses symlinks, and paths that lead out of `dir`. An empty `rel` stands for `dir` itself.
+pub(crate) fn create_dirs_beneath(mut dir: OwnedFd, rel: &Path) -> Result<OwnedFd, SandboxError> {
+    for comp in rel {
+        let c_comp = os_str_to_cstring(comp)?;
+        let mk_ret = unsafe { libc::mkdirat(dir.as_raw_fd(), c_comp.as_ptr(), 0o700) };
+        if mk_ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EEXIST) {
+                return Err(map_errno(&err, &comp.to_string_lossy()));
+            }
+        }
+        let dir_how = OpenHow {
+            // RESOLVE_NO_SYMLINKS rejects symlinks at every component with ELOOP;
+            // omitting O_NOFOLLOW avoids Linux reporting ENOTDIR on a symlinked directory.
+            flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
+            mode: 0,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+        };
+        dir = sys_openat2(dir.as_raw_fd(), &c_comp, &dir_how)
+            .map_err(|e| map_errno(&e, &comp.to_string_lossy()))?;
+    }
+    Ok(dir)
+}
+
 fn fsync_fd(fd: RawFd, context: &str) -> Result<(), SandboxError> {
     loop {
         let ret = unsafe { libc::fsync(fd) };
@@ -205,38 +362,12 @@ pub fn write_confined_file(
         return Err(SandboxError::SizeLimitExceeded { limit: max_bytes });
     }
     let clean = validate_rel_path(rel_path)?;
-    let mut parent_fd = open_confined_dir(root)?;
-
-    let mut components: Vec<&OsStr> = clean
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(seg) => Some(seg),
-            _ => None,
-        })
-        .collect();
-    let leaf = components
-        .pop()
-        .ok_or_else(|| SandboxError::PathEscape(format!("invalid path: {rel_path}")))?;
-
-    for comp in components {
-        let c_comp = os_str_to_cstring(comp)?;
-        let mk_ret = unsafe { libc::mkdirat(parent_fd.as_raw_fd(), c_comp.as_ptr(), 0o700) };
-        if mk_ret < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() != Some(libc::EEXIST) {
-                return Err(map_errno(&err, &comp.to_string_lossy()));
-            }
-        }
-        let dir_how = OpenHow {
-            // RESOLVE_NO_SYMLINKS rejects symlinks at every component with ELOOP;
-            // omitting O_NOFOLLOW avoids Linux reporting ENOTDIR on a symlinked directory.
-            flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64,
-            mode: 0,
-            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
-        };
-        parent_fd = sys_openat2(parent_fd.as_raw_fd(), &c_comp, &dir_how)
-            .map_err(|e| map_errno(&e, &comp.to_string_lossy()))?;
-    }
+    let (Some(parent), Some(leaf)) = (clean.parent(), clean.file_name()) else {
+        return Err(SandboxError::PathEscape(format!(
+            "invalid path: {rel_path}"
+        )));
+    };
+    let parent_fd = create_dirs_beneath(open_confined_dir(root)?, parent)?;
 
     let c_leaf = os_str_to_cstring(leaf)?;
     let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
@@ -480,5 +611,96 @@ mod tests {
             matches!(err, SandboxError::NonRegularFile(_)),
             "got {err:?}"
         );
+    }
+
+    #[test]
+    fn read_regular_file_nofollow_enforces_type_symlink_and_size() {
+        let dir = TempDir::new().unwrap();
+        let file_path = dir.path().join("ok.txt");
+        std::fs::write(&file_path, b"abcdef").unwrap();
+
+        assert_eq!(
+            read_regular_file_nofollow(&file_path, 6).unwrap(),
+            b"abcdef"
+        );
+        assert!(matches!(
+            read_regular_file_nofollow(&file_path, 5),
+            Err(SandboxError::SizeLimitExceeded { limit: 5 })
+        ));
+        assert!(matches!(
+            read_regular_file_nofollow(&dir.path().join("missing"), 64),
+            Err(SandboxError::NotFound(_))
+        ));
+
+        let link_path = dir.path().join("link.txt");
+        symlink(&file_path, &link_path).unwrap();
+        assert!(matches!(
+            read_regular_file_nofollow(&link_path, 64),
+            Err(SandboxError::PathEscape(_))
+        ));
+
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert!(matches!(
+            read_regular_file_nofollow(&sub, 64),
+            Err(SandboxError::NonRegularFile(_))
+        ));
+
+        let fifo = dir.path().join("hang.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            read_regular_file_nofollow(&fifo, 64),
+            Err(SandboxError::NonRegularFile(_))
+        ));
+    }
+
+    #[test]
+    fn validate_dir_0700_owned_and_auth_dir_lock_lifecycle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let euid = unsafe { libc::geteuid() };
+
+        // Insecure mode 0o755 rejected.
+        let bad = dir.path().join("bad");
+        std::fs::create_dir(&bad).unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            validate_dir_0700_owned(&bad, euid),
+            Err(SandboxError::PermissionDenied(_))
+        ));
+
+        // Symlinked directory rejected.
+        let good = dir.path().join("good");
+        std::fs::create_dir(&good).unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("link");
+        symlink(&good, &link).unwrap();
+        assert!(matches!(
+            validate_dir_0700_owned(&link, euid),
+            Err(SandboxError::PathEscape(_))
+        ));
+
+        // Wrong expected UID rejected.
+        assert!(matches!(
+            validate_dir_0700_owned(&good, euid.wrapping_add(1)),
+            Err(SandboxError::PermissionDenied(_))
+        ));
+
+        // Contention and release on drop.
+        let lock1 = AuthDirLock::try_lock_path_0700(&good, euid)
+            .unwrap()
+            .expect("first lock should succeed");
+        let lock2 = AuthDirLock::try_lock_path_0700(&good, euid).unwrap();
+        assert!(
+            lock2.is_none(),
+            "second concurrent lock must report contention"
+        );
+        drop(lock1);
+        let lock3 = AuthDirLock::try_lock_path_0700(&good, euid)
+            .unwrap()
+            .expect("lock after drop should succeed");
+        drop(lock3);
     }
 }

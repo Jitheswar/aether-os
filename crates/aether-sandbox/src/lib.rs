@@ -1,11 +1,20 @@
 pub mod bwrap;
 pub mod cgroup;
+pub mod cli_bwrap;
 pub mod openat2;
 pub mod seccomp;
 
 pub use bwrap::{probe_sandbox_capabilities, SandboxProbe};
 pub use cgroup::{probe_cgroup_v2, CgroupMode, ResourceLimits};
-pub use seccomp::SeccompMode;
+pub use cli_bwrap::{
+    default_cli_resource_limits, run_cli_sandboxed, validate_cli_executable, BindKind, BindMount,
+    CliSandboxOutput, CliSandboxSpec,
+};
+pub use openat2::{
+    open_confined_dir, open_regular_file_nofollow, read_regular_file_nofollow,
+    validate_dir_0700_owned, AuthDirLock,
+};
+pub use seccomp::{build_cli_seccomp_bpf, create_cli_seccomp_pipe, SeccompMode};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
