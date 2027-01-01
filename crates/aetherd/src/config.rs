@@ -349,8 +349,8 @@ fn cli_provider_config(
         binary: raw.binary.clone(),
         auth_home: raw.auth_home.clone(),
         args: raw.args.clone(),
-        // `codex` runs without the tools that reach anything, and its answer is dropped if it used
-        // one anyway. Nothing like that protects `agy` and `custom`, so there the user decides.
+        // `codex` is started without tools, and its answer is dropped if it used one anyway.
+        // Nothing like that protects `agy` and `custom`, so there the user decides.
         allow_unverified_tool_isolation: raw
             .allow_unverified_tool_isolation
             .unwrap_or(preset == crate::CliPreset::Codex),

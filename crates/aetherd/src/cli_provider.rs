@@ -770,9 +770,9 @@ fn unwrap_claude(text: &str) -> VendorReply {
     )
 }
 
-/// Whether an event of `codex` shows that it used a tool of its own. Its `exec`, which runs a
-/// script, counts even though a script reaches nothing by itself: not every tool that one calls
-/// has an event of its own.
+/// Whether an event of `codex` shows that it used a tool of its own. It is started without any, but
+/// a later version can bring new ones. `exec`, which runs a script, counts even if the events show
+/// nothing else: not every tool that a script calls has an event of its own.
 fn shows_codex_tool(event: &Value) -> bool {
     let only_text = ["agent_message", "reasoning", "todo_list", "error"];
     let item = event["item"]["type"].as_str();
@@ -973,14 +973,23 @@ const CLAUDE_ARGS: &[&str] = &[
     "json",
 ];
 
-/// Arguments that make `codex` answer once without the user's settings, and with its own tools
-/// switched off as far as possible. It doesn't start if it doesn't know one of the switches. The
-/// tools that are left can't show a file to the model, and its read-only sandbox refuses changes.
-/// A later version can bring new ones: see `shows_codex_tool`.
+/// Arguments that make `codex` answer once, without the user's settings and with its own tools
+/// switched off. `codex_models` takes away those that no switch reaches. It doesn't start if it
+/// doesn't know one of the switches, but a later version can bring new tools: see
+/// `shows_codex_tool`.
 const CODEX_ARGS: &[&str] = &[
     "exec",
     "-c",
     "check_for_update_on_startup=false",
+    "-c",
+    "tools.experimental_request_user_input.enabled=false",
+    // Texts about files and tools that the model doesn't have here.
+    "-c",
+    "skills.include_instructions=false",
+    "-c",
+    "include_permissions_instructions=false",
+    "-c",
+    "include_environment_context=false",
     "--ephemeral",
     "--ignore-user-config",
     "--ignore-rules",
@@ -1036,6 +1045,32 @@ const AGY_CONVERSATION_DIRS: &[&str] = &[
 
 /// Where `codex` finds the schema file inside the sandbox.
 const CODEX_SCHEMA_PATH: &str = "/tmp/aether-schema.json";
+
+/// Where `codex` finds its list of models inside the sandbox.
+const CODEX_MODELS_PATH: &str = "/tmp/aether-models.json";
+
+/// The list of models for `codex`, which takes the place of its own: only `model`, and no tools
+/// for it. In its own list, most models come with a tool that runs scripts, and no switch takes
+/// that one away.
+fn codex_models(model: &str) -> Vec<u8> {
+    let entry = json!({
+        "slug": model,
+        "tool_mode": "direct",
+        "shell_type": "disabled",
+        "experimental_supported_tools": [],
+        "base_instructions": CLI_PROTOCOL_INSTRUCTIONS,
+        "default_reasoning_summary": "none",
+        // The rest says nothing new, but it refuses a list without it.
+        "display_name": model,
+        "supported_reasoning_levels": [],
+        "support_verbosity": false,
+        "supported_in_api": true,
+        "visibility": "none",
+        "priority": 0,
+        "truncation_policy": { "mode": "tokens", "limit": 10_000 },
+    });
+    json!({ "models": [entry] }).to_string().into_bytes()
+}
 
 fn join_args(fixed: &[&str], rest: &[&str]) -> Vec<String> {
     fixed.iter().chain(rest).map(ToString::to_string).collect()
@@ -1389,11 +1424,20 @@ impl CliInferenceProvider {
                 )
             }
             CliPreset::Codex => {
-                // Never as a file on the host, where an agent could put another one in its place.
+                // Never as files on the host, where an agent could put others in their place.
                 files.push((CODEX_SCHEMA_PATH.into(), schema.into()));
+                files.push((CODEX_MODELS_PATH.into(), codex_models(model)));
                 join_args(
                     CODEX_ARGS,
-                    &["--output-schema", CODEX_SCHEMA_PATH, "-m", model, "-"],
+                    &[
+                        "-c",
+                        &format!("model_catalog_json=\"{CODEX_MODELS_PATH}\""),
+                        "--output-schema",
+                        CODEX_SCHEMA_PATH,
+                        "-m",
+                        model,
+                        "-",
+                    ],
                 )
             }
             CliPreset::Agy => join_args(AGY_ARGS, &["--json-schema", schema, "--model", model]),
@@ -2188,10 +2232,24 @@ mod tests {
             let is_off = |pair: &[String]| pair == ["--disable", feature];
             assert!(codex.args.windows(2).any(is_off), "{feature}");
         }
+        // Any other list of models brings tools that no switch takes away.
+        let models_arg = format!("model_catalog_json=\"{CODEX_MODELS_PATH}\"");
+        assert!(codex.args.contains(&models_arg));
+        let [schema, (models_path, models)] = &codex.files[..] else {
+            panic!("{:?}", codex.files);
+        };
         assert_eq!(
-            codex.files,
-            [(CODEX_SCHEMA_PATH.into(), CLI_TEXT_ONLY_SCHEMA_JSON.into())]
+            *schema,
+            (CODEX_SCHEMA_PATH.into(), CLI_TEXT_ONLY_SCHEMA_JSON.into())
         );
+        assert_eq!(models_path, Path::new(CODEX_MODELS_PATH));
+        let models: Value = serde_json::from_slice(models).unwrap();
+        assert_eq!(models["models"].as_array().unwrap().len(), 1);
+        let model = &models["models"][0];
+        assert_eq!(model["slug"], "some-model");
+        assert_eq!(model["tool_mode"], "direct");
+        assert_eq!(model["shell_type"], "disabled");
+        assert_eq!(model["experimental_supported_tools"], json!([]));
 
         let agy = invoke(CliPreset::Agy, Some("acct"), &[]);
         assert_eq!(mounts(&agy), [("/home/aether/.gemini".into(), true)]);

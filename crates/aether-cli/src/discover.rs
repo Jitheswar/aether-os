@@ -139,7 +139,7 @@ pub fn discover_with(env: &DiscoverEnv) -> DiscoveryReport {
             "Run `chmod 600 <config.json>` and `chmod 700 <auth_home>` before you start aetherd, which refuses looser modes.",
             "CLI providers share the host's network (bwrap --share-net). A vendor CLI can reach services on localhost, your LAN and cloud metadata addresses, and the daemon's HttpFetch rules do not apply to it.",
             "Give aetherd a login of its own, as README.md describes. Two programs that refresh the same login can sign each other out. A CLI can also change the settings in its login directory, and your own CLI would use them outside the sandbox.",
-            "codex and agy cannot switch off all of their own tools, so Goldfish agents cannot use them. aetherd switches off those of codex that reach anything, but none of agy. That is why a profile for agy needs `allow_unverified_tool_isolation: true`, which is left for you to set.",
+            "codex and agy have no option that switches off all of their own tools, so Goldfish agents cannot use them. aetherd takes away those of codex one by one, but none of agy. That is why a profile for agy needs `allow_unverified_tool_isolation: true`, which is left for you to set.",
         ]
         .map(String::from),
     );
