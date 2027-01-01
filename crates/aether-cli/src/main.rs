@@ -1,3 +1,4 @@
+mod discover;
 mod format;
 
 use aether_proto::{
@@ -1018,6 +1019,8 @@ enum SecretCommand {
 enum ProviderCommand {
     /// List configured inference provider profiles and circuit status
     List,
+    /// Find installed vendor CLIs and their logins, and suggest a config.json (changes nothing)
+    Discover,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1762,6 +1765,12 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
         },
         Command::Provider { command } => match command {
             ProviderCommand::List => SyscallRequest::ProviderList,
+            ProviderCommand::Discover => {
+                return Err(CliError::Protocol(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: "provider discover is executed locally, not as a syscall".to_string(),
+                }));
+            }
         },
         Command::Daemon { command } => match command {
             DaemonCommand::Health => SyscallRequest::DaemonHealth,
@@ -2005,6 +2014,15 @@ async fn run(cli: Cli) -> Result<u8, CliError> {
     } = &cli.command
     {
         return run_doctor(&cli, bwrap_bin.clone(), systemd_run_bin.clone()).await;
+    }
+
+    if let Command::Provider {
+        command: ProviderCommand::Discover,
+    } = &cli.command
+    {
+        let report = discover::discover_from_env();
+        println!("{}", report.format(cli.json));
+        return Ok(0);
     }
 
     let socket_path = resolve_socket_path(&cli)?;

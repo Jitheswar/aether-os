@@ -1862,3 +1862,132 @@ async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metric
     handle.shutdown();
     handle.wait().await.expect("clean daemon shutdown");
 }
+
+#[tokio::test]
+async fn v5_cuj33_provider_discover_offline_fifo_and_symlink_safety() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = Builder::new().prefix("ae").tempdir_in("/tmp").unwrap();
+    let root = tmp.path();
+    let mkdir = |name: &str| {
+        let path = root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    };
+    let program = |dir: &Path, content: &[u8]| {
+        let path = dir.join("claude");
+        fs::write(&path, content).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let (home, bin_dir) = (mkdir("home"), mkdir("bin"));
+    let shim_dir = mkdir("omarchy/agent-accounts/bin");
+    let accounts_dir = mkdir("state/omarchy/agents/accounts");
+    program(&bin_dir, &[b"\x7fELF".as_slice(), &[0; 128]].concat());
+    program(&shim_dir, b"#!/bin/sh\necho shim\n");
+
+    // Opening one of these credential files would block the command for good.
+    let (main, work) = (mkdir("login-main"), mkdir("login-work"));
+    for login in [
+        &main,
+        &work,
+        &mkdir("state/omarchy/agents/accounts/.pending"),
+    ] {
+        let fifo = login.join(".credentials.json");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success(), "mkfifo failed");
+    }
+    let claude_accounts = serde_json::json!({
+        "active": "main",
+        "seated": "main",
+        "accounts": [
+            { "id": "main", "label": "Main", "home": "", "primary": true, "login": main },
+            { "id": "work", "label": "Work", "home": "", "login": work },
+            { "id": ".pending", "login": accounts_dir.join(".pending") }
+        ]
+    });
+    let claude_json = accounts_dir.join("claude.json");
+    fs::write(claude_json, claude_accounts.to_string()).unwrap();
+    // This one is refused, because it is a symlink.
+    let codex_json = root.join("codex.json");
+    let codex_account = serde_json::json!({ "accounts": [{ "id": "x", "home": work }] });
+    fs::write(&codex_json, codex_account.to_string()).unwrap();
+    symlink(&codex_json, accounts_dir.join("codex.json")).unwrap();
+
+    let discover = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+            .args(["provider", "discover"])
+            .args(args)
+            .env("HOME", &home)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("PATH", std::env::join_paths([&shim_dir, &bin_dir]).unwrap())
+            // No daemon listens here.
+            .env("AETHER_SOCKET", root.join("none.sock"))
+            .env_remove("AETHER_STATE_DIR")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "stderr: {stderr}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let doc: serde_json::Value = serde_json::from_str(&discover(&["--json"])).unwrap();
+    let paths: Vec<_> = doc["binaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["provider"] == "claude")
+        .map(|b| b["path"].as_str().unwrap())
+        .collect();
+    assert!(paths.contains(&bin_dir.join("claude").to_str().unwrap()));
+    assert!(!paths.iter().any(|p| p.contains("agent-accounts")));
+    let accounts: Vec<_> = doc["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| serde_json::json!([a["provider"], a["id"], a["auth_home"], a["auth_home_valid"]]))
+        .collect();
+    assert_eq!(
+        accounts,
+        [
+            serde_json::json!(["claude", "main", main, true]),
+            serde_json::json!(["claude", "work", work, true]),
+        ]
+    );
+    let warnings = doc["warnings"].to_string();
+    let human = discover(&[]);
+    for expected in [
+        "codex.json",
+        "chmod 600",
+        "chmod 700",
+        "seat()",
+        "--share-net",
+    ] {
+        assert!(warnings.contains(expected), "{expected}: {warnings}");
+        assert!(human.contains(expected), "{expected}: {human}");
+    }
+
+    // A daemon starts with what it suggests. Any codex and agy on this host are left out, since
+    // their profiles wait for the user's opt-in.
+    let mut snippet = doc["config_snippet"].clone();
+    let providers = snippet["providers"].as_object_mut().unwrap();
+    providers.retain(|_, profile| profile["cli"]["preset"] == "claude");
+    let config = serde_json::from_value(snippet).unwrap();
+    let state_dir = mkdir("st");
+    let registry =
+        aetherd::config::file_config_to_registry_config(&config, &state_dir, |_| None).unwrap();
+    let handle = start_daemon(DaemonConfig {
+        socket_path: state_dir.join("aetherd.sock"),
+        state_dir,
+        provider_registry: Some(registry),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let out = run_aether(handle.socket_path(), &["provider", "list"]).await;
+    let list = String::from_utf8(out.stdout).unwrap();
+    for expected in ["UNVERIFIED", "LAST_ERR", "claude-main", "claude-work"] {
+        assert!(list.contains(expected), "{expected}: {list}");
+    }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
