@@ -17,11 +17,11 @@ pub enum LockError {
 
 /// Exclusive single-instance advisory lock backed by `flock(LOCK_EX | LOCK_NB)`.
 ///
-/// The lock file is created with mode `0o600` and `O_CLOEXEC`. It is **never**
-/// unlinked on `Drop`; releasing the lock happens solely by closing the fd so
-/// POSIX inode-unlink lock races cannot occur.
+/// The lock file is created with mode `0o600` and `O_CLOEXEC`. `Drop` unlocks it and
+/// closes the fd but **never** unlinks the file, so POSIX inode-unlink lock races
+/// cannot occur.
 pub struct InstanceLock {
-    _file: File,
+    file: File,
     path: PathBuf,
 }
 
@@ -65,7 +65,7 @@ impl InstanceLock {
         file.flush()?;
         file.sync_data()?;
 
-        Ok(Self { _file: file, path })
+        Ok(Self { file, path })
     }
 
     pub fn path(&self) -> &Path {
@@ -75,7 +75,10 @@ impl InstanceLock {
 
 impl Drop for InstanceLock {
     fn drop(&mut self) {
-        // Intentionally do NOT unlink self.path; closing self._file releases flock cleanly.
+        // Intentionally do NOT unlink self.path. Unlock explicitly instead of relying on close: a
+        // child forked by another thread shares this lock until it execs, so closing only our fd
+        // could leave it held and make an immediate restart fail with `AlreadyLocked`.
+        let _ = unsafe { libc::flock(self.file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -108,7 +111,20 @@ mod tests {
         // Lock file must still exist after drop (never unlinked).
         assert!(lock_path.exists());
 
-        // Re-acquiring succeeds once the fd is closed.
+        // Re-acquiring succeeds once the lock is dropped.
         let _lock2 = InstanceLock::acquire(&lock_path).unwrap();
+    }
+
+    #[test]
+    fn drop_releases_lock_while_a_forked_child_still_holds_the_fd() {
+        let dir = TempDir::new().unwrap();
+        let lock_path = dir.path().join("aetherd.lock");
+
+        let lock = InstanceLock::acquire(&lock_path).unwrap();
+        // A duplicate shares the open file description, like the fd a child holds before exec.
+        let _inherited = lock.file.try_clone().unwrap();
+        drop(lock);
+
+        let _lock2 = InstanceLock::acquire(&lock_path).expect("dropped lock must be free");
     }
 }
