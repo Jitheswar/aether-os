@@ -473,16 +473,23 @@ fn build_config_snippet(
         let Some(bin) = binaries.iter().find(|b| b.provider == preset) else {
             continue;
         };
-        let mut logins: Vec<(String, PathBuf)> = accounts
-            .iter()
-            .filter(|a| a.provider == preset && a.auth_home_valid)
-            .filter_map(|a| {
-                let name = format!("{preset}-{}", sanitize_profile_suffix(&a.id));
-                Some((name, a.auth_home.clone()?))
-            })
-            .collect();
-        for (_, auth_home) in &logins {
+        let mut logins: Vec<(String, PathBuf)> = Vec::new();
+        let usable = accounts.iter().filter(|a| a.auth_home_valid);
+        for account in usable.filter(|a| a.provider == preset) {
+            let Some(auth_home) = &account.auth_home else {
+                continue;
+            };
             check_login_file(preset, &auth_home.join(login_file), warnings);
+            // IDs that differ only in characters a profile name can't have get a number.
+            let base = format!("{preset}-{}", sanitize_profile_suffix(&account.id));
+            let mut name = base.clone();
+            for n in 2.. {
+                if logins.iter().all(|(taken, _)| *taken != name) {
+                    break;
+                }
+                name = format!("{base}-{n}");
+            }
+            logins.push((name, auth_home.clone()));
         }
 
         // Without a usable Omarchy account, suggest the CLI's default login directory.
@@ -898,6 +905,43 @@ mod tests {
                 ["allow_unverified_tool_isolation"],
             json!(false)
         );
+    }
+
+    #[test]
+    fn suggests_a_profile_for_every_account() {
+        let tmp = tempdir().unwrap();
+        let accounts_root = tmp.path().join("state/omarchy/agents/accounts");
+        fs::create_dir_all(&accounts_root).unwrap();
+        // Profile names allow fewer characters than account IDs.
+        let ids = ["me@work.com", "me-work.com", "Me@work.com", "me-work-com-2"];
+        let accounts = ids.map(|id| {
+            let login = tmp.path().join(id);
+            mkdir_0700(&login);
+            json!({ "id": id, "login": login })
+        });
+        let registry = json!({ "accounts": accounts }).to_string();
+        fs::write(accounts_root.join("claude.json"), registry).unwrap();
+        let claude = tmp.path().join("claude");
+        write_exec(&claude, b"\x7fELF");
+
+        let report = discover_with(&DiscoverEnv {
+            home: None,
+            xdg_state_home: Some(tmp.path().join("state")),
+            path_dirs: vec![],
+            standard_binaries: vec![("claude".to_string(), claude)],
+        });
+        let providers = report.config_snippet["providers"].as_object().unwrap();
+        for (name, id) in [
+            ("claude-me-work-com", "me@work.com"),
+            ("claude-me-work-com-2", "me-work.com"),
+            ("claude-me-work-com-3", "Me@work.com"),
+            ("claude-me-work-com-2-2", "me-work-com-2"),
+        ] {
+            let profile = &providers[name];
+            assert_eq!(profile["cli"]["auth_home"], json!(tmp.path().join(id)));
+            assert_eq!(profile["model_aliases"], json!({ name: "sonnet" }));
+        }
+        assert_eq!(providers.len(), ids.len());
     }
 
     #[test]
