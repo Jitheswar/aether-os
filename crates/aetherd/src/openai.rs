@@ -1,8 +1,8 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use aether_kernel::infer::{
     FinishReason, InferenceMessage, InferenceProvider, InferenceRequest, InferenceResponse,
@@ -13,6 +13,8 @@ use aether_proto::MessageRole;
 use reqwest::{Client, Url};
 use serde_json::{json, Value};
 use uuid::Uuid;
+
+use crate::breaker::CircuitBreaker;
 
 pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_RETRIES: u32 = 3;
@@ -240,160 +242,6 @@ fn jittered_backoff(base: Duration, attempt: u32) -> Duration {
     let rand_u64 = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
     let jitter_ms = rand_u64 % (max_jitter_ms + 1);
     exp.saturating_add(Duration::from_millis(jitter_ms))
-}
-
-#[derive(Debug)]
-enum BreakerState {
-    Closed { consecutive_failures: u32 },
-    Open { opened_at: Instant },
-    HalfOpen { probe_in_flight: bool },
-}
-
-struct CircuitBreaker {
-    state: Mutex<BreakerState>,
-    failure_threshold: u32,
-    cooldown: Duration,
-}
-
-impl CircuitBreaker {
-    fn new(failure_threshold: u32, cooldown: Duration) -> Self {
-        Self {
-            state: Mutex::new(BreakerState::Closed {
-                consecutive_failures: 0,
-            }),
-            failure_threshold: failure_threshold.max(1),
-            cooldown,
-        }
-    }
-
-    fn is_open(&self) -> bool {
-        let Ok(st) = self.state.lock() else {
-            return false;
-        };
-        matches!(&*st, BreakerState::Open { opened_at } if opened_at.elapsed() < self.cooldown)
-            || matches!(
-                &*st,
-                BreakerState::HalfOpen {
-                    probe_in_flight: true
-                }
-            )
-    }
-
-    fn allow_request(self: &Arc<Self>) -> Result<Option<ProbeGuard>, KernelError> {
-        let mut st = self
-            .state
-            .lock()
-            .map_err(|_| KernelError::InferenceFailed("circuit breaker poisoned".into()))?;
-        match &*st {
-            BreakerState::Closed { .. } => Ok(None),
-            BreakerState::Open { opened_at } => {
-                if opened_at.elapsed() >= self.cooldown {
-                    *st = BreakerState::HalfOpen {
-                        probe_in_flight: true,
-                    };
-                    Ok(Some(ProbeGuard {
-                        breaker: Arc::clone(self),
-                        resolved: false,
-                    }))
-                } else {
-                    Err(KernelError::InferenceUnavailable(
-                        "OpenAI circuit breaker is open".to_string(),
-                    ))
-                }
-            }
-            BreakerState::HalfOpen { probe_in_flight } => {
-                if *probe_in_flight {
-                    Err(KernelError::InferenceUnavailable(
-                        "OpenAI circuit breaker half-open probe already in flight".to_string(),
-                    ))
-                } else {
-                    *st = BreakerState::HalfOpen {
-                        probe_in_flight: true,
-                    };
-                    Ok(Some(ProbeGuard {
-                        breaker: Arc::clone(self),
-                        resolved: false,
-                    }))
-                }
-            }
-        }
-    }
-
-    fn record_success(&self) {
-        if let Ok(mut st) = self.state.lock() {
-            *st = BreakerState::Closed {
-                consecutive_failures: 0,
-            };
-        }
-    }
-
-    fn record_upstream_failure(&self) {
-        if let Ok(mut st) = self.state.lock() {
-            match *st {
-                BreakerState::Closed {
-                    consecutive_failures,
-                } => {
-                    let next = consecutive_failures.saturating_add(1);
-                    if next >= self.failure_threshold {
-                        *st = BreakerState::Open {
-                            opened_at: Instant::now(),
-                        };
-                    } else {
-                        *st = BreakerState::Closed {
-                            consecutive_failures: next,
-                        };
-                    }
-                }
-                BreakerState::HalfOpen { .. } | BreakerState::Open { .. } => {
-                    *st = BreakerState::Open {
-                        opened_at: Instant::now(),
-                    };
-                }
-            }
-        }
-    }
-
-    fn reset_aborted_probe(&self) {
-        if let Ok(mut st) = self.state.lock() {
-            if matches!(*st, BreakerState::HalfOpen { .. }) {
-                *st = BreakerState::Open {
-                    opened_at: Instant::now(),
-                };
-            }
-        }
-    }
-}
-
-/// RAII guard ensuring a cancelled or dropped HalfOpen probe resets cleanly to `Open`.
-struct ProbeGuard {
-    breaker: Arc<CircuitBreaker>,
-    resolved: bool,
-}
-
-impl ProbeGuard {
-    fn succeed(mut self) {
-        self.resolved = true;
-        self.breaker.record_success();
-    }
-
-    fn fail(mut self) {
-        self.resolved = true;
-        self.breaker.record_upstream_failure();
-    }
-
-    fn neutral(mut self) {
-        // E.g. 4xx client error on a probe means upstream IS reachable.
-        self.resolved = true;
-        self.breaker.record_success();
-    }
-}
-
-impl Drop for ProbeGuard {
-    fn drop(&mut self) {
-        if !self.resolved {
-            self.breaker.reset_aborted_probe();
-        }
-    }
 }
 
 /// HTTP client implementing `InferenceProvider` against an OpenAI-compatible `/chat/completions` endpoint

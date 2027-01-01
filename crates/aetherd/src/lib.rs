@@ -1,5 +1,6 @@
 pub mod audit;
 pub mod backup;
+pub mod breaker;
 pub mod config;
 pub mod daemon;
 pub mod lock;
