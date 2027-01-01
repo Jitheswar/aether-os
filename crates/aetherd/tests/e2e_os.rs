@@ -2091,6 +2091,91 @@ async fn regression_failed_audit_write_does_not_stop_revoke_or_kill() {
     assert_eq!(last_three, "DaemonShutdown,AgentRevoked,CapRevoked");
 }
 
+/// A finished step is paid for, however its turn ends. What a turn had cost used to be saved only when
+/// it completed, so a restart gave the agent back the tokens of a turn that was cancelled or failed.
+#[tokio::test]
+async fn regression_restart_does_not_give_back_spent_tokens() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let handle = boot_daemon(state_dir.clone()).await;
+    let sock = handle.socket_path().to_path_buf();
+    let state_db = Connection::open(state_dir.join("state.db")).unwrap();
+    let saved = |agent_id: AgentId| -> i64 {
+        state_db
+            .query_row(
+                "SELECT token_budget_used FROM agents WHERE agent_id = ?1",
+                [agent_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap()
+    };
+
+    // Saved while the turn still runs, so not even a crash gives it back.
+    let sleep = CapabilityScope::Exec {
+        allowed_bins: vec!["/usr/bin/sleep".into()],
+        workdir: ws.clone(),
+        ro_binds: vec![ws],
+        rw_binds: vec![],
+    };
+    let (cancelled, _) = spawn_on(&sock, None, &["m"], vec![sleep]).await;
+    let (socket, request) = (
+        sock.clone(),
+        ask(
+            cancelled,
+            r#"[[tokens:3000]] [[tool:exec:{"bin":"/usr/bin/sleep","args":["20"]}]]"#,
+        ),
+    );
+    let turn = tokio::spawn(async move { call_ok(&socket, request).await });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while saved(cancelled) < 3000 {
+        assert!(Instant::now() < deadline, "the step was not saved");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(!turn.is_finished());
+    let pause = SyscallRequest::PauseAgent {
+        agent_id: cancelled,
+    };
+    call_ok(&sock, pause).await;
+    let cancelled_cost = match turn.await.unwrap() {
+        ResponsePayload::AskResult {
+            outcome: AskOutcome::Cancelled,
+            tokens_used,
+            ..
+        } => tokens_used,
+        other => panic!("unexpected {other:?}"),
+    };
+
+    // If the charge can't be saved, it still counts, and nothing more can be spent until it is.
+    state_db
+        .execute_batch(
+            "CREATE TRIGGER no_charge BEFORE UPDATE OF token_budget_used ON agents
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        )
+        .unwrap();
+    let (failed, _) = spawn_on(&sock, None, &["m"], vec![]).await;
+    let mut failed_cost = 0;
+    for _ in 0..2 {
+        let err = call_err(&sock, ask(failed, "[[tokens:3000]]")).await;
+        assert!(err.message.contains("simulated write failure"), "{err:?}");
+        let used = inspect(&sock, failed).await.0.token_budget_used;
+        assert!(used >= 3000 && (failed_cost == 0 || used == failed_cost));
+        failed_cost = used;
+    }
+    assert_eq!(saved(failed), 0);
+    state_db.execute_batch("DROP TRIGGER no_charge;").unwrap();
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+    let handle = boot_daemon(state_dir).await;
+    for (agent_id, cost) in [(cancelled, cancelled_cost), (failed, failed_cost)] {
+        assert_eq!(inspect(&sock, agent_id).await.0.token_budget_used, cost);
+    }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
 /// With nowhere to write, as on a full disk, a revoke and a kill must still take effect. They must
 /// be saved and audited once that works again, or a restart would undo them.
 #[tokio::test]

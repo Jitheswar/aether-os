@@ -356,8 +356,9 @@ struct RunRecord {
     stderr_bytes: usize,
 }
 
-/// The tasks that run vendor CLIs and charge for them. Shutdown waits for them, so that every CLI
-/// is gone, every `auth_home` is unlocked and every run is audited before the audit log closes.
+/// The tasks that run vendor CLIs, and those that save what a turn has cost. Shutdown waits for them,
+/// so that every CLI is gone, every `auth_home` is unlocked and every run is audited before the audit
+/// log closes.
 pub struct ActiveSupervisors {
     /// `None` once shutdown has started to wait. No CLI may start after that.
     tasks: Mutex<Option<JoinSet<()>>>,

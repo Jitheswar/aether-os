@@ -867,11 +867,11 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
         let shutdown_ms = read_now_ms(&task_ctx, task_ctx.daemon_uid);
         let st_shut = task_ctx.state.clone();
-        // The last chance to save a revoke or kill that could not be saved before.
+        // The last chance to save a revoke, kill or charge that could not be saved before.
         if let Ok(Err(e)) =
             tokio::task::spawn_blocking(move || st_shut.save_last_seen_ms(shutdown_ms)).await
         {
-            tracing::error!(error = %e, "state.db not writable at shutdown; any unsaved revoke or kill is undone at the next start");
+            tracing::error!(error = %e, "state.db not writable at shutdown; any unsaved revoke, kill or charge is undone at the next start");
         }
 
         let _ = task_ctx
@@ -904,8 +904,8 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     })
 }
 
-/// Keeps retrying revokes, kills and their audit entries that could not be written, for example
-/// because the disk was full. Any other write saves them too, but an idle daemon makes none.
+/// Keeps retrying what could not be written, for example because the disk was full: revokes, kills,
+/// their audit entries, and charges. Any other write saves them too, but an idle daemon makes none.
 async fn retry_failed_writes(ctx: Arc<DaemonCtx>) {
     let interval = Duration::from_secs(5);
     while tokio::time::timeout(interval, ctx.shutdown.cancelled())

@@ -350,6 +350,7 @@ systemctl --user enable --now aetherd.service
 - Goldfish agents remain barred from `FsWrite`, `Exec`, `SemFsWrite`, `Delegate`, mutating `Net`, checkpoint/rewind/fork, `VcmCompact`, autonomous triggers, `AgentTopUpBudget`, `SecretUse`, and vendor CLI profiles with `allow_unverified_tool_isolation: true`.
 - An agent's `Exec` never has a network. Only vendor CLIs run with `--share-net`, through a runner of their own that no syscall or tool can reach directly.
 - A sandboxed run ends only when none of its processes is left, also after a timeout or a cancellation.
+- The tokens of a finished step stay spent. `state.db` gets them right after the model has answered, so an agent doesn't get them back when its turn is cancelled or fails, or when `aetherd` restarts.
 - No sandboxed program can read the environment that `aetherd` was started with, apart from the two variables that `systemd-run --user` needs.
 - The stderr and raw stdout of a vendor CLI never reach an error, `audit.db`, a `KernelEvent`, a log line, `ProviderList` or VCM pages.
 - `audit.db` and `state.db` (`user_version = 5`) run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL`. `AgentPrune` never modifies `audit.db`.
@@ -426,10 +427,10 @@ Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
 - `cargo fmt --all -- --check` — passed
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings)
-- `cargo test --workspace` — **311 passed, 0 failed, 0 ignored**
+- `cargo test --workspace` — **312 passed, 0 failed, 0 ignored**
   - `aether-proto`: 17 passed
   - `aether-sandbox`: 58 passed
   - `aether-kernel`: 63 passed
-  - `aetherd`: 144 passed (97 lib + 47 `e2e_os`)
+  - `aetherd`: 145 passed (97 lib + 48 `e2e_os`)
   - `aether-cli`: 29 passed (22 bin + 7 `e2e_cli`)
 - `Cargo.lock` contains only the 5 workspace crate version bumps (`4.0.0 -> 5.0.0`); zero external dependency changes.

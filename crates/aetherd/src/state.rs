@@ -342,7 +342,7 @@ type UnsavedChange = (
 #[derive(Clone)]
 pub struct StateStore {
     conn: Arc<Mutex<Connection>>,
-    /// Revokes and kills that are in force but could not be saved, oldest first.
+    /// Revokes, kills and charges that are in force but could not be saved, oldest first.
     unsaved: Arc<Mutex<Vec<UnsavedChange>>>,
     db_path: PathBuf,
 }
@@ -428,9 +428,11 @@ impl StateStore {
             .to_str()
             .ok_or_else(|| KernelError::InvalidInput("backup path is not valid UTF-8".into()))?;
         let conn = self.lock_conn()?;
-        // Restoring a backup must not bring back a revoked capability or a killed agent.
+        // Restoring a backup must not bring back a revoked capability, a killed agent or spent tokens.
         self.save_unsaved(&conn).map_err(|e| {
-            KernelError::Storage(format!("no backup while a revoke or kill is unsaved: {e}"))
+            KernelError::Storage(format!(
+                "no backup while a revoke, kill or charge is unsaved: {e}"
+            ))
         })?;
         conn.execute("VACUUM INTO ?1", params![dest_str])
             .map_err(db_err)?;
@@ -443,8 +445,8 @@ impl StateStore {
             .map_err(|_| KernelError::Storage("state.db mutex poisoned".to_string()))
     }
 
-    /// Runs `f` in a transaction. Revokes and kills that could not be saved go first, and if they
-    /// still can't be, `f` doesn't run: nothing may be saved on top of rows that still show a
+    /// Runs `f` in a transaction. Revokes, kills and charges that could not be saved go first, and if
+    /// they still can't be, `f` doesn't run: nothing may be saved on top of rows that still show a
     /// revoked capability or a killed agent as live.
     fn with_tx<T, F>(&self, now_ms: i64, f: F) -> Result<T, KernelError>
     where
@@ -455,8 +457,8 @@ impl StateStore {
         self.run_tx(&conn, now_ms, f)
     }
 
-    /// Like `with_tx`, for a revoke or kill. Those are already in force in the kernel, so if `f`
-    /// can't be saved now, for example because the disk is full, it is kept and saved later.
+    /// Like `with_tx`, for a revoke, kill or charge. Those are already in force in the kernel, so if
+    /// `f` can't be saved now, for example because the disk is full, it is kept and saved later.
     fn with_tx_or_retry_later<T, F>(&self, now_ms: i64, f: F) -> Result<T, KernelError>
     where
         F: Fn(&Connection) -> Result<T, KernelError> + Send + 'static,
@@ -472,7 +474,7 @@ impl StateStore {
         res
     }
 
-    /// Saves the revokes and kills that could not be saved before, if there are any.
+    /// Saves the revokes, kills and charges that could not be saved before, if there are any.
     pub fn retry_unsaved(&self) -> Result<(), KernelError> {
         let conn = self.lock_conn()?;
         self.save_unsaved(&conn)
@@ -488,7 +490,7 @@ impl StateStore {
         })?;
         tracing::info!(
             count = unsaved.len(),
-            "saved revokes and kills that failed to save before"
+            "saved revokes, kills or charges that failed to save before"
         );
         unsaved.clear();
         Ok(())
@@ -655,6 +657,25 @@ impl StateStore {
                 "UPDATE agents SET state = ?1, updated_at_ms = ?2
                  WHERE agent_id = ?3 AND state NOT IN ('Terminated', 'Preempted')",
                 params![state_to_str(state), now_ms, agent_id.to_string()],
+            )
+            .map_err(db_err)?;
+            Ok(())
+        })
+    }
+
+    /// Saves how many tokens the kernel has charged an agent in all. If this fails, it is retried
+    /// later.
+    pub fn save_budget_used(
+        &self,
+        agent_id: AgentId,
+        budget_used: u64,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        self.with_tx_or_retry_later(now_ms, move |conn| {
+            conn.execute(
+                "UPDATE agents SET token_budget_used = ?1, updated_at_ms = ?2
+                 WHERE agent_id = ?3 AND state NOT IN ('Terminated', 'Preempted')",
+                params![budget_used as i64, now_ms, agent_id.to_string()],
             )
             .map_err(db_err)?;
             Ok(())
@@ -3517,7 +3538,7 @@ mod tests {
     }
 
     #[test]
-    fn unsaved_revoke_is_saved_by_a_retry_a_backup_or_the_shutdown() {
+    fn unsaved_revoke_and_charge_are_saved_by_a_retry_a_backup_or_the_shutdown() {
         type Save = fn(&StateStore, &Path) -> Result<(), KernelError>;
         let saves: [(&str, Save); 4] = [
             ("retry", |s, _| s.retry_unsaved()),
@@ -3539,16 +3560,20 @@ mod tests {
             let sql = |sql: &str| store.lock_conn().unwrap().execute_batch(sql).unwrap();
             sql("CREATE TRIGGER full_disk BEFORE UPDATE ON daemon_meta
                  BEGIN SELECT RAISE(ABORT, 'simulated full disk'); END;");
+            let saved = |store: &StateStore| {
+                let state = store.load_all().unwrap();
+                (state.caps[0].revoked, state.agents[0].token_budget_used)
+            };
             assert!(store.mark_caps_revoked(&[cap.cap_id], 20).is_err());
+            assert!(store.save_budget_used(agent.agent_id, 77, 21).is_err());
             assert!(save(&store, &backup).is_err(), "{name}");
-            assert!(!store.load_all().unwrap().caps[0].revoked, "{name}");
+            assert_eq!(saved(&store), (false, agent.token_budget_used), "{name}");
 
             sql("DROP TRIGGER full_disk;");
             save(&store, &backup).unwrap();
-            assert!(store.load_all().unwrap().caps[0].revoked, "{name}");
+            assert_eq!(saved(&store), (true, 77), "{name}");
             if name == "backup" {
-                let restored = StateStore::open(&backup).unwrap();
-                assert!(restored.load_all().unwrap().caps[0].revoked);
+                assert_eq!(saved(&StateStore::open(&backup).unwrap()), (true, 77));
             }
         }
     }

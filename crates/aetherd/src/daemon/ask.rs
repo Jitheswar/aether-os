@@ -218,28 +218,32 @@ pub(crate) fn charge_failed_cli_runs(
     if !charged {
         return 0;
     }
+    save_budget_used(ctx, agent_id);
+    tokens
+}
 
-    // The charge counts from now on, even if it can't be saved.
+/// Saves what the kernel has charged the agent. Call it after every `charge_tokens` in a turn: the
+/// tokens are spent, so neither the end of the turn nor a restart may give them back. It goes on in
+/// the background, even if the turn is dropped.
+fn save_budget_used(ctx: &DaemonCtx, agent_id: AgentId) {
     let (kernel, state) = (ctx.kernel.clone(), ctx.state.clone());
     let mutation_lock = ctx.mutation_lock.clone();
     ctx.active_supervisors.spawn(async move {
         let _mut = mutation_lock.lock().await;
-        let agent = lock_kernel(&kernel).ok().and_then(|k| {
-            k.get_agent(agent_id)
-                .map(|a| (a.token_budget_used, a.state))
-        });
-        let Some((used, agent_state)) = agent else {
+        let agent = lock_kernel(&kernel)
+            .ok()
+            .and_then(|k| k.get_agent(agent_id));
+        let Some(agent) = agent else {
             return;
         };
         let saved = tokio::task::spawn_blocking(move || {
-            state.update_agent_budget_and_state(agent_id, used, agent_state, now)
+            state.save_budget_used(agent_id, agent.token_budget_used, agent.updated_at_ms)
         })
         .await;
         if !matches!(saved, Ok(Ok(()))) {
-            tracing::error!(%agent_id, "the charge for a failed CLI run could not be saved");
+            tracing::error!(%agent_id, "the tokens that the agent has used could not be saved yet");
         }
     });
-    tokens
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -763,6 +767,7 @@ pub(crate) async fn handle_ask_inner(
             )
             .await;
         }
+        save_budget_used(ctx, agent_id);
 
         if resp.ran_out_before_answer() {
             let limit = req_for_budget.max_tokens;

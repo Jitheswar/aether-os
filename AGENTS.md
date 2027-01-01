@@ -99,7 +99,7 @@ A syscall that changes state takes these steps, in this order. Copy `handle_agen
 
 Apply before you audit. In the other order, a failed audit write returns early and leaves the change in SQLite but not in the running daemon. Some older handlers, such as `SpawnAgent` and `CapGrant`, still audit first. Don't copy them.
 
-`CapRevoke` and `KillAgent` are the exception: they apply first, then write, because a full disk must not keep a capability or an agent alive. `with_tx_or_retry_later` and `audit_critical_or_retry_later` keep what they can't write and retry it. `StateStore::with_tx` saves those changes before its own, so make every new write to `state.db` through it.
+`CapRevoke`, `KillAgent` and the tokens that a turn has used are the exception: they apply first, then write, because a full disk must not keep a capability or an agent alive, or make a step free. `with_tx_or_retry_later` and `audit_critical_or_retry_later` keep what they can't write and retry it. `StateStore::with_tx` saves those changes before its own, so make every new write to `state.db` through it.
 
 ### Locks
 
@@ -112,6 +112,7 @@ Apply before you audit. In the other order, a failed audit write returns early a
 - An agent can be paused, killed or rewound at any `.await` in its turn. Before writing its state afterwards, check that `current_turn_gen` hasn't changed, the turn isn't cancelled, and the agent is still `Inferring` or `WaitingTool`. Without that check, a killed agent comes back to life.
 - Get the model and effort of a request from `ProviderRegistry::resolve`, and let `ModelChoice::or` fill in what the question leaves to its agent. Otherwise an effort can end up with a model that it wasn't chosen for.
 - Every tool call the model makes needs a tool reply in the history, even if the call was cancelled.
+- Charge a step as soon as the model has answered, and call `save_budget_used` right after it. A turn that is cancelled or fails never reaches its end, so a charge that is only saved there is gone after a restart.
 - When a vendor CLI fails and a fallback takes over, `complete_routed` tells your `authorize_fallback` closure how many runs to charge for. Charge them there with `charge_failed_cli_runs`, not after the fallback has answered, because the turn can end before that.
 - A vendor CLI keeps its `auth_home` locked until every process in its sandbox is gone. Whatever has to happen after a run belongs in `CliInferenceProvider::supervise`, which finishes even if the turn is dropped.
 
