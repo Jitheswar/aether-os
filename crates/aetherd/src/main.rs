@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use aether_kernel::infer::CassetteMode;
+use aether_proto::Effort;
 use aether_sandbox::{CgroupMode, ResourceLimits, SeccompMode};
 use aetherd::backup::{restore_backup_dir, verify_backup_dir};
 use aetherd::config::{
@@ -175,6 +176,14 @@ fn openai_config(file_cfg: &FileConfig) -> Result<ProviderConfig, String> {
         api_key,
         model,
     })
+}
+
+/// The default effort for the provider of `openai_config`. Profiles in the config file have theirs.
+fn llm_effort(file_cfg: &FileConfig) -> Result<Option<Effort>, String> {
+    match env_nonempty("AETHER_LLM_EFFORT") {
+        Some(s) => s.trim().parse().map(Some),
+        None => Ok(file_cfg.llm_effort),
+    }
 }
 
 fn resolve_provider(
@@ -385,6 +394,14 @@ async fn main() {
             }
         };
 
+    let default_effort = match llm_effort(&file_cfg) {
+        Ok(effort) => effort,
+        Err(msg) => {
+            tracing::error!(error = %msg, "invalid AETHER_LLM_EFFORT");
+            std::process::exit(1);
+        }
+    };
+
     let seccomp_mode = match cli.seccomp_mode {
         Some(SeccompModeArg::Required) => SeccompMode::Required,
         Some(SeccompModeArg::Disabled) => SeccompMode::Disabled,
@@ -444,6 +461,7 @@ async fn main() {
         state_dir,
         socket_path,
         provider,
+        default_effort,
         provider_registry,
         max_concurrent_turns: cli
             .max_concurrent_turns

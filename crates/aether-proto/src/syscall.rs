@@ -2,7 +2,7 @@ use crate::types::{
     default_legacy_protocol_version, is_supported_protocol_version, AgentId, AgentInfo,
     AgentPruneResult, AgentRole, ApprovalDecision, ApprovalId, ApprovalStatus, AskOutcome,
     AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupManifest, BackupVerifyResult,
-    CapId, CapabilityRecord, CapabilityScope, CheckpointId, CheckpointInfo, DaemonStatus,
+    CapId, CapabilityRecord, CapabilityScope, CheckpointId, CheckpointInfo, DaemonStatus, Effort,
     ErrorCode, HealthReport, HttpMethod, KernelEvent, MetricsSnapshot, PageId,
     PendingApprovalRecord, ProviderProfileInfo, SecretMetadata, SecretString, SemFsHit, SwarmId,
     SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmTaskSpec, SwarmWorkerResult, TriggerId,
@@ -134,6 +134,8 @@ pub enum SyscallRequest {
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]
+        effort: Option<Effort>,
+        #[serde(default)]
         max_calls_per_minute: Option<u32>,
     },
     ListAgents,
@@ -157,6 +159,8 @@ pub enum SyscallRequest {
         recall_k: Option<usize>,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        effort: Option<Effort>,
     },
     CapGrant {
         agent_id: AgentId,
@@ -257,6 +261,8 @@ pub enum SyscallRequest {
         ttl_secs: Option<u64>,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        effort: Option<Effort>,
     },
     DaemonHealth,
     DaemonMetrics,
@@ -348,6 +354,8 @@ pub enum SyscallRequest {
         #[serde(default)]
         model: Option<String>,
         #[serde(default)]
+        effort: Option<Effort>,
+        #[serde(default)]
         max_calls_per_minute: Option<u32>,
     },
     VcmCompact {
@@ -356,6 +364,8 @@ pub enum SyscallRequest {
         max_summary_tokens: Option<u32>,
         #[serde(default)]
         model: Option<String>,
+        #[serde(default)]
+        effort: Option<Effort>,
     },
     ApprovalList {
         agent_id: Option<AgentId>,
@@ -399,6 +409,15 @@ pub enum SyscallRequest {
         add_tokens: u64,
         #[serde(default)]
         resume_if_preempted: bool,
+    },
+    /// Changes the model and effort that an agent uses from its next turn on. What is left out
+    /// stays, except that an effort doesn't outlast the model it was chosen for.
+    AgentSetModel {
+        agent_id: AgentId,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        effort: Option<Effort>,
     },
     AuditQuery {
         agent_id: Option<AgentId>,
@@ -603,6 +622,7 @@ mod tests {
                 ttl_secs: Some(600),
                 require_approval: false,
                 model: Some("fast-1".into()),
+                effort: Some(Effort::High),
                 max_calls_per_minute: Some(60),
             },
             SyscallRequest::ListAgents,
@@ -617,6 +637,7 @@ mod tests {
                 recall_query: Some("notes".into()),
                 recall_k: Some(3),
                 model: Some("fast-1".into()),
+                effort: Some(Effort::Low),
             },
             SyscallRequest::CapGrant {
                 agent_id: aid,
@@ -706,6 +727,7 @@ mod tests {
                 recall_k: Some(3),
                 ttl_secs: Some(60),
                 model: Some("fast-1".into()),
+                effort: Some(Effort::Max),
             },
             SyscallRequest::DaemonHealth,
             SyscallRequest::DaemonMetrics,
@@ -771,6 +793,7 @@ mod tests {
                     recall_query: None,
                     recall_k: None,
                     model: Some("fast-1".into()),
+                    effort: Some(Effort::Off),
                 }],
                 ttl_secs: Some(60),
             },
@@ -803,6 +826,7 @@ mod tests {
                 ttl_secs: Some(3600),
                 require_approval: true,
                 model: Some("fast-1".into()),
+                effort: Some(Effort::Xhigh),
                 max_calls_per_minute: Some(60),
             },
             SyscallRequest::VcmCompact {
@@ -810,6 +834,7 @@ mod tests {
                 preserve_recent_pages: Some(4),
                 max_summary_tokens: Some(128),
                 model: Some("fast-1".into()),
+                effort: Some(Effort::Minimal),
             },
             SyscallRequest::ApprovalList {
                 agent_id: Some(aid),
@@ -855,6 +880,11 @@ mod tests {
                 agent_id: aid,
                 add_tokens: 500,
                 resume_if_preempted: true,
+            },
+            SyscallRequest::AgentSetModel {
+                agent_id: aid,
+                model: Some("fast-1".into()),
+                effort: Some(Effort::High),
             },
             SyscallRequest::AuditQuery {
                 agent_id: Some(aid),
@@ -927,6 +957,7 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             model: None,
+            effort: None,
         };
         let ok = ResponsePayload::AgentUpdated(info);
         let back_ok: ResponsePayload =
@@ -1163,6 +1194,7 @@ mod tests {
                     created_at_ms: 1,
                     updated_at_ms: 2,
                     model: None,
+                    effort: None,
                 },
                 checkpoint_id: CheckpointId::new(),
                 deleted_pages: 4,
@@ -1184,6 +1216,7 @@ mod tests {
                     created_at_ms: 3,
                     updated_at_ms: 3,
                     model: None,
+                    effort: None,
                 },
                 capabilities: vec![],
                 copied_pages: 5,
@@ -1279,6 +1312,8 @@ mod tests {
                 fallback_model: None,
                 unverified_tool_isolation: false,
                 last_error_class: None,
+                default_effort: Some(Effort::Medium),
+                efforts: vec![Effort::Medium, Effort::High],
             }]),
             ResponsePayload::AgentBudgetToppedUp {
                 agent: AgentInfo {
@@ -1295,6 +1330,7 @@ mod tests {
                     created_at_ms: 1,
                     updated_at_ms: 2,
                     model: Some("det-1".into()),
+                    effort: Some(Effort::Medium),
                 },
                 added_tokens: 500,
                 resumed: true,
@@ -1496,6 +1532,7 @@ mod tests {
             SyscallRequest::SpawnAgent {
                 require_approval: false,
                 model: None,
+                effort: None,
                 max_calls_per_minute: None,
                 ..
             }
@@ -1530,7 +1567,11 @@ mod tests {
             .unwrap();
         assert!(matches!(
             ask_env.syscall,
-            SyscallRequest::Ask { model: None, .. }
+            SyscallRequest::Ask {
+                model: None,
+                effort: None,
+                ..
+            }
         ));
 
         let legacy_http = serde_json::json!({
@@ -1599,5 +1640,36 @@ mod tests {
                 ..
             }
         ));
+
+        // Requests of clients that don't know about effort levels. SpawnAgent and Ask are above.
+        let id = AgentId::new();
+        let without_effort = [
+            serde_json::json!({ "DelegateGoldfish": {
+                "parent_agent_id": id, "cap_id": null, "name": null, "system_prompt": "",
+                "prompt": "p", "token_budget": 10, "max_steps": null, "path_bounds": null,
+                "recall_query": null, "recall_k": null, "ttl_secs": null, "model": "m"
+            }}),
+            serde_json::json!({ "AgentFork": {
+                "source_agent_id": id, "checkpoint_id": null, "name": "f", "token_budget": 10,
+                "priority": null, "initial_scopes": [], "ttl_secs": null, "model": "m"
+            }}),
+            serde_json::json!({ "VcmCompact": {
+                "agent_id": id, "preserve_recent_pages": null, "max_summary_tokens": null,
+                "model": "m"
+            }}),
+        ];
+        for json in without_effort {
+            let request: SyscallRequest = serde_json::from_value(json).unwrap();
+            assert!(
+                matches!(
+                    &request,
+                    SyscallRequest::DelegateGoldfish { model: Some(m), effort: None, .. }
+                    | SyscallRequest::AgentFork { model: Some(m), effort: None, .. }
+                    | SyscallRequest::VcmCompact { model: Some(m), effort: None, .. }
+                    if m == "m"
+                ),
+                "{request:?}"
+            );
+        }
     }
 }

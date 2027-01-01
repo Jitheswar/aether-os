@@ -2,14 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use aether_kernel::infer::ToolCallRequest;
+use aether_kernel::infer::{ModelChoice, ToolCallRequest};
+use aether_kernel::sched::is_quiescent;
 use aether_kernel::secret::MAX_SECRETS;
 use aether_kernel::trigger::{MAX_TRIGGERS, MAX_TRIGGERS_PER_AGENT};
 use aether_kernel::vcm::{ContextSwapStore, VcmPage, DEFAULT_CHARS_PER_TOKEN_MILLI};
 use aether_kernel::{KernelError, KillAgentResult, PreparedSpawn};
 use aether_proto::{
     AgentId, AgentInfo, AgentPruneResult, AgentRole, AgentState, ApprovalDecision, ApprovalId,
-    ApprovalStatus, CapId, CapabilityRecord, CapabilityScope, CheckpointId, CheckpointInfo,
+    ApprovalStatus, CapId, CapabilityRecord, CapabilityScope, CheckpointId, CheckpointInfo, Effort,
     MessageRole, PageId, PendingApprovalRecord, PruneSkippedAgent, SecretMetadata, SecretString,
     SwarmId, SwarmInfo, SwarmMemberInfo, SwarmPostView, SwarmState, TriggerId, TriggerInfo,
     TriggerKind, TriggerState, VcmZone,
@@ -162,8 +163,8 @@ fn insert_agent_row(
         "INSERT INTO agents (
             agent_id, name, role, parent_id, state, priority,
             token_budget_total, token_budget_used, max_context_tokens,
-            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli, model
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli, model, effort
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(agent_id) DO UPDATE SET
             name = excluded.name,
             role = excluded.role,
@@ -175,7 +176,8 @@ fn insert_agent_row(
             max_context_tokens = excluded.max_context_tokens,
             current_turn = excluded.current_turn,
             updated_at_ms = excluded.updated_at_ms,
-            model = excluded.model
+            model = excluded.model,
+            effort = excluded.effort
          WHERE agents.state NOT IN ('Terminated', 'Preempted')",
         params![
             agent.agent_id.to_string(),
@@ -192,6 +194,7 @@ fn insert_agent_row(
             agent.updated_at_ms,
             clamped,
             agent.model,
+            agent.effort.map(Effort::as_str),
         ],
     )
     .map_err(db_err)?;
@@ -935,7 +938,8 @@ impl StateStore {
                 .prepare(
                     "SELECT agent_id, name, role, parent_id, state, priority,
                             token_budget_total, token_budget_used, max_context_tokens,
-                            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli, model
+                            current_turn, created_at_ms, updated_at_ms, chars_per_token_milli, model,
+                            effort
                      FROM agents
                      ORDER BY created_at_ms ASC, agent_id ASC",
                 )
@@ -956,6 +960,7 @@ impl StateStore {
                 let updated_at_ms: i64 = row.get(11).map_err(db_err)?;
                 let chars_per_token_milli: u32 = row.get(12).map_err(db_err)?;
                 let model: Option<String> = row.get(13).map_err(db_err)?;
+                let effort: Option<String> = row.get(14).map_err(db_err)?;
                 let agent_id = AgentId(parse_uuid(&aid_s, "agent_id")?);
                 agent_calibrations.insert(agent_id, chars_per_token_milli.clamp(1000, 8000));
 
@@ -976,6 +981,9 @@ impl StateStore {
                     created_at_ms,
                     updated_at_ms,
                     model,
+                    effort: effort
+                        .map(|s| s.parse().map_err(KernelError::Storage))
+                        .transpose()?,
                 });
             }
             drop(rows);
@@ -2623,6 +2631,33 @@ impl StateStore {
         Ok(count.max(0) as u64)
     }
 
+    /// Saves a new model and effort for an agent. `insert_agent_row` leaves a `Preempted` one alone.
+    pub fn persist_agent_model(
+        &self,
+        agent_id: AgentId,
+        choice: &ModelChoice,
+        now_ms: i64,
+    ) -> Result<(), KernelError> {
+        self.with_tx(now_ms, |conn| {
+            let changed = conn
+                .execute(
+                    "UPDATE agents SET model = ?1, effort = ?2, updated_at_ms = ?3
+                     WHERE agent_id = ?4 AND state != 'Terminated'",
+                    params![
+                        choice.model,
+                        choice.effort.map(Effort::as_str),
+                        now_ms,
+                        agent_id.to_string()
+                    ],
+                )
+                .map_err(db_err)?;
+            if changed != 1 {
+                return Err(KernelError::AgentNotFound(agent_id));
+            }
+            Ok(())
+        })
+    }
+
     // ---- v4.0 Budget Top-Up ----
 
     /// Dedicated transactional `UPDATE` for `AgentTopUpBudget` (never calls `insert_agent_row`).
@@ -2649,13 +2684,7 @@ impl StateStore {
                 return Err(KernelError::AgentNotFound(agent_id));
             };
             let state = str_to_state(&state_s)?;
-            if !matches!(
-                state,
-                AgentState::Ready
-                    | AgentState::Paused
-                    | AgentState::Interrupted
-                    | AgentState::Preempted
-            ) {
+            if !is_quiescent(state) {
                 return Err(KernelError::AgentNotReady { agent_id, state });
             }
             if total_i64 < 0 || total_i64.checked_add(add_i64).is_none() {
@@ -3080,6 +3109,7 @@ mod tests {
                     ttl_secs: Some(3600),
                     require_approval: false,
                     model: None,
+                    effort: None,
                     max_calls_per_minute: None,
                 },
                 1000,
@@ -3166,6 +3196,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             model: None,
+            effort: None,
         };
 
         let a_ready = mk("ready", AgentState::Ready);
@@ -3227,6 +3258,7 @@ mod tests {
                     ttl_secs: Some(3600),
                     require_approval: false,
                     model: None,
+                    effort: None,
                     max_calls_per_minute: None,
                 },
                 1000,
@@ -3315,6 +3347,7 @@ mod tests {
                     ttl_secs: Some(3600),
                     require_approval: false,
                     model: None,
+                    effort: None,
                     max_calls_per_minute: None,
                 },
                 1000,
@@ -3364,6 +3397,7 @@ mod tests {
                     ttl_secs: Some(3600),
                     require_approval: false,
                     model: None,
+                    effort: None,
                     max_calls_per_minute: None,
                 },
                 1000,
@@ -3407,6 +3441,7 @@ mod tests {
             created_at_ms: 100,
             updated_at_ms,
             model: Some("gpt-4o-mini".into()),
+            effort: None,
         }
     }
 
@@ -3525,16 +3560,18 @@ mod tests {
 
         let mut agent = mk_test_agent("m-agent", AgentState::Ready, None, 100);
         agent.model = Some("anthropic/claude".into());
+        agent.effort = Some(Effort::Max);
         store.save_agent(&agent).unwrap();
         let cap = mk_test_cap(agent.agent_id, None, Some(12));
         store.save_cap(&cap, 101).unwrap();
 
         let loaded = store.load_all().unwrap();
-        assert_eq!(loaded.agents[0].model.as_deref(), Some("anthropic/claude"));
+        assert_eq!(loaded.agents, [agent.clone()]);
         assert_eq!(loaded.caps[0].max_calls_per_minute, Some(12));
 
-        // ON CONFLICT DO UPDATE updates both fields.
+        // ON CONFLICT DO UPDATE updates all three fields.
         agent.model = Some("openai/gpt-4o".into());
+        agent.effort = Some(Effort::Off);
         agent.updated_at_ms = 200;
         store.save_agent(&agent).unwrap();
         let mut cap2 = cap.clone();
@@ -3542,8 +3579,32 @@ mod tests {
         store.save_cap(&cap2, 201).unwrap();
 
         let loaded2 = store.load_all().unwrap();
-        assert_eq!(loaded2.agents[0].model.as_deref(), Some("openai/gpt-4o"));
+        assert_eq!(loaded2.agents, [agent.clone()]);
         assert_eq!(loaded2.caps[0].max_calls_per_minute, Some(30));
+
+        // An agent that ran out of budget can get another model, but not a dead one.
+        store
+            .update_agent_state(agent.agent_id, AgentState::Preempted, 210)
+            .unwrap();
+        let choice = ModelChoice {
+            model: None,
+            effort: Some(Effort::Xhigh),
+        };
+        store
+            .persist_agent_model(agent.agent_id, &choice, 220)
+            .unwrap();
+        let loaded3 = store.load_all().unwrap();
+        assert_eq!(ModelChoice::of_agent(&loaded3.agents[0]), choice);
+        assert_eq!(loaded3.agents[0].state, AgentState::Preempted);
+        store
+            .lock_conn()
+            .unwrap()
+            .execute("UPDATE agents SET state = 'Terminated'", [])
+            .unwrap();
+        assert!(matches!(
+            store.persist_agent_model(agent.agent_id, &choice, 240),
+            Err(KernelError::AgentNotFound(_))
+        ));
 
         // > u32::MAX rejected by load_all.
         {

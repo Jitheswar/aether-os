@@ -1,3 +1,4 @@
+use crate::infer::ModelChoice;
 use crate::KernelError;
 use aether_proto::{AgentId, AgentInfo, AgentRole, AgentState};
 use std::cmp::Reverse;
@@ -43,6 +44,14 @@ pub fn is_legal_transition(from: AgentState, to: AgentState) -> bool {
                 AgentState::Interrupted,
                 AgentState::Ready | AgentState::Terminated
             )
+    )
+}
+
+/// Whether no turn is running that could still change the agent.
+pub fn is_quiescent(state: AgentState) -> bool {
+    matches!(
+        state,
+        AgentState::Ready | AgentState::Paused | AgentState::Interrupted | AgentState::Preempted
     )
 }
 
@@ -555,6 +564,22 @@ impl Scheduler {
         }
     }
 
+    pub(crate) fn set_model(
+        &mut self,
+        agent_id: AgentId,
+        choice: ModelChoice,
+        now_ms: i64,
+    ) -> Result<AgentInfo, KernelError> {
+        let entry = self
+            .agents
+            .get_mut(&agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        entry.info.model = choice.model;
+        entry.info.effort = choice.effort;
+        entry.info.updated_at_ms = now_ms;
+        Ok(entry.info.clone())
+    }
+
     /// Monotonically increases `token_budget_total` for a quiescent root `Elephant`,
     /// optionally reviving `Preempted -> Ready` with a refreshed `turn_token`.
     pub fn top_up_budget(
@@ -578,13 +603,7 @@ impl Scheduler {
                 "AgentTopUpBudget is allowed only on root Elephant agents".to_string(),
             ));
         }
-        if !matches!(
-            entry.info.state,
-            AgentState::Ready
-                | AgentState::Paused
-                | AgentState::Interrupted
-                | AgentState::Preempted
-        ) {
+        if !is_quiescent(entry.info.state) {
             return Err(KernelError::AgentNotReady {
                 agent_id,
                 state: entry.info.state,
@@ -759,6 +778,7 @@ mod tests {
             created_at_ms: 0,
             updated_at_ms: 0,
             model: None,
+            effort: None,
         }
     }
 

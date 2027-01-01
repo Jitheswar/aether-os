@@ -1,7 +1,9 @@
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use aether_kernel::infer::{InferenceMessage, InferenceRequest, COMPACTION_SYSTEM_PROMPT};
+use aether_kernel::infer::{
+    InferenceMessage, InferenceRequest, ModelChoice, COMPACTION_SYSTEM_PROMPT,
+};
 use aether_kernel::vcm::{
     estimate_tokens_with_milli, DEFAULT_CHARS_PER_TOKEN_MILLI, DEFAULT_COMPACT_PRESERVE_PAGES,
     MIN_COMPACT_SUMMARY_TOKENS,
@@ -297,12 +299,10 @@ pub(crate) async fn handle_agent_fork(
     initial_scopes: Vec<CapabilityScope>,
     ttl_secs: Option<u64>,
     require_approval: bool,
-    model: Option<String>,
+    choice: ModelChoice,
     max_calls_per_minute: Option<u32>,
 ) -> Result<ResponsePayload, ProtocolError> {
-    if let Some(m) = model.as_deref() {
-        aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
-    }
+    choice.validate().map_err(map_kernel_err)?;
     if initial_scopes
         .iter()
         .any(|s| matches!(s, CapabilityScope::BoardAccess { .. }))
@@ -404,7 +404,13 @@ pub(crate) async fn handle_agent_fork(
 
         let mut prepared = {
             let k = lock_kernel(&ctx.kernel)?;
-            let src_model = k.get_agent(source_agent_id).and_then(|a| a.model.clone());
+            let source = k
+                .get_agent(source_agent_id)
+                .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(source_agent_id)))?;
+            let choice = choice.or(ModelChoice::of_agent(&source));
+            ctx.provider_registry
+                .resolve(&choice)
+                .map_err(map_kernel_err)?;
             k.prepare_spawn_agent(
                 SpawnAgentParams {
                     name,
@@ -420,7 +426,8 @@ pub(crate) async fn handle_agent_fork(
                     path_bounds: None,
                     ttl_secs: ttl_secs.or(Some(DEFAULT_TTL_SECS)),
                     require_approval,
-                    model: model.or(src_model),
+                    model: choice.model,
+                    effort: choice.effort,
                     max_calls_per_minute,
                 },
                 now_ms,
@@ -513,17 +520,15 @@ pub(crate) async fn handle_vcm_compact(
     agent_id: AgentId,
     preserve_recent_pages: Option<usize>,
     max_summary_tokens: Option<u32>,
-    requested_model: Option<String>,
+    asked: ModelChoice,
 ) -> Result<ResponsePayload, ProtocolError> {
-    if let Some(m) = requested_model.as_deref() {
-        aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
-    }
+    asked.validate().map_err(map_kernel_err)?;
     let preserve = preserve_recent_pages.unwrap_or(DEFAULT_COMPACT_PRESERVE_PAGES);
     let now_ms = read_now_ms(ctx, actor_uid);
 
     // Check eligibility & read Infer cap + priority (bypasses Infer.require_approval: operator syscall).
     // Do NOT charge rate quota yet — wait until TurnGate is acquired and we know compaction will run.
-    let (agent_priority, effective_model) = {
+    let (agent_priority, effective_model, effort) = {
         let k = lock_kernel(&ctx.kernel)?;
         let agent = k
             .get_agent(agent_id)
@@ -542,10 +547,10 @@ pub(crate) async fn handle_vcm_compact(
         }
         k.verify_tool_groups_complete(agent_id)
             .map_err(map_kernel_err)?;
-        let effective_model = requested_model
-            .clone()
-            .or_else(|| agent.model.clone())
-            .unwrap_or_else(|| ctx.provider_registry.default_model().to_string());
+        let (effective_model, effort) = ctx
+            .provider_registry
+            .resolve(&asked.or(ModelChoice::of_agent(&agent)))
+            .map_err(map_kernel_err)?;
         let (_resolved_infer, _cap_rec, _) = k
             .resolve_infer_cap_for_model(agent_id, &effective_model, now_ms)
             .map_err(map_kernel_err)?;
@@ -558,7 +563,7 @@ pub(crate) async fn handle_vcm_compact(
                 remaining: 0,
             }));
         }
-        (agent.priority, effective_model)
+        (agent.priority, effective_model, effort)
     };
 
     // Acquire TurnPermit before entering Inferring.
@@ -866,6 +871,7 @@ pub(crate) async fn handle_vcm_compact(
 
     let req = InferenceRequest {
         model: effective_model.clone(),
+        effort,
         messages: vec![
             InferenceMessage {
                 role: MessageRole::System,
@@ -934,6 +940,11 @@ pub(crate) async fn handle_vcm_compact(
 
     let step_tokens = compute_step_tokens(&routed, &req_for_budget, &resp);
     let tokens_charged = step_tokens.saturating_add(failed_run_tokens);
+    let no_summary_reason = if resp.ran_out_before_answer() {
+        format!("the model used up its limit of {max_tokens} tokens before it wrote a summary (thinking counts too): choose a lower effort or raise max_summary_tokens")
+    } else {
+        "compaction LLM returned empty summary".to_string()
+    };
     let raw_summary = resp.content.unwrap_or_default().trim().to_string();
     let empty_summary = raw_summary.is_empty();
     let summary_content = format!("{wrapper_prefix}{raw_summary}{wrapper_suffix}");
@@ -1017,7 +1028,7 @@ pub(crate) async fn handle_vcm_compact(
                 summary_tokens: 0,
                 tokens_charged,
                 budget_remaining: budget_total.saturating_sub(budget_used_after),
-                reason: Some("compaction LLM returned empty summary".to_string()),
+                reason: Some(no_summary_reason),
             }));
         } else {
             let prepared_res = {

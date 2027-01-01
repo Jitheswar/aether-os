@@ -2,15 +2,15 @@
 
 ## Overview
 
-`aether-proto` (v5.0.0) is the leaf wire-protocol crate shared by `aether-kernel`, `aetherd`, and `aether-cli`. It has no workspace dependencies, contains zero `unsafe` blocks, and defines all identifier types, safe-Rust `SecretString`, 10 `CapabilityScope` variants, protocol v6 RPC envelopes, syscall request/response enums (60 requests / 56 responses), 13 error codes, telemetry DTOs, and the length-prefixed JSON framing codec used over the Unix Domain Socket (UDS).
+`aether-proto` (v5.0.0) is the leaf wire-protocol crate shared by `aether-kernel`, `aetherd`, and `aether-cli`. It has no workspace dependencies, contains zero `unsafe` blocks, and defines all identifier types, safe-Rust `SecretString`, 10 `CapabilityScope` variants, protocol v6 RPC envelopes, syscall request/response enums (61 requests / 56 responses), 13 error codes, telemetry DTOs, and the length-prefixed JSON framing codec used over the Unix Domain Socket (UDS).
 
 ## File Map
 
 | File | Responsibility |
 | :--- | :--- |
 | `src/lib.rs` | Re-exports `codec`, `syscall`, and `types` items at the crate root. |
-| `src/types.rs` | Protocol version constants (`PROTOCOL_VERSION = 6`), core newtypes (`AgentId`, `CapId`, `PageId`, `SwarmId`, `CheckpointId`, `ApprovalId`, `TriggerId`), safe-Rust `SecretString`, lifecycle/role/zone/HTTP/swarm/approval/trigger enums, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), 13 `ErrorCode`s (incl. `RateLimited`), and DTO structs (incl. `SecretMetadata`, `ProviderProfileInfo`, `ProviderHealth`, `PruneSkippedAgent`, `AgentPruneResult`, `CheckpointInfo`, `VcmCompactResult`, `PendingApprovalRecord`, `TriggerInfo`, `SwarmInfo`, `SwarmMemberInfo`, `SwarmPostView`, `SwarmTaskSpec`, `SwarmWorkerResult`, `BackupVerifyResult`, `MetricsSnapshot`, `HealthReport`, `SandboxCapabilities`, `BackupManifest`, `AuditCheckpointRecord`, `AgentInfo`, `CapabilityRecord`, `VcmPageInfo`, `VcmInspectInfo`, `SemFsHit`, `KernelEvent`, `AuditEntryView`, `AuditVerifyResult`, `DaemonStatus`). |
-| `src/syscall.rs` | RPC envelopes (`RequestEnvelope`, `ResponseEnvelope`, `RawRequestHeader`, `ProtocolError`, `SyscallResponse`) and the `SyscallRequest` (60 variants) / `ResponsePayload` (56 variants) enums. |
+| `src/types.rs` | Protocol version constants (`PROTOCOL_VERSION = 6`), core newtypes (`AgentId`, `CapId`, `PageId`, `SwarmId`, `CheckpointId`, `ApprovalId`, `TriggerId`), safe-Rust `SecretString`, lifecycle/role/zone/HTTP/swarm/approval/trigger enums, the `Effort` levels, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), 13 `ErrorCode`s (incl. `RateLimited`), and DTO structs (incl. `SecretMetadata`, `ProviderProfileInfo`, `ProviderHealth`, `PruneSkippedAgent`, `AgentPruneResult`, `CheckpointInfo`, `VcmCompactResult`, `PendingApprovalRecord`, `TriggerInfo`, `SwarmInfo`, `SwarmMemberInfo`, `SwarmPostView`, `SwarmTaskSpec`, `SwarmWorkerResult`, `BackupVerifyResult`, `MetricsSnapshot`, `HealthReport`, `SandboxCapabilities`, `BackupManifest`, `AuditCheckpointRecord`, `AgentInfo`, `CapabilityRecord`, `VcmPageInfo`, `VcmInspectInfo`, `SemFsHit`, `KernelEvent`, `AuditEntryView`, `AuditVerifyResult`, `DaemonStatus`). |
+| `src/syscall.rs` | RPC envelopes (`RequestEnvelope`, `ResponseEnvelope`, `RawRequestHeader`, `ProtocolError`, `SyscallResponse`) and the `SyscallRequest` (61 variants) / `ResponsePayload` (56 variants) enums. |
 | `src/codec.rs` | Sync `encode_frame` / `decode_frame` and async Tokio `read_frame` / `write_frame` enforcing `MAX_FRAME_BYTES`. |
 
 ## Wire Framing & Protocol v6 Compatibility
@@ -21,7 +21,8 @@ Frames use a 4-byte big-endian `u32` payload length prefix followed by UTF-8 JSO
 - `PROTOCOL_VERSION: u16 = 6` (`v0.1 = 1`, `v1.0 = 2`, `v2.0 = 3`, `v3.0 = 4`, `v4.0 = 5`, `v5.0 = 6`). `RequestEnvelope` and `ResponseEnvelope` default missing `protocol_version` to `1` (`default_legacy_protocol_version()`).
 - `RawRequestHeader` performs two-phase decoding: `is_supported_protocol_version` / `check_version()` validates `1..=PROTOCOL_VERSION` (`1..=6`) before deserializing `syscall: serde_json::Value`, returning `ErrorCode::UnsupportedProtocolVersion` on `0` or `>= 7`. Server responses carry `protocol_version = 6`.
 - Backward-compatible `#[serde(default)]` v5.0 additions:
-  - `ProviderProfileInfo.unverified_tool_isolation: bool` defaults to `false`, and `ProviderProfileInfo.last_error_class: Option<String>` to `None`.
+  - `ProviderProfileInfo.unverified_tool_isolation: bool` defaults to `false`, `last_error_class: Option<String>` and `default_effort: Option<Effort>` to `None`, and `efforts: Vec<Effort>` to empty.
+  - `AgentInfo.effort` and `SwarmTaskSpec.effort` (`Option<Effort>`) default to `None`, as does `effort` on `SpawnAgent`/`AgentFork`/`Ask`/`VcmCompact`/`DelegateGoldfish`.
   - `MetricsSnapshot` v5.0 fields (`cli_spawns_total`, `cli_failures_total`, `cli_output_truncations_total`, `cli_auth_lock_wait_ms_total`) default to `0`.
 - Backward-compatible `#[serde(default)]` v4.0 additions:
   - `CapabilityScope::Infer.allowed_models: Vec<String>` defaults to empty (unrestricted).
@@ -35,9 +36,11 @@ Frames use a 4-byte big-endian `u32` payload length prefix followed by UTF-8 JSO
 
 ## Key v5.0 Additions
 
-- **`ProviderProfileInfo`**: `unverified_tool_isolation` marks a vendor CLI profile without a guarantee that the CLI has no tools of its own, and `last_error_class` names the last way its CLI failed. Paths of the binary and the login directory are never part of it.
+- **`Effort`**: how much a model thinks before it answers. `Off` (`"none"`), `Minimal`, `Low`, `Medium`, `High`, `Xhigh` and `Max` in `Effort::ALL`, with the same names in JSON, `Display` and `FromStr`.
+- **1 New Syscall (`SyscallRequest`, 60 -> 61)**: `AgentSetModel` changes the model and the effort of an agent, and answers with `AgentUpdated`.
+- **`ProviderProfileInfo`**: `default_effort` is the level for whoever chooses none, and `efforts` lists the levels that can be chosen. `unverified_tool_isolation` marks a vendor CLI profile without a guarantee that the CLI has no tools of its own, and `last_error_class` names the last way its CLI failed. Paths of the binary and the login directory are never part of it.
 - **MetricsSnapshot (46 fields -> 50 Prometheus series)**: 44 scalar `u64` fields + 2 `LatencyStats` structs (`inference_latency`, `exec_latency`, each expanding to `_count`, `_sum_ms`, `_max_ms`). v5.0 adds 4 counters.
-- No new syscall, response, scope or error code.
+- No new response, scope or error code.
 
 ## Key v4.0 Additions
 
@@ -68,4 +71,4 @@ Frames use a 4-byte big-endian `u32` payload length prefix followed by UTF-8 JSO
 
 ## Verification
 
-- Run: `cargo test -p aether-proto` (16 passed)
+- Run: `cargo test -p aether-proto` (17 passed)

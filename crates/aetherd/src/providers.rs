@@ -6,15 +6,16 @@ use std::time::Duration;
 
 use aether_kernel::cap::validate_model_name;
 use aether_kernel::infer::{
-    CassetteProvider, DeterministicProvider, InferenceProvider, InferenceRequest, InferenceResponse,
+    CassetteProvider, DeterministicProvider, InferenceProvider, InferenceRequest,
+    InferenceResponse, ModelChoice,
 };
 use aether_kernel::KernelError;
-use aether_proto::{AgentId, ProviderHealth, ProviderProfileInfo};
+use aether_proto::{AgentId, Effort, ProviderHealth, ProviderProfileInfo};
 use aether_sandbox::{CgroupMode, SeccompMode};
 use tokio_util::sync::CancellationToken;
 
 use crate::audit::AuditActor;
-use crate::cli_provider::{ActiveSupervisors, CliInferenceProvider};
+use crate::cli_provider::{ActiveSupervisors, CliInferenceProvider, CliPreset};
 use crate::daemon::{DaemonError, MonotonicClock};
 use crate::metrics::Metrics;
 use crate::openai::OpenAiCompatProvider;
@@ -140,6 +141,8 @@ struct ProviderProfile {
     name: String,
     provider: ProviderBackend,
     default_model: String,
+    default_effort: Option<Effort>,
+    efforts: &'static [Effort],
     models: Vec<String>,
     model_aliases: BTreeMap<String, String>,
     unverified_tool_isolation: bool,
@@ -200,6 +203,20 @@ pub fn validate_provider_name(name: &str) -> Result<(), DaemonError> {
         )));
     }
     Ok(())
+}
+
+/// The levels of effort that a question may ask for. The providers in the daemon ignore them, and an
+/// HTTP API deals itself with those that the model doesn't have.
+fn known_efforts(provider: &ProviderConfig) -> &'static [Effort] {
+    match provider {
+        ProviderConfig::Cli(cli) => cli.efforts(),
+        _ => &Effort::ALL,
+    }
+}
+
+fn join_efforts(efforts: &[Effort]) -> String {
+    let names: Vec<&str> = efforts.iter().map(|effort| effort.as_str()).collect();
+    names.join(", ")
 }
 
 /// Constructs a single [`ProviderBackend`] and its resolved default model string.
@@ -305,6 +322,7 @@ impl ProviderRegistry {
             let ProviderProfileSpec {
                 provider,
                 default_model,
+                default_effort,
                 models,
                 model_aliases,
                 fallback_provider,
@@ -316,6 +334,7 @@ impl ProviderRegistry {
                 ProviderConfig::Cli(c) => c.allow_unverified_tool_isolation,
                 _ => false,
             };
+            let efforts = known_efforts(&provider);
 
             let mut dedup_models = Vec::with_capacity(models.len() + model_aliases.len() + 1);
             dedup_models.push(default_model.clone());
@@ -362,6 +381,8 @@ impl ProviderRegistry {
                     name,
                     provider: built,
                     default_model,
+                    default_effort,
+                    efforts,
                     models: dedup_models,
                     model_aliases,
                     unverified_tool_isolation,
@@ -422,6 +443,7 @@ impl ProviderRegistry {
     /// Wraps a single v3 [`ProviderConfig`] into a single-profile registry named `"default"`.
     pub fn from_single(
         cfg: ProviderConfig,
+        default_effort: Option<Effort>,
         retries_counter: Arc<AtomicU64>,
     ) -> Result<Self, DaemonError> {
         let name = "default".to_string();
@@ -430,6 +452,7 @@ impl ProviderRegistry {
                 "a cli provider needs a named profile with a default_model".into(),
             ));
         }
+        let efforts = known_efforts(&cfg);
         let (provider, default_model) = build_provider(cfg, retries_counter, None, None, &name)?;
         let mut profiles = BTreeMap::new();
         let mut model_to_profile = BTreeMap::new();
@@ -440,6 +463,8 @@ impl ProviderRegistry {
                 name: name.clone(),
                 provider,
                 default_model: default_model.clone(),
+                default_effort,
+                efforts,
                 models: vec![default_model],
                 model_aliases: BTreeMap::new(),
                 unverified_tool_isolation: false,
@@ -486,6 +511,8 @@ impl ProviderRegistry {
                     name,
                     provider: ProviderBackend::Standard(provider),
                     default_model,
+                    default_effort: None,
+                    efforts: &Effort::ALL,
                     models: dedup_models,
                     model_aliases: BTreeMap::new(),
                     unverified_tool_isolation: false,
@@ -513,6 +540,34 @@ impl ProviderRegistry {
         self.model_to_profile.contains_key(model)
     }
 
+    /// The profile that claims `model`, or the default one.
+    fn profile_for(&self, model: &str) -> &ProviderProfile {
+        let claimed = self.model_to_profile.get(model);
+        &self.profiles[claimed.unwrap_or(&self.default_provider)]
+    }
+
+    /// Turns a choice into the model and effort that a request gets, with the defaults for what was
+    /// left open. Refuses a level that the profile's provider doesn't know.
+    pub fn resolve(&self, choice: &ModelChoice) -> Result<(String, Option<Effort>), KernelError> {
+        let model = choice.model.as_deref().unwrap_or(self.default_model());
+        let profile = self.profile_for(model);
+        let effort = choice.effort.or(profile.default_effort);
+        if let Some(unknown) = effort.filter(|effort| !profile.efforts.contains(effort)) {
+            return Err(KernelError::InvalidInput(match profile.efforts {
+                [] => format!(
+                    "provider profile '{}' has no levels of effort to choose from",
+                    profile.name
+                ),
+                known => format!(
+                    "effort '{unknown}' is unknown to provider profile '{}' (it has: {})",
+                    profile.name,
+                    join_efforts(known)
+                ),
+            }));
+        }
+        Ok((model.to_string(), effort))
+    }
+
     pub fn list_profiles(&self) -> Vec<ProviderProfileInfo> {
         // BTreeMap iterates in ascending profile name order.
         self.profiles
@@ -528,6 +583,8 @@ impl ProviderRegistry {
                 fallback_model: p.fallback_model.clone(),
                 unverified_tool_isolation: p.unverified_tool_isolation,
                 last_error_class: p.provider.last_error_class().map(String::from),
+                default_effort: p.default_effort,
+                efforts: p.efforts.to_vec(),
             })
             .collect()
     }
@@ -582,11 +639,7 @@ impl ProviderRegistry {
     where
         F: FnOnce(&str, u32) -> Result<FallbackAuth, KernelError>,
     {
-        let primary_name = self
-            .model_to_profile
-            .get(&req.model)
-            .unwrap_or(&self.default_provider);
-        let primary = &self.profiles[primary_name];
+        let primary = self.profile_for(&req.model);
         primary.authorize_caller(caller)?;
 
         let (primary_err, mut fallback_req) = if primary.provider.is_circuit_open() {
@@ -637,6 +690,8 @@ impl ProviderRegistry {
         let auth = authorize_fallback(&fb_model, failed_cli_runs)?;
 
         fallback_req.max_tokens = fallback_req.max_tokens.min(auth.max_tokens_per_turn);
+        // The chosen effort belongs to the other model.
+        fallback_req.effort = fb.default_effort;
         let resp = fb.dispatch(fallback_req, &fb_model, cancel, caller).await?;
         let meta = RoutedMeta {
             provider_name: fb.name.clone(),
@@ -678,6 +733,24 @@ fn validate_provider_spec_models_and_kind(
             ))
         })?;
         claim_model(name, alias, model_to_profile)?;
+    }
+
+    let efforts = known_efforts(&spec.provider);
+    match (spec.default_effort, &spec.provider) {
+        (Some(effort), _) if !efforts.contains(&effort) => {
+            return Err(DaemonError::InvalidConfig(format!(
+                "provider '{name}' can't have default_effort '{effort}' (it knows: {})",
+                join_efforts(efforts)
+            )));
+        }
+        (None, ProviderConfig::Cli(cli))
+            if cli.preset == CliPreset::Custom && !efforts.is_empty() =>
+        {
+            return Err(DaemonError::InvalidConfig(format!(
+                "cli provider '{name}' needs a default_effort to put in place of '{{effort}}'"
+            )));
+        }
+        _ => {}
     }
 
     match &spec.provider {
@@ -741,6 +814,7 @@ mod tests {
     fn sample_req(model: &str, max_tokens: u32) -> InferenceRequest {
         InferenceRequest {
             model: model.to_string(),
+            effort: None,
             messages: vec![InferenceMessage {
                 role: MessageRole::User,
                 content: "hello".to_string(),
@@ -846,6 +920,7 @@ mod tests {
         ProviderProfileSpec {
             provider: ProviderConfig::Deterministic,
             default_model: default_model.to_string(),
+            default_effort: None,
             models: models.into_iter().map(String::from).collect(),
             model_aliases: BTreeMap::new(),
             fallback_provider: None,
@@ -859,7 +934,8 @@ mod tests {
         let retries = Arc::new(AtomicU64::new(0));
         let cancel = CancellationToken::new();
         let reg =
-            ProviderRegistry::from_single(ProviderConfig::Deterministic, retries.clone()).unwrap();
+            ProviderRegistry::from_single(ProviderConfig::Deterministic, None, retries.clone())
+                .unwrap();
         assert_eq!(reg.default_provider_kind(), "deterministic");
         assert_eq!(reg.default_model(), "deterministic");
         assert!(reg.knows_model("deterministic"));
@@ -967,18 +1043,17 @@ mod tests {
         );
 
         let cancel = CancellationToken::new();
+        let req = InferenceRequest {
+            effort: Some(Effort::Max),
+            ..sample_req("smart-1", 256)
+        };
         let (resp, meta) = reg
-            .complete_routed(
-                sample_req("smart-1", 256),
-                &cancel,
-                caller(),
-                |fb_model, _| {
-                    assert_eq!(fb_model, "backup-1");
-                    Ok(FallbackAuth {
-                        max_tokens_per_turn: 64,
-                    })
-                },
-            )
+            .complete_routed(req, &cancel, caller(), |fb_model, _| {
+                assert_eq!(fb_model, "backup-1");
+                Ok(FallbackAuth {
+                    max_tokens_per_turn: 64,
+                })
+            })
             .await
             .unwrap();
         assert_eq!(resp.content.as_deref(), Some("from-backup"));
@@ -988,6 +1063,8 @@ mod tests {
         assert!(meta.used_fallback);
         assert_eq!(backup.seen()[0].max_tokens, 64);
         assert_eq!(backup.seen()[0].model, "backup-1");
+        // The effort was for the other model, and this profile has no default.
+        assert_eq!(backup.seen()[0].effort, None);
 
         // Denial propagates directly without invoking backup again.
         let err = reg
@@ -1391,6 +1468,7 @@ mod tests {
                     model: "m1".into(),
                 },
                 default_model: "m1".into(),
+                default_effort: None,
                 models: vec![],
                 model_aliases: BTreeMap::new(),
                 fallback_provider: None,
@@ -1419,9 +1497,78 @@ mod tests {
         };
         // Recorded and replayed runs would skip its sandbox, its audit entry and its breaker.
         let wrapped = build_provider(cassette, retries.clone(), None, None, "rec");
-        let single = ProviderRegistry::from_single(cli(), retries);
+        let single = ProviderRegistry::from_single(cli(), None, retries);
         for err in [wrapped.err(), single.err()] {
             assert!(matches!(err, Some(DaemonError::InvalidConfig(_))));
+        }
+    }
+
+    #[test]
+    fn default_effort_must_suit_the_provider() {
+        let check = |preset, args: &[&str], default_effort| {
+            let cli = CliProviderConfig {
+                preset,
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                ..CliProviderConfig::default()
+            };
+            let spec = ProviderProfileSpec {
+                provider: ProviderConfig::Cli(cli),
+                default_effort,
+                ..det_spec("m", vec![])
+            };
+            validate_provider_spec_models_and_kind("p", &spec, &mut BTreeMap::new())
+                .map_err(|e| e.to_string())
+        };
+        let low = Some(Effort::Low);
+        for preset in [CliPreset::Claude, CliPreset::Codex, CliPreset::Agy] {
+            assert_eq!(check(preset, &[], low), Ok(()));
+            assert_eq!(check(preset, &[], None), Ok(()));
+        }
+        assert_eq!(check(CliPreset::Custom, &["{effort}"], low), Ok(()));
+        assert_eq!(check(CliPreset::Custom, &[], None), Ok(()));
+
+        // `claude` would ignore it.
+        let err = check(CliPreset::Claude, &[], Some(Effort::Minimal)).unwrap_err();
+        assert!(err.contains("low, medium, high, xhigh, max"), "{err}");
+        // Nothing would tell this CLI about it.
+        check(CliPreset::Custom, &[], low).unwrap_err();
+        // A question without a level would leave nothing to put there.
+        check(CliPreset::Custom, &["{effort}"], None).unwrap_err();
+    }
+
+    #[test]
+    fn resolve_fills_in_the_defaults_of_the_models_profile() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut profiles = BTreeMap::new();
+        let thrifty = ProviderProfileSpec {
+            default_effort: Some(Effort::Low),
+            ..det_spec("a1", vec!["a2"])
+        };
+        profiles.insert("a".into(), thrifty);
+        profiles.insert("b".into(), det_spec("b1", vec![]));
+        let config = ProviderRegistryConfig {
+            default_provider: "a".into(),
+            profiles,
+        };
+        let retries = Arc::new(AtomicU64::new(0));
+        let reg = ProviderRegistry::build(config, dir.path(), retries, None).unwrap();
+
+        let (low, max) = (Some(Effort::Low), Some(Effort::Max));
+        for (model, effort, expected) in [
+            (None, None, ("a1", low)),
+            (None, max, ("a1", max)),
+            (Some("a2"), None, ("a2", low)),
+            (Some("b1"), None, ("b1", None)),
+            (Some("b1"), max, ("b1", max)),
+            // No profile claims it, so it goes to the default one.
+            (Some("new"), None, ("new", low)),
+        ] {
+            let choice = ModelChoice {
+                model: model.map(String::from),
+                effort,
+            };
+            let (model, effort) = reg.resolve(&choice).unwrap();
+            assert_eq!((model.as_str(), effort), expected);
         }
     }
 
@@ -1438,6 +1585,7 @@ mod tests {
                     inner: Box::new(ProviderConfig::Deterministic),
                 },
                 default_model: "cas-1".into(),
+                default_effort: None,
                 models: vec![],
                 model_aliases: BTreeMap::new(),
                 fallback_provider: None,
@@ -1489,6 +1637,7 @@ mod tests {
                     model: "smart-1".into(),
                 },
                 default_model: "smart-1".into(),
+                default_effort: None,
                 models: vec!["smart-1".into()],
                 model_aliases: BTreeMap::new(),
                 fallback_provider: Some("backup_det".into()),

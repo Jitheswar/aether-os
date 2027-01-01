@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use aether_kernel::infer::{CassetteMode, CassetteStore, InferenceResponse};
 use aether_kernel::KernelError;
+use aether_proto::Effort;
 use aether_sandbox::{CgroupMode, ResourceLimits, SeccompMode};
 use rusqlite::Connection;
 use uuid::Uuid;
@@ -87,6 +88,8 @@ pub struct ProviderResilienceConfig {
 pub struct ProviderProfileSpec {
     pub provider: ProviderConfig,
     pub default_model: String,
+    /// For questions and agents that choose no effort. It counts for all models of the profile.
+    pub default_effort: Option<Effort>,
     pub models: Vec<String>,
     pub model_aliases: BTreeMap<String, String>,
     pub fallback_provider: Option<String>,
@@ -107,6 +110,8 @@ pub struct DaemonConfig {
     pub state_dir: PathBuf,
     pub socket_path: PathBuf,
     pub provider: ProviderConfig,
+    /// The `default_effort` of `provider`. Profiles in `provider_registry` have their own.
+    pub default_effort: Option<Effort>,
     /// Multi-provider routing. When `None`, `start_daemon` wraps `provider` into a single
     /// `"default"` profile.
     pub provider_registry: Option<ProviderRegistryConfig>,
@@ -138,6 +143,7 @@ impl Default for DaemonConfig {
             state_dir,
             socket_path,
             provider: ProviderConfig::Deterministic,
+            default_effort: None,
             provider_registry: None,
             max_concurrent_turns: 4,
             bwrap_bin: PathBuf::from("/usr/bin/bwrap"),

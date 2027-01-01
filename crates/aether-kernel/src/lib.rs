@@ -11,8 +11,8 @@ pub mod vcm;
 
 use aether_proto::{
     AgentId, AgentInfo, AgentRole, AgentState, ApprovalId, CapId, CapabilityRecord,
-    CapabilityScope, CheckpointId, ErrorCode, KernelEvent, MessageRole, PageId, SwarmId, SwarmInfo,
-    SwarmMemberInfo, SwarmPostView, TriggerId, VcmInspectInfo, VcmPageInfo,
+    CapabilityScope, CheckpointId, Effort, ErrorCode, KernelEvent, MessageRole, PageId, SwarmId,
+    SwarmInfo, SwarmMemberInfo, SwarmPostView, TriggerId, VcmInspectInfo, VcmPageInfo,
 };
 use cap::{
     attenuate_goldfish_readonly, is_goldfish_allowed_scope, rate_limit_is_subset, scope_dir_paths,
@@ -20,9 +20,9 @@ use cap::{
     validate_abs_path, validate_model_name, validate_rate_limit, validate_scope_structure,
     validate_ttl_secs, CapabilityTable, ResolvedSecretUse, ResolvedToolCap, DEFAULT_TTL_SECS,
 };
-use infer::InferenceMessage;
+use infer::{InferenceMessage, ModelChoice};
 use ipc::KernelEventBus;
-use sched::Scheduler;
+use sched::{is_quiescent, Scheduler};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -171,6 +171,7 @@ pub struct SpawnAgentParams {
     pub ttl_secs: Option<u64>,
     pub require_approval: bool,
     pub model: Option<String>,
+    pub effort: Option<Effort>,
     pub max_calls_per_minute: Option<u32>,
 }
 
@@ -537,6 +538,7 @@ impl Kernel {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             model: params.model,
+            effort: params.effort,
         };
 
         Ok(PreparedSpawn {
@@ -1105,6 +1107,48 @@ impl Kernel {
         Ok(info)
     }
 
+    /// Checks a request to change the model or effort of an agent, and returns what the agent will
+    /// have then.
+    pub fn prepare_set_model(
+        &self,
+        agent_id: AgentId,
+        asked: ModelChoice,
+    ) -> Result<ModelChoice, KernelError> {
+        if asked == ModelChoice::default() {
+            return Err(KernelError::InvalidInput(
+                "neither a model nor an effort was given".to_string(),
+            ));
+        }
+        asked.validate()?;
+        let agent = self
+            .get_agent(agent_id)
+            .ok_or(KernelError::AgentNotFound(agent_id))?;
+        if !is_quiescent(agent.state) {
+            return Err(KernelError::AgentNotReady {
+                agent_id,
+                state: agent.state,
+            });
+        }
+        Ok(asked.or(ModelChoice::of_agent(&agent)))
+    }
+
+    /// Commits what `prepare_set_model` returned. The agent uses it from its next turn on.
+    pub fn commit_set_model(
+        &mut self,
+        agent_id: AgentId,
+        choice: ModelChoice,
+        now_ms: i64,
+    ) -> Result<AgentInfo, KernelError> {
+        let info = self.sched.set_model(agent_id, choice, now_ms)?;
+        self.ipc.publish(
+            "AgentModelSet",
+            Some(agent_id),
+            serde_json::json!({ "model": info.model, "effort": info.effort }),
+            now_ms,
+        );
+        Ok(info)
+    }
+
     pub fn top_up_budget(
         &mut self,
         agent_id: AgentId,
@@ -1588,8 +1632,71 @@ mod tests {
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         }
+    }
+
+    #[test]
+    fn set_model_changes_an_idle_agent() {
+        let mut kernel = Kernel::new(vec![]);
+        let choice = |model: Option<&str>, effort| ModelChoice {
+            model: model.map(String::from),
+            effort,
+        };
+        let params = SpawnAgentParams {
+            model: Some("smart-1".into()),
+            effort: Some(Effort::High),
+            ..mk_spawn("ele", AgentRole::Elephant, None, 100, vec![], None)
+        };
+        let (ele, _) = kernel.spawn_agent(params, 1).unwrap();
+        let id = ele.agent_id;
+        let mut set = |asked: ModelChoice| {
+            let new = kernel.prepare_set_model(id, asked)?;
+            kernel.commit_set_model(id, new, 2)
+        };
+
+        let low = set(choice(None, Some(Effort::Low))).unwrap();
+        assert_eq!(
+            ModelChoice::of_agent(&low),
+            choice(Some("smart-1"), Some(Effort::Low))
+        );
+        let fast = set(choice(Some("fast-1"), None)).unwrap();
+        assert_eq!(ModelChoice::of_agent(&fast), choice(Some("fast-1"), None));
+        for wrong in [choice(None, None), choice(Some("-m"), None)] {
+            assert!(matches!(set(wrong), Err(KernelError::InvalidInput(_))));
+        }
+        let unknown = AgentId::new();
+        let asked = choice(Some("smart-1"), None);
+        assert!(matches!(
+            kernel.prepare_set_model(unknown, asked.clone()),
+            Err(KernelError::AgentNotFound(_))
+        ));
+
+        // What an agent runs on doesn't change during a turn.
+        kernel.start_turn(id, 3).unwrap();
+        assert!(matches!(
+            kernel.prepare_set_model(id, asked.clone()),
+            Err(KernelError::AgentNotReady { .. })
+        ));
+        kernel.mark_preempted(id, 4).unwrap();
+        assert!(kernel.prepare_set_model(id, asked.clone()).is_ok());
+        kernel.kill_agent(id, 5).unwrap();
+        assert!(matches!(
+            kernel.prepare_set_model(id, asked),
+            Err(KernelError::AgentNotReady { .. })
+        ));
+
+        let (events, _) = kernel.events_after(0, 50);
+        let set: Vec<_> = events
+            .iter()
+            .filter(|e| e.kind == "AgentModelSet")
+            .collect();
+        assert_eq!(set.len(), 2);
+        assert_eq!(
+            set[0].detail,
+            serde_json::json!({ "model": "smart-1", "effort": "low" })
+        );
     }
 
     #[test]
@@ -2129,6 +2236,7 @@ mod tests {
             created_at_ms: 1,
             updated_at_ms: 1,
             model: None,
+            effort: None,
         };
         let z0 = VcmManager::prepare_zone0(aid, "sys".into(), 1024, 1).unwrap();
         let mut pages = HashMap::new();

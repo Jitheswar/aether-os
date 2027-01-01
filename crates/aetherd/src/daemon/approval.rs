@@ -299,11 +299,13 @@ pub(crate) fn format_redacted_summary(tool_name: &str, canonical_args: &Value) -
                 .get("max_tokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            if let Some(model) = canonical_args.get("model").and_then(|v| v.as_str()) {
-                format!("infer model={model} turn={turn} max_tokens={max_tokens}")
-            } else {
-                format!("infer turn={turn} max_tokens={max_tokens}")
+            let mut summary = "infer".to_string();
+            for key in ["model", "effort"] {
+                if let Some(value) = canonical_args.get(key).and_then(|v| v.as_str()) {
+                    summary.push_str(&format!(" {key}={value}"));
+                }
             }
+            format!("{summary} turn={turn} max_tokens={max_tokens}")
         }
         other => other.to_string(),
     };

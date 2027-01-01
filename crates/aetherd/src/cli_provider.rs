@@ -14,7 +14,7 @@ use aether_kernel::infer::{
     FinishReason, InferenceMessage, InferenceRequest, InferenceResponse, ToolCallRequest,
 };
 use aether_kernel::KernelError;
-use aether_proto::MessageRole;
+use aether_proto::{Effort, MessageRole};
 use aether_sandbox::cli_bwrap::{
     run_cli_sandboxed, validate_cli_executable, BindKind, BindMount, CliSandboxOutput,
     CliSandboxSpec, CLI_SYNTHETIC_HOME, CLI_SYNTHETIC_WORKDIR, DEFAULT_CLI_MAX_OUTPUT_BYTES,
@@ -169,6 +169,19 @@ impl Default for CliProviderConfig {
 }
 
 impl CliProviderConfig {
+    /// The levels of effort that the CLI knows. Not every model has all of them, which the CLI or its
+    /// vendor deals with. But `claude` ignores a level that it doesn't know at all.
+    pub fn efforts(&self) -> &'static [Effort] {
+        use Effort::{High, Low, Max, Medium, Off, Xhigh};
+        match self.preset {
+            CliPreset::Claude => &[Low, Medium, High, Xhigh, Max],
+            CliPreset::Codex => &Effort::ALL,
+            CliPreset::Agy => &[Off, Low, Medium, High, Xhigh, Max],
+            CliPreset::Custom if self.args.iter().any(|arg| arg == "{effort}") => &Effort::ALL,
+            CliPreset::Custom => &[],
+        }
+    }
+
     /// Checks every rule that needs no filesystem access. Errors read as the end of a sentence
     /// that starts with the profile's name.
     pub fn validate(&self) -> Result<(), String> {
@@ -181,8 +194,13 @@ impl CliProviderConfig {
                 if arg.contains('\0') {
                     return Err("args must not contain NUL bytes".to_string());
                 }
-                if arg.contains("{schema_file}") || (arg.contains("{model}") && arg != "{model}") {
-                    return Err("args support only a standalone '{model}' placeholder".to_string());
+                let misplaced = |name| arg.contains(name) && arg != name;
+                if arg.contains("{schema_file}") || misplaced("{model}") || misplaced("{effort}") {
+                    return Err(
+                        "args support only the placeholders '{model}' and '{effort}', each as an \
+                         argument of its own"
+                            .to_string(),
+                    );
                 }
             }
         } else {
@@ -250,6 +268,7 @@ pub enum CliFailureClass {
     NonZeroExit = 7,
     LockTimeout = 8,
     Cancelled = 9,
+    ModelRejected = 10,
 }
 
 impl CliFailureClass {
@@ -265,6 +284,7 @@ impl CliFailureClass {
             Self::NonZeroExit => "non_zero_exit",
             Self::LockTimeout => "lock_timeout",
             Self::Cancelled => "cancelled",
+            Self::ModelRejected => "model_rejected",
         }
     }
 
@@ -279,6 +299,7 @@ impl CliFailureClass {
             7 => Some(Self::NonZeroExit),
             8 => Some(Self::LockTimeout),
             9 => Some(Self::Cancelled),
+            10 => Some(Self::ModelRejected),
             _ => None,
         }
     }
@@ -310,6 +331,9 @@ impl CliFailureClass {
             }
             Self::QuotaLimited => {
                 KernelError::InferenceUnavailable("CLI quota or rate limit reached".into())
+            }
+            Self::ModelRejected => {
+                KernelError::InferenceFailed("CLI refused the model or its effort level".into())
             }
             Self::NonZeroExit => {
                 KernelError::InferenceFailed("CLI exited with non-zero status".into())
@@ -631,6 +655,21 @@ const AUTH_MARKERS: &[&str] = &[
     "re-authenticate",
 ];
 
+/// Lowercase phrases by which the vendor CLIs report a model that the account doesn't have, or a level
+/// of effort that the model doesn't have.
+const MODEL_MARKERS: &[&str] = &[
+    // `claude`
+    "issue with the selected model",
+    "not support effort level",
+    "not support the effort parameter",
+    // `codex`
+    "model is not supported",
+    "does not exist or you do not have access",
+    "reasoning.effort",
+    // `agy`
+    "invalid model selection",
+];
+
 /// Classifies a finished run, or returns `None` if the CLI reported no failure.
 ///
 /// Looks for the markers only in stderr and in the vendor's own error fields, never in the
@@ -659,6 +698,8 @@ fn classify_exit_outcome(
         CliFailureClass::AuthExpired
     } else if mentions(QUOTA_MARKERS) {
         CliFailureClass::QuotaLimited
+    } else if mentions(MODEL_MARKERS) {
+        CliFailureClass::ModelRejected
     } else if non_zero {
         CliFailureClass::NonZeroExit
     } else {
@@ -1052,13 +1093,15 @@ const CODEX_MODELS_PATH: &str = "/tmp/aether-models.json";
 /// The list of models for `codex`, which takes the place of its own: only `model`, and no tools
 /// for it. In its own list, most models come with a tool that runs scripts, and no switch takes
 /// that one away.
-fn codex_models(model: &str) -> Vec<u8> {
+fn codex_models(model: &str, effort: Option<Effort>) -> Vec<u8> {
     let entry = json!({
         "slug": model,
         "tool_mode": "direct",
         "shell_type": "disabled",
         "experimental_supported_tools": [],
         "base_instructions": CLI_PROTOCOL_INSTRUCTIONS,
+        // Its own list has one for every model. `medium` is among the levels of all of them.
+        "default_reasoning_level": effort.unwrap_or(Effort::Medium),
         "default_reasoning_summary": "none",
         // The rest says nothing new, but it refuses a list without it.
         "display_name": model,
@@ -1238,7 +1281,8 @@ impl CliInferenceProvider {
         let failure = result.as_ref().err().copied();
         self.record_outcome(failure, probe);
 
-        let (err, prompt_spent) = match (self.audit_run(&run, failure, caller).await, result) {
+        let audited = self.audit_run(req, &run, failure, caller).await;
+        let (err, prompt_spent) = match (audited, result) {
             (Ok(()), Ok(resp)) => return Ok(resp),
             (Ok(()), Err(class)) => (class.to_kernel_error(), class.spends_prompt()),
             (Err(e), result) => {
@@ -1372,6 +1416,7 @@ impl CliInferenceProvider {
     /// Builds the arguments, environment and mounts for one run.
     fn invocation(&self, req: &InferenceRequest) -> Invocation {
         let model = req.model.as_str();
+        let effort = req.effort.map(Effort::as_str);
         let schema = if req.tools.is_empty() {
             CLI_TEXT_ONLY_SCHEMA_JSON
         } else {
@@ -1409,7 +1454,7 @@ impl CliInferenceProvider {
                 CliPreset::Custom => env.push(("AETHER_CLI_AUTH_HOME", &login_path)),
             }
         }
-        let args = match self.config.preset {
+        let mut args = match self.config.preset {
             CliPreset::Claude => {
                 env.push(("DISABLE_UPDATES", "1"));
                 env.push(("DISABLE_INSTALLATION_CHECKS", "1"));
@@ -1426,7 +1471,7 @@ impl CliInferenceProvider {
             CliPreset::Codex => {
                 // Never as files on the host, where an agent could put others in their place.
                 files.push((CODEX_SCHEMA_PATH.into(), schema.into()));
-                files.push((CODEX_MODELS_PATH.into(), codex_models(model)));
+                files.push((CODEX_MODELS_PATH.into(), codex_models(model, req.effort)));
                 join_args(
                     CODEX_ARGS,
                     &[
@@ -1444,11 +1489,16 @@ impl CliInferenceProvider {
             CliPreset::Custom => {
                 let fill = |arg: &String| match arg.as_str() {
                     "{model}" => model.to_string(),
+                    // A profile with this placeholder has a `default_effort`.
+                    "{effort}" => effort.unwrap_or_default().to_string(),
                     _ => arg.clone(),
                 };
                 self.config.args.iter().map(fill).collect()
             }
         };
+        if let (CliPreset::Claude | CliPreset::Agy, Some(effort)) = (self.config.preset, effort) {
+            args.extend(["--effort", effort].map(String::from));
+        }
         Invocation {
             args,
             env: env
@@ -1490,7 +1540,8 @@ impl CliInferenceProvider {
             (
                 CliFailureClass::OutputTruncated
                 | CliFailureClass::MalformedOutput
-                | CliFailureClass::NonZeroExit,
+                | CliFailureClass::NonZeroExit
+                | CliFailureClass::ModelRejected,
                 Some(probe),
             ) => probe.neutral(),
             // Says nothing about the vendor. An unresolved probe opens the breaker again.
@@ -1500,6 +1551,7 @@ impl CliInferenceProvider {
 
     async fn audit_run(
         &self,
+        req: &InferenceRequest,
         run: &RunRecord,
         failure: Option<CliFailureClass>,
         caller: InferenceCaller,
@@ -1515,6 +1567,8 @@ impl CliInferenceProvider {
                     "profile": self.profile_name,
                     "preset": self.config.preset.as_str(),
                     "binary_basename": self.binary_basename,
+                    "model": req.model,
+                    "effort": req.effort,
                     "failure_class": failure.map(CliFailureClass::as_str),
                     "exit_code": run.exit_code,
                     "duration_ms": run.duration_ms,
@@ -1549,6 +1603,7 @@ mod tests {
     fn text_req() -> InferenceRequest {
         InferenceRequest {
             model: "some-model".into(),
+            effort: None,
             messages: vec![InferenceMessage {
                 role: MessageRole::User,
                 content: "hello".into(),
@@ -1629,10 +1684,19 @@ mod tests {
             assert_eq!(ok.validate(), Ok(()), "{ok:?}");
         }
         let standalone = CliProviderConfig {
-            args: vec!["--model".into(), "{model}".into()],
+            args: ["--model", "{model}", "--effort", "{effort}"]
+                .map(String::from)
+                .into(),
             ..custom_config()
         };
         assert_eq!(standalone.validate(), Ok(()));
+        assert_eq!(standalone.efforts(), Effort::ALL);
+        // Nothing would tell this CLI about a level.
+        assert!(custom_config().efforts().is_empty());
+        // `claude` would ignore these, and the user would never know.
+        for unknown in [Effort::Off, Effort::Minimal] {
+            assert!(!claude().efforts().contains(&unknown));
+        }
 
         let with_args = |arg: &str| CliProviderConfig {
             args: vec![arg.into()],
@@ -1682,6 +1746,7 @@ mod tests {
                 "allow_unverified_tool_isolation",
             ),
             (with_args("--model={model}"), "{model}"),
+            (with_args("--effort={effort}"), "{effort}"),
             (with_args("{schema_file}"), "{model}"),
             (with_args("a\0b"), "NUL"),
             (
@@ -1930,6 +1995,41 @@ mod tests {
                 agy("You have exhausted your quota on this model."),
                 QuotaLimited,
             ),
+            (
+                CliPreset::Claude,
+                1,
+                claude(
+                    "There's an issue with the selected model (nope-1). It may not exist or you \
+                     may not have access to it. Run --model to pick a different model.",
+                    "",
+                    "not_found_error",
+                ),
+                ModelRejected,
+            ),
+            (
+                CliPreset::Codex,
+                1,
+                codex(
+                    r#"{"detail":"The 'gpt-6' model is not supported when using Codex with a ChatGPT account."}"#,
+                ),
+                ModelRejected,
+            ),
+            (
+                CliPreset::Codex,
+                1,
+                codex(
+                    r#"{"error":{"message":"Unsupported value: 'max' is not supported with the 'gpt-5.5' model.","param":"reasoning.effort","code":"unsupported_value"}}"#,
+                ),
+                ModelRejected,
+            ),
+            (
+                CliPreset::Agy,
+                1,
+                agy(
+                    r#"invalid model selection (--model "gemini-3.8-flash" --effort "max"): gemini-3.8-flash has no "max" effort (available: low, medium, high)"#,
+                ),
+                ModelRejected,
+            ),
             // It can report a failed turn and still exit with 0.
             (CliPreset::Agy, 0, agy("something else"), MalformedOutput),
         ] {
@@ -1979,8 +2079,10 @@ mod tests {
         assert_eq!(classify_exit_outcome(&out, None), Some(OutputTruncated));
         out.stdout_truncated = false;
         assert_eq!(classify_exit_outcome(&out, None), Some(AuthExpired));
-        out.stderr = b"usage limit".to_vec();
+        out.stderr = b"usage limit, invalid model selection".to_vec();
         assert_eq!(classify_exit_outcome(&out, None), Some(QuotaLimited));
+        out.stderr = b"invalid model selection".to_vec();
+        assert_eq!(classify_exit_outcome(&out, None), Some(ModelRejected));
         out.stderr.clear();
         assert_eq!(classify_exit_outcome(&out, None), Some(NonZeroExit));
         out.exit_code = 0;
@@ -2171,7 +2273,7 @@ mod tests {
         let claude_json = home.join(".claude.json");
         fs::write(&claude_json, "{}").unwrap();
         fs::set_permissions(&claude_json, fs::Permissions::from_mode(0o600)).unwrap();
-        let invoke = |preset, auth_home: Option<&str>, args: &[&str]| {
+        let provider = |preset, auth_home: Option<&str>, args: &[&str]| {
             let config = CliProviderConfig {
                 preset,
                 auth_home: auth_home.map(|d| home.join(d)),
@@ -2179,9 +2281,10 @@ mod tests {
                 allow_unverified_tool_isolation: preset != CliPreset::Claude,
                 ..custom_config()
             };
-            CliInferenceProvider::new("p".into(), config, runtime.clone())
-                .unwrap()
-                .invocation(&text_req())
+            CliInferenceProvider::new("p".into(), config, runtime.clone()).unwrap()
+        };
+        let invoke = |preset, auth_home, args: &[&str]| {
+            provider(preset, auth_home, args).invocation(&text_req())
         };
         let mounts = |inv: &Invocation| -> Vec<(String, bool)> {
             let mount = |b: &BindMount| (b.dst.to_string_lossy().into_owned(), b.writable);
@@ -2250,6 +2353,7 @@ mod tests {
         assert_eq!(model["tool_mode"], "direct");
         assert_eq!(model["shell_type"], "disabled");
         assert_eq!(model["experimental_supported_tools"], json!([]));
+        assert_eq!(model["default_reasoning_level"], "medium");
 
         let agy = invoke(CliPreset::Agy, Some("acct"), &[]);
         assert_eq!(mounts(&agy), [("/home/aether/.gemini".into(), true)]);
@@ -2270,6 +2374,21 @@ mod tests {
             env(&custom, "AETHER_CLI_AUTH_HOME").as_deref(),
             Some("/home/aether/.auth")
         );
+
+        // A chosen effort reaches every CLI, each in its own way.
+        let req = InferenceRequest {
+            effort: Some(Effort::High),
+            ..text_req()
+        };
+        for preset in [CliPreset::Claude, CliPreset::Agy] {
+            let args = provider(preset, Some("acct"), &[]).invocation(&req).args;
+            assert_eq!(args[args.len() - 2..], ["--effort", "high"]);
+        }
+        let codex = provider(CliPreset::Codex, Some("acct"), &[]).invocation(&req);
+        let models: Value = serde_json::from_slice(&codex.files[1].1).unwrap();
+        assert_eq!(models["models"][0]["default_reasoning_level"], "high");
+        let custom = provider(CliPreset::Custom, None, &["-e", "{effort}"]).invocation(&req);
+        assert_eq!(custom.args, ["-e", "high"]);
     }
 
     /// A turn that is aborted has no chance to cancel its token.

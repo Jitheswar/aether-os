@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use aether_kernel::infer::ToolDefinition;
+use aether_kernel::infer::{ModelChoice, ToolDefinition};
 use aether_kernel::swarm::DEFAULT_SWARM_READ_LIMIT;
 use aether_kernel::KernelError;
 use aether_proto::{
@@ -1763,7 +1763,10 @@ pub(crate) async fn run_ask_tool(
                     ttl_secs,
                     nested: true,
                     parent_turn_token: Some(turn_cancel),
-                    model: args.get("model").and_then(|v| v.as_str()).map(String::from),
+                    choice: ModelChoice {
+                        model: args.get("model").and_then(|v| v.as_str()).map(String::from),
+                        effort: None,
+                    },
                     already_rate_charged: true,
                 },
             )
@@ -1913,6 +1916,7 @@ pub(crate) async fn run_ask_tool(
                     recall_query: None,
                     recall_k: None,
                     model: item.get("model").and_then(|v| v.as_str()).map(String::from),
+                    effort: None,
                 });
             }
             let swarm_id = match args.get("swarm_id").and_then(|v| v.as_str()) {

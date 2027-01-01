@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 
 use aether_proto::{
     read_frame, write_frame, AgentId, AgentInfo, AgentRole, AgentState, AskOutcome, AuditEntryView,
-    BackupManifest, CapabilityRecord, CapabilityScope, ErrorCode, HttpMethod, MessageRole,
+    BackupManifest, CapabilityRecord, CapabilityScope, Effort, ErrorCode, HttpMethod, MessageRole,
     ProtocolError, ProviderProfileInfo, RequestEnvelope, ResponseEnvelope, ResponsePayload,
     SecretString, SyscallRequest, SyscallResponse, VcmInspectInfo, VcmZone,
 };
 use aetherd::{
     start_daemon, CliPreset, CliProviderConfig, DaemonConfig, DaemonError, DaemonHandle,
-    ProviderConfig, ProviderProfileSpec, ProviderRegistryConfig,
+    ProviderConfig, ProviderProfileSpec, ProviderRegistryConfig, ProviderResilienceConfig,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
@@ -133,6 +133,7 @@ async fn cuj1_isolation_openat2_bwrap_and_protected_paths() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -387,6 +388,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -421,6 +423,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -476,6 +479,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -685,6 +689,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -703,6 +708,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -790,6 +796,7 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -817,6 +824,7 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -856,6 +864,7 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -1191,6 +1200,7 @@ async fn cuj4_semfs_ask_loop_and_audit_tamper_detection() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -1242,6 +1252,7 @@ async fn cuj4_semfs_ask_loop_and_audit_tamper_detection() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -1498,6 +1509,7 @@ async fn regression_b1_cancel_does_not_resurrect_paused_or_killed_agent() {
         ttl_secs: Some(600),
         require_approval: false,
         model: None,
+        effort: None,
         max_calls_per_minute: None,
     };
 
@@ -1522,6 +1534,7 @@ async fn regression_b1_cancel_does_not_resurrect_paused_or_killed_agent() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -1592,6 +1605,7 @@ async fn regression_b1_cancel_does_not_resurrect_paused_or_killed_agent() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -1787,6 +1801,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -1805,6 +1820,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             recall_query: Some("deep".into()),
             recall_k: Some(3),
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -1884,6 +1900,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -1910,6 +1927,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -1939,6 +1957,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -1986,6 +2005,7 @@ async fn regression_failed_audit_write_does_not_stop_revoke_or_kill() {
                 ttl_secs: Some(600),
                 require_approval: false,
                 model: None,
+                effort: None,
                 max_calls_per_minute: None,
             },
         )
@@ -2101,6 +2121,7 @@ async fn regression_full_disk_does_not_stop_revoke_or_kill() {
                 ttl_secs: Some(600),
                 require_approval: false,
                 model: None,
+                effort: None,
                 max_calls_per_minute: None,
             },
         )
@@ -2322,6 +2343,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -2346,6 +2368,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -2382,6 +2405,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -2483,6 +2507,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -2544,6 +2569,7 @@ async fn v1_pillar2_sandbox_seccomp_and_cgroup_probe() {
                 ttl_secs: Some(600),
                 require_approval: false,
                 model: None,
+                effort: None,
                 max_calls_per_minute: None,
             },
         )
@@ -2665,6 +2691,7 @@ print(f"{r1}:{e1}|{r2}:{e2}|{nofile}")
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -2806,6 +2833,7 @@ async fn v1_pillar3_protocol_versioning_and_clock_rollback() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -2823,6 +2851,7 @@ async fn v1_pillar3_protocol_versioning_and_clock_rollback() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -2872,6 +2901,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -3008,6 +3038,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -3072,6 +3103,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -3101,6 +3133,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
             recall_k: None,
             ttl_secs: Some(120),
             model: None,
+            effort: None,
         },
     )
     .await
@@ -3145,6 +3178,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         ),
     )
@@ -3196,6 +3230,7 @@ async fn v1_pillar5_subscribe_events_long_poll_and_lifecycle() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -3243,6 +3278,7 @@ async fn v1_pillar5_subscribe_events_long_poll_and_lifecycle() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -3328,13 +3364,13 @@ async fn v1_pillar6_migration_backup_checkpoint_metrics_and_config_cli() {
     let handle = boot_daemon(state_dir.clone()).await;
     let sock = handle.socket_path().to_path_buf();
 
-    // Verify migration to user_version = 4 preserved existing agent.
+    // Verify migration to user_version = 5 preserved existing agent.
     let sver: i32 =
         Connection::open_with_flags(state_dir.join("state.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-    assert_eq!(sver, 4);
+    assert_eq!(sver, 5);
     let agents = match call_ok(&sock, SyscallRequest::ListAgents).await {
         ResponsePayload::AgentList(a) => a,
         other => panic!("unexpected payload: {other:?}"),
@@ -3605,6 +3641,7 @@ async fn v2_cuj11_swarm_board_notify_auth_kill_and_restart() {
         ttl_secs: Some(600),
         require_approval: false,
         model: None,
+        effort: None,
         max_calls_per_minute: None,
     };
     let coord_id = match call_ok(&sock, spawn_ele("coord")).await {
@@ -3882,6 +3919,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -3923,6 +3961,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         })
         .collect();
 
@@ -4000,6 +4039,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
                 ttl_secs: Some(60),
                 require_approval: false,
                 model: None,
+                effort: None,
                 max_calls_per_minute: None,
             },
         )
@@ -4024,6 +4064,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
             ttl_secs: Some(60),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -4076,6 +4117,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -4097,6 +4139,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await;
@@ -4142,6 +4185,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await;
@@ -4155,6 +4199,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             preserve_recent_pages: Some(8),
             max_summary_tokens: Some(64),
             model: None,
+            effort: None,
         },
     )
     .await
@@ -4173,6 +4218,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             preserve_recent_pages: Some(6),
             max_summary_tokens: Some(64),
             model: None,
+            effort: None,
         },
     )
     .await
@@ -4235,6 +4281,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -4257,6 +4304,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -4393,6 +4441,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -4431,6 +4480,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -4464,6 +4514,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -4533,6 +4584,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -4593,6 +4645,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -4636,6 +4689,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -4696,6 +4750,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -4753,6 +4808,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -4879,6 +4935,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -4930,6 +4987,7 @@ async fn v3_cuj19_triggers_oneshot_swarm_mention_and_lifecycle() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -4956,6 +5014,7 @@ async fn v3_cuj19_triggers_oneshot_swarm_mention_and_lifecycle() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -5302,6 +5361,7 @@ async fn v3_phase4_audit_regressions() {
             ttl_secs: Some(600),
             require_approval: true,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -5323,6 +5383,7 @@ async fn v3_phase4_audit_regressions() {
                 recall_query: Some("needle".into()),
                 recall_k: Some(2),
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -5371,6 +5432,7 @@ async fn v3_phase4_audit_regressions() {
                 recall_query: Some("needle".into()),
                 recall_k: Some(2),
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -5429,6 +5491,7 @@ async fn v3_phase4_audit_regressions() {
             preserve_recent_pages: Some(4),
             max_summary_tokens: Some(32),
             model: None,
+            effort: None,
         },
     )
     .await
@@ -5464,6 +5527,7 @@ async fn v3_phase4_audit_regressions() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -5492,6 +5556,7 @@ async fn v3_phase4_audit_regressions() {
                     recall_query: None,
                     recall_k: None,
                     model: None,
+                    effort: None,
                 },
                 aether_proto::SwarmTaskSpec {
                     name: Some("w1-too-big".into()),
@@ -5503,6 +5568,7 @@ async fn v3_phase4_audit_regressions() {
                     recall_query: None,
                     recall_k: None,
                     model: None,
+                    effort: None,
                 },
             ],
             ttl_secs: Some(60),
@@ -5560,6 +5626,7 @@ async fn v3_phase4_audit_regressions() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -5794,6 +5861,7 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
             ttl_secs: Some(600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -5829,6 +5897,7 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
             ttl_secs: Some(60),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -5914,7 +5983,7 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
         ResponsePayload::BackupVerified(v) => {
             assert!(v.valid);
             assert_eq!(v.files_verified, 3);
-            assert_eq!(v.schema_version, 4);
+            assert_eq!(v.schema_version, 5);
             assert!(v.audit_checkpoints_verified >= 1);
         }
         other => panic!("unexpected {other:?}"),
@@ -6058,6 +6127,19 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
 // AetherOS v4.0 E2E Verification (CUJs 21–25)
 // ============================================================================
 
+/// Whether an HTTP request has arrived with all of its body.
+fn is_whole_request(request: &[u8]) -> bool {
+    let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let head = String::from_utf8_lossy(&request[..end]).to_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(0, |value| value.trim().parse().unwrap());
+    request.len() - (end + 4) >= length
+}
+
 async fn spawn_http_mock(
     handler: impl Fn(String) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
 ) -> (u16, tokio::task::JoinHandle<()>) {
@@ -6072,10 +6154,15 @@ async fn spawn_http_mock(
             };
             let h = handler.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 16 * 1024];
-                let n = stream.read(&mut buf).await.unwrap_or(0);
-                let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
-                let (status, headers, body) = h(req_str);
+                let mut request = Vec::new();
+                while !is_whole_request(&request) {
+                    match stream.read_buf(&mut request).await {
+                        Ok(n) if n > 0 => {}
+                        _ => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                let (status, headers, body) = h(request);
                 let reason = match status {
                     200 => "OK",
                     302 => "Found",
@@ -6230,6 +6317,7 @@ async fn v4_cuj21_secret_vault_dual_cap_hitl_revoke_https_redirect_and_scrub() {
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -6284,6 +6372,7 @@ async fn v4_cuj21_secret_vault_dual_cap_hitl_revoke_https_redirect_and_scrub() {
             ttl_secs: Some(60),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -6325,6 +6414,7 @@ async fn v4_cuj21_secret_vault_dual_cap_hitl_revoke_https_redirect_and_scrub() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -6478,6 +6568,7 @@ async fn v4_cuj21_secret_vault_dual_cap_hitl_revoke_https_redirect_and_scrub() {
                 recall_query: None,
                 recall_k: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -6540,6 +6631,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
         ProviderProfileSpec {
             provider: ProviderConfig::Deterministic,
             default_model: "fast-1".into(),
+            default_effort: None,
             models: vec!["fast-1".into()],
             model_aliases: BTreeMap::new(),
             fallback_provider: None,
@@ -6556,6 +6648,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
                 model: "smart-1".into(),
             },
             default_model: "smart-1".into(),
+            default_effort: None,
             models: vec!["smart-1".into()],
             model_aliases: BTreeMap::new(),
             fallback_provider: Some("backup_det".into()),
@@ -6573,6 +6666,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
         ProviderProfileSpec {
             provider: ProviderConfig::Deterministic,
             default_model: "backup-1".into(),
+            default_effort: None,
             models: vec!["backup-1".into()],
             model_aliases: BTreeMap::new(),
             fallback_provider: None,
@@ -6633,6 +6727,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
             ttl_secs: Some(3600),
             require_approval: false,
             model: Some("smart-1".into()),
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -6662,6 +6757,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
             ttl_secs: Some(3600),
             require_approval: false,
             model: Some("smart-1".into()),
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -6684,6 +6780,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
             recall_query: None,
             recall_k: None,
             model: Some("fast-1".into()),
+            effort: None,
         },
     )
     .await;
@@ -6719,6 +6816,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -6737,6 +6835,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -6802,6 +6901,7 @@ async fn v4_cuj23_budget_top_up_revival_and_sliding_window_rate_quotas() {
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -6824,6 +6924,7 @@ async fn v4_cuj23_budget_top_up_revival_and_sliding_window_rate_quotas() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -6886,6 +6987,7 @@ async fn v4_cuj23_budget_top_up_revival_and_sliding_window_rate_quotas() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -6965,6 +7067,7 @@ async fn v4_cuj23_budget_top_up_revival_and_sliding_window_rate_quotas() {
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -7010,6 +7113,7 @@ async fn v4_cuj24_audit_query_and_fk_safe_agent_prune() {
                 ttl_secs: Some(3600),
                 require_approval: false,
                 model: None,
+                effort: None,
                 max_calls_per_minute: None,
             },
         )
@@ -7038,6 +7142,7 @@ async fn v4_cuj24_audit_query_and_fk_safe_agent_prune() {
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -7344,6 +7449,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             ttl_secs: Some(3600),
             require_approval: false,
             model: Some("m1".into()),
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -7414,6 +7520,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         }],
         ttl_secs: Some(60),
     };
@@ -7511,6 +7618,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -7578,6 +7686,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: Some(1),
         },
     )
@@ -7597,6 +7706,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
                 preserve_recent_pages: Some(2),
                 max_summary_tokens: None,
                 model: None,
+                effort: None,
             },
         )
         .await
@@ -7615,6 +7725,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await
@@ -7632,6 +7743,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -7653,6 +7765,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -7679,6 +7792,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -7753,6 +7867,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -7779,6 +7894,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             ttl_secs: Some(3600),
             require_approval: false,
             model: None,
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -7846,6 +7962,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
                 model: "m-prim".into(),
             },
             default_model: "m-prim".into(),
+            default_effort: None,
             models: vec!["m-prim".into()],
             model_aliases: BTreeMap::new(),
             fallback_provider: Some("p_bk".into()),
@@ -7863,6 +7980,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
         ProviderProfileSpec {
             provider: ProviderConfig::Deterministic,
             default_model: "m-bk".into(),
+            default_effort: None,
             models: vec!["m-bk".into()],
             model_aliases: BTreeMap::new(),
             fallback_provider: None,
@@ -7909,6 +8027,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             ttl_secs: Some(3600),
             require_approval: false,
             model: Some("m-prim".into()),
+            effort: None,
             max_calls_per_minute: None,
         },
     )
@@ -7929,6 +8048,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             recall_query: None,
             recall_k: None,
             model: None,
+            effort: None,
         },
     )
     .await;
@@ -7955,8 +8075,8 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
     h_fb.shutdown();
     h_fb.wait().await.unwrap();
 
-    // 3. CUJ 25: boot start_daemon against synthetic legacy state.db user_version = 0, 1, 2, 3.
-    for ver in [0i32, 1, 2, 3] {
+    // 3. CUJ 25: boot start_daemon against synthetic legacy state.db user_version = 0, 1, 2, 3, 4.
+    for ver in [0i32, 1, 2, 3, 4] {
         let lt = short_tempdir();
         let ls = lt.path().join("st");
         fs::create_dir_all(&ls).unwrap();
@@ -7980,6 +8100,15 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
                 conn.execute_batch(aetherd::migrations::STATE_SCHEMA_V3)
                     .unwrap();
             }
+            if ver >= 4 {
+                conn.execute_batch(
+                    "ALTER TABLE agents ADD COLUMN model TEXT;
+                     ALTER TABLE capabilities ADD COLUMN max_calls_per_minute INTEGER CHECK(max_calls_per_minute IS NULL OR max_calls_per_minute >= 1);",
+                )
+                .unwrap();
+                conn.execute_batch(aetherd::migrations::STATE_SCHEMA_V4)
+                    .unwrap();
+            }
             conn.execute_batch(&format!("PRAGMA user_version = {ver};"))
                 .unwrap();
         }
@@ -7998,14 +8127,14 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             .unwrap()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(new_ver, 4);
+        assert_eq!(new_ver, 5);
         lh.shutdown();
         lh.wait().await.unwrap();
     }
 }
 
 // ============================================================================
-// AetherOS v5.0 offline journeys (v5_cuj26 .. v5_cuj32). CUJ 33 is in aether-cli's e2e_cli.rs.
+// AetherOS v5.0 offline journeys (v5_cuj26 .. v5_cuj34). CUJ 33 is in aether-cli's e2e_cli.rs.
 // ============================================================================
 
 /// Writes a stand-in for the `claude` CLI. `body` is Python that finds the request in `req` and
@@ -8053,6 +8182,7 @@ fn cli_profile(cli: CliProviderConfig, default_model: &str) -> ProviderProfileSp
     ProviderProfileSpec {
         provider: ProviderConfig::Cli(cli),
         default_model: default_model.into(),
+        default_effort: None,
         models: vec![],
         model_aliases: BTreeMap::new(),
         fallback_provider: None,
@@ -8107,6 +8237,7 @@ async fn spawn_on(
         ttl_secs: None,
         require_approval: false,
         model: Some(models[0].into()),
+        effort: None,
         max_calls_per_minute: None,
     };
     match call_ok(sock, spawn).await {
@@ -8126,6 +8257,7 @@ fn ask(agent_id: AgentId, prompt: &str) -> SyscallRequest {
         recall_query: None,
         recall_k: None,
         model: None,
+        effort: None,
     }
 }
 
@@ -8434,6 +8566,7 @@ else:
         preserve_recent_pages: Some(2),
         max_summary_tokens: Some(128),
         model: None,
+        effort: None,
     };
     match call_ok(&sock, compact(agent)).await {
         ResponsePayload::VcmCompacted(res) => {
@@ -8877,6 +9010,7 @@ async fn v5_audit_agents_cannot_replace_the_programs_of_the_daemon() {
             ProviderProfileSpec {
                 provider,
                 default_model: "plain".into(),
+                default_effort: None,
                 ..spec
             },
         )
@@ -9131,6 +9265,8 @@ async fn v5_cuj30_error_classification_breaker_and_model_aliases() {
         r#"
 if prompt == "MALFORMED":
     print("auth 401 429 quota")
+elif prompt == "REFUSED":
+    sys.exit("There's an issue with the selected model (sonnet-0).")
 elif prompt == "QUOTA":
     sys.exit("usage limit exceeded")
 elif prompt == "EXPIRED":
@@ -9174,16 +9310,26 @@ else:
         read_lines(log).iter().filter(|l| **l == start).count()
     };
 
-    // (a) Garbage is not an outage, whatever words are in it.
+    // (a) Garbage is not an outage, whatever words are in it, and nor is a model that doesn't exist.
+    // The vendor answers nothing then, so that is free.
     let (agent, _) = spawn(&["sonnet-a", "sonnet-b"]).await;
-    for _ in 0..6 {
-        let err = call_err(&sock, ask(agent, "MALFORMED")).await;
-        assert_eq!(err.code, ErrorCode::Internal, "{err:?}");
+    for (prompt, class, message, charged) in [
+        ("MALFORMED", "malformed_output", "malformed output", true),
+        ("REFUSED", "model_rejected", "refused the model", false),
+    ] {
+        let before = inspect(&sock, agent).await.0.token_budget_used;
+        for _ in 0..6 {
+            let err = call_err(&sock, ask(agent, prompt)).await;
+            assert_eq!(err.code, ErrorCode::Internal, "{err:?}");
+            assert!(err.message.contains(message), "{err:?}");
+        }
+        let after = inspect(&sock, agent).await.0.token_budget_used;
+        assert_eq!(after > before, charged, "{prompt}: {before} -> {after}");
+        let info = provider_info(&sock, "acct-a").await;
+        assert_eq!(info.last_error_class.as_deref(), Some(class));
+        assert!(!info.circuit_open);
+        assert!(read_lines(&log_b).is_empty());
     }
-    let info = provider_info(&sock, "acct-a").await;
-    assert_eq!(info.last_error_class.as_deref(), Some("malformed_output"));
-    assert!(!info.circuit_open);
-    assert!(read_lines(&log_b).is_empty());
 
     // (c), (d) Both fall back without a retry, but only a dead login opens the breaker at once.
     for (prompt, class, opens) in [
@@ -9205,6 +9351,7 @@ else:
         .map(|run| json!([run["profile"], run["failure_class"]]))
         .collect();
     let mut expected = vec![json!(["acct-a", "malformed_output"]); 6];
+    expected.extend(vec![json!(["acct-a", "model_rejected"]); 6]);
     expected.extend([
         json!(["acct-a", "quota_limited"]),
         json!(["acct-b", null]),
@@ -9286,6 +9433,7 @@ reply("ok")
         preserve_recent_pages: Some(2),
         max_summary_tokens: Some(128),
         model: None,
+        effort: None,
     };
     for request in [ask(agent_id, "SLOW"), compact] {
         let before = used().await;
@@ -9413,6 +9561,17 @@ async fn v5_cuj31_goldfish_refused_unverified_cli_direct_and_fallback() {
         );
         assert!(!spawned.exists(), "{models:?}");
     }
+    // (c) Changing its model later doesn't help it either.
+    let (goldfish, _) = spawn_on(&sock, Some(elephant), &["m-claude", "m-codex"], vec![]).await;
+    let change = SyscallRequest::AgentSetModel {
+        agent_id: goldfish,
+        model: Some("m-codex".into()),
+        effort: None,
+    };
+    call_ok(&sock, change).await;
+    let err = call_err(&sock, ask(goldfish, "hi")).await;
+    assert_eq!(err.code, ErrorCode::CapabilityDenied, "{err:?}");
+    assert!(!spawned.exists());
 
     // An Elephant reaches the same program both ways.
     for models in [["m-codex", "m-claude"], ["m-claude", "m-codex"]] {
@@ -9529,4 +9688,623 @@ else:
     }
     // The secrets table holds the registered value, so only the token can be looked for here.
     assert!(!read(state_dir.join("state.db")).contains(TOKEN));
+}
+
+/// A `claude` that answers with the model and effort it was started with, such as "m high".
+/// `DELEGATE` makes it call `delegate_goldfish` with the arguments that follow.
+const ECHO_CHOICE: &str = r#"
+args = sys.argv[1:]
+model = next(a for a in args if a.startswith("--model=")).removeprefix("--model=")
+effort = args[args.index("--effort") + 1] if "--effort" in args else "default"
+if prompt == "SLOW":
+    time.sleep(30)
+if req["messages"][-1]["role"] == "tool":
+    reply(prompt)
+elif prompt.startswith("DELEGATE "):
+    arguments = prompt.removeprefix("DELEGATE ")
+    reply(None, [{"id": "1", "name": "delegate_goldfish", "arguments_json": arguments}])
+else:
+    reply(f"{model} {effort}")
+"#;
+
+/// `plain` has the models `m` and `n`, and no default effort. `eager` has `h`, and `high` for it.
+fn echo_profiles(dir: &Path) -> [(&'static str, ProviderProfileSpec); 2] {
+    let mock = dir.join("claude.py");
+    write_mock_claude(&mock, ECHO_CHOICE);
+    let profile = |login: &str, model| {
+        let login = mk_dir_0700(&dir.join(login));
+        cli_profile(claude_cli(&mock, &login), model)
+    };
+    let plain = ProviderProfileSpec {
+        models: vec!["n".into()],
+        ..profile("login-a", "m")
+    };
+    let eager = ProviderProfileSpec {
+        default_effort: Some(Effort::High),
+        ..profile("login-b", "h")
+    };
+    [("plain", plain), ("eager", eager)]
+}
+
+/// A question for `agent_id` that may name a model and an effort.
+fn question(agent_id: AgentId, model: Option<&str>, effort: Option<Effort>) -> SyscallRequest {
+    SyscallRequest::Ask {
+        agent_id,
+        prompt: "which?".into(),
+        max_steps: Some(4),
+        recall_query: None,
+        recall_k: None,
+        model: model.map(String::from),
+        effort,
+    }
+}
+
+async fn answer_to(sock: &Path, request: SyscallRequest) -> String {
+    match call_ok(sock, request).await {
+        ResponsePayload::AskResult {
+            outcome: AskOutcome::Completed,
+            answer: Some(answer),
+            ..
+        } => answer,
+        other => panic!("unexpected payload: {other:?}"),
+    }
+}
+
+/// What runs without a level where one was chosen, or with one chosen for another model, surprises
+/// whoever pays for it.
+#[tokio::test]
+async fn v5_cuj34_model_and_effort_of_an_agent_and_a_question() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let start = || start_with_profiles(&state_dir, echo_profiles(tmp.path()));
+    let handle = start().await.unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let (low, medium, max) = (Some(Effort::Low), Some(Effort::Medium), Some(Effort::Max));
+
+    let spawn = |effort, require_approval| SyscallRequest::SpawnAgent {
+        name: "picky".into(),
+        role: AgentRole::Elephant,
+        parent_id: None,
+        system_prompt: "sys".into(),
+        token_budget: 20_000,
+        max_context_tokens: None,
+        priority: None,
+        initial_scopes: vec![CapabilityScope::Infer {
+            max_tokens_per_turn: 256,
+            allowed_models: vec![],
+        }],
+        path_bounds: None,
+        ttl_secs: None,
+        require_approval,
+        model: Some("m".into()),
+        effort,
+        max_calls_per_minute: None,
+    };
+    let mut agents = Vec::new();
+    for require_approval in [false, true] {
+        match call_ok(&sock, spawn(low, require_approval)).await {
+            ResponsePayload::AgentSpawned { agent, .. } => agents.push(agent.agent_id),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+    let (agent_id, gated) = (agents[0], agents[1]);
+
+    // (a) A question that names neither gets the agent's choice. Whoever names a model, even the
+    // agent's own, gets the default effort of that model.
+    for (model, effort, expected) in [
+        (None, None, "m low"),
+        (None, max, "m max"),
+        (None, None, "m low"),
+        (Some("n"), None, "n default"),
+        (Some("m"), None, "m default"),
+        (Some("h"), None, "h high"),
+        (Some("h"), low, "h low"),
+    ] {
+        let answer = answer_to(&sock, question(agent_id, model, effort)).await;
+        assert_eq!(answer, expected, "{model:?} {effort:?}");
+    }
+
+    // (b) The same goes for a change of the agent. It outlives the daemon.
+    let set = |model: Option<&str>, effort| SyscallRequest::AgentSetModel {
+        agent_id,
+        model: model.map(String::from),
+        effort,
+    };
+    for (model, effort, expected) in [
+        (None, max, "m max"),
+        (Some("h"), None, "h high"),
+        (Some("n"), medium, "n medium"),
+    ] {
+        match call_ok(&sock, set(model, effort)).await {
+            ResponsePayload::AgentUpdated(agent) => {
+                assert_eq!(agent, inspect(&sock, agent_id).await.0);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        let answer = answer_to(&sock, question(agent_id, None, None)).await;
+        assert_eq!(answer, expected, "{model:?} {effort:?}");
+    }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+    let handle = start().await.unwrap();
+    let answer = answer_to(&sock, question(agent_id, None, None)).await;
+    assert_eq!(answer, "n medium");
+
+    // (c) `claude` would ignore a level that it doesn't know, and nobody would notice.
+    let runs = || audit_payloads(&sock, agent_id, "CliInference");
+    let run_count = runs().await.len();
+    let minimal = Some(Effort::Minimal);
+    for request in [
+        spawn(minimal, false),
+        question(agent_id, None, minimal),
+        question(agent_id, Some("h"), minimal),
+        question(gated, None, minimal),
+        set(None, minimal),
+    ] {
+        let err = call_err(&sock, request.clone()).await;
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{request:?}: {err:?}");
+        let known = "low, medium, high, xhigh, max";
+        assert!(err.message.contains(known), "{request:?}: {err:?}");
+    }
+    let nothing = call_err(&sock, set(None, None)).await;
+    assert_eq!(nothing.code, ErrorCode::InvalidRequest, "{nothing:?}");
+    assert_eq!(runs().await.len(), run_count);
+
+    // (d) An agent in a turn can't be changed, but a paused one can.
+    let turn = ask_in_background(&sock, agent_id, "SLOW").await;
+    let busy = call_err(&sock, set(None, low)).await;
+    assert_eq!(busy.code, ErrorCode::AgentNotReady, "{busy:?}");
+    call_ok(&sock, SyscallRequest::PauseAgent { agent_id }).await;
+    turn.await.unwrap();
+    call_ok(&sock, set(None, low)).await;
+    call_ok(&sock, SyscallRequest::ResumeAgent { agent_id }).await;
+    let answer = answer_to(&sock, question(agent_id, None, None)).await;
+    assert_eq!(answer, "n low");
+
+    // (e) Whoever approves a question sees what it is going to run with.
+    let (socket, request) = (sock.clone(), question(gated, Some("h"), None));
+    let turn = tokio::spawn(async move { send_syscall(&socket, request).await });
+    let pending = SyscallRequest::ApprovalList {
+        agent_id: Some(gated),
+        status: Some(aether_proto::ApprovalStatus::Pending),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let approval = loop {
+        match call_ok(&sock, pending.clone()).await {
+            ResponsePayload::ApprovalList(mut list) if !list.is_empty() => break list.remove(0),
+            _ => assert!(Instant::now() < deadline, "no request for approval"),
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    };
+    let summary = &approval.action_summary;
+    assert!(
+        summary.starts_with("infer model=h effort=high "),
+        "{summary}"
+    );
+    let decide = SyscallRequest::ApprovalDecide {
+        approval_id: approval.approval_id,
+        decision: aether_proto::ApprovalDecision::Denied,
+        note: None,
+    };
+    call_ok(&sock, decide).await;
+    turn.await.unwrap();
+
+    // (f) Everything that was run or changed can be looked up.
+    let last_run = runs().await.pop().unwrap();
+    assert_eq!(
+        json!([last_run["model"], last_run["effort"]]),
+        json!(["n", "low"])
+    );
+    assert_eq!(
+        audit_payloads(&sock, agent_id, "AgentModelSet").await,
+        [
+            json!({ "model": "m", "effort": "max" }),
+            json!({ "model": "h", "effort": null }),
+            json!({ "model": "n", "effort": "medium" }),
+            json!({ "model": "n", "effort": "low" }),
+        ]
+    );
+    let events = SyscallRequest::SubscribeEvents {
+        after_seq: 0,
+        limit: Some(500),
+        wait_ms: None,
+    };
+    let events = match call_ok(&sock, events).await {
+        ResponsePayload::Events { events, .. } => events,
+        other => panic!("unexpected payload: {other:?}"),
+    };
+    let mut started = events.iter().filter(|event| event.kind == "TurnStarted");
+    let detail = &started.next().unwrap().detail;
+    assert_eq!(
+        json!([detail["model"], detail["effort"]]),
+        json!(["n", "medium"])
+    );
+    let info = provider_info(&sock, "eager").await;
+    assert_eq!(info.default_effort, Some(Effort::High));
+    assert_eq!(info.efforts, Effort::ALL[2..]);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+/// What runs on behalf of an agent uses its model and effort, unless it is given others.
+#[tokio::test]
+async fn v5_cuj34_helpers_and_triggers_use_the_choice_of_their_agent() {
+    let tmp = short_tempdir();
+    let profiles = echo_profiles(tmp.path());
+    let handle = start_with_profiles(&tmp.path().join("st"), profiles)
+        .await
+        .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let (agent_id, _) = spawn_on(&sock, None, &["m", "n"], vec![]).await;
+    call_ok(
+        &sock,
+        SyscallRequest::AgentSetModel {
+            agent_id,
+            model: Some("n".into()),
+            effort: Some(Effort::Max),
+        },
+    )
+    .await;
+    // As many calls as succeed below. A refused one must not count.
+    call_ok(
+        &sock,
+        SyscallRequest::CapGrant {
+            agent_id,
+            scope: CapabilityScope::Delegate {
+                max_children: 4,
+                max_child_budget: 3_000,
+                allow_roles: vec![AgentRole::Goldfish],
+            },
+            ttl_secs: Some(600),
+            require_approval: false,
+            max_calls_per_minute: Some(6),
+        },
+    )
+    .await;
+
+    let delegate = |model: Option<&str>, effort| SyscallRequest::DelegateGoldfish {
+        parent_agent_id: agent_id,
+        cap_id: None,
+        name: None,
+        system_prompt: "sys".into(),
+        prompt: "which?".into(),
+        token_budget: 2_000,
+        max_steps: Some(2),
+        path_bounds: None,
+        recall_query: None,
+        recall_k: None,
+        ttl_secs: None,
+        model: model.map(String::from),
+        effort,
+    };
+    let swarm = |choices: &[(Option<&str>, Option<Effort>)]| {
+        let task = |&(model, effort): &(Option<&str>, _)| aether_proto::SwarmTaskSpec {
+            name: None,
+            system_prompt: "sys".into(),
+            prompt: "which?".into(),
+            token_budget: 2_000,
+            max_steps: Some(2),
+            path_bounds: None,
+            recall_query: None,
+            recall_k: None,
+            model: model.map(String::from),
+            effort,
+        };
+        SyscallRequest::DelegateSwarm {
+            parent_agent_id: agent_id,
+            cap_id: None,
+            swarm_id: None,
+            workers_can_read: false,
+            tasks: choices.iter().map(task).collect(),
+            ttl_secs: None,
+        }
+    };
+    let fork = |model: Option<&str>, effort| SyscallRequest::AgentFork {
+        source_agent_id: agent_id,
+        checkpoint_id: None,
+        name: "fork".into(),
+        token_budget: 1_000,
+        priority: None,
+        initial_scopes: vec![],
+        ttl_secs: None,
+        require_approval: false,
+        model: model.map(String::from),
+        effort,
+        max_calls_per_minute: None,
+    };
+    let compact = |model: Option<&str>, effort| SyscallRequest::VcmCompact {
+        agent_id,
+        preserve_recent_pages: Some(2),
+        max_summary_tokens: Some(128),
+        model: model.map(String::from),
+        effort,
+    };
+    let (low, minimal) = (Some(Effort::Low), Some(Effort::Minimal));
+
+    for request in [
+        delegate(None, minimal),
+        swarm(&[(None, None), (None, minimal)]),
+        fork(None, minimal),
+        compact(None, minimal),
+    ] {
+        let err = call_err(&sock, request.clone()).await;
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{request:?}: {err:?}");
+        assert!(err.message.contains("xhigh"), "{request:?}: {err:?}");
+    }
+    match call_ok(&sock, SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(agents) => assert_eq!(agents.len(), 1, "{agents:?}"),
+        other => panic!("unexpected payload: {other:?}"),
+    }
+
+    // (a) Children, whether an operator or the agent itself starts them.
+    let choices = [
+        ((None, None), "n max"),
+        ((None, low), "n low"),
+        ((Some("m"), None), "m default"),
+    ];
+    for ((model, effort), expected) in choices {
+        match call_ok(&sock, delegate(model, effort)).await {
+            ResponsePayload::DelegatedGoldfishResult { answer, .. } => {
+                assert_eq!(answer.as_deref(), Some(expected), "{model:?} {effort:?}");
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+    match call_ok(&sock, swarm(&choices.map(|(choice, _)| choice))).await {
+        ResponsePayload::DelegatedSwarmResult { results } => {
+            let answers: Vec<_> = results.iter().map(|r| r.answer.as_deref()).collect();
+            assert_eq!(answers, choices.map(|(_, expected)| Some(expected)));
+        }
+        other => panic!("unexpected payload: {other:?}"),
+    }
+    let call = json!({ "system_prompt": "sys", "prompt": "which?", "token_budget": 2_000 });
+    let (answer, _) = ask_ok(&sock, agent_id, &format!("DELEGATE {call}")).await;
+    assert!(answer.contains("n max"), "{answer}");
+    let mut call = call;
+    call["model"] = json!("m");
+    let (answer, _) = ask_ok(&sock, agent_id, &format!("DELEGATE {call}")).await;
+    assert!(answer.contains("m default"), "{answer}");
+
+    // (b) Forks.
+    for (model, effort, expected) in [
+        (None, None, ("n", Some(Effort::Max))),
+        (None, low, ("n", low)),
+        (Some("m"), None, ("m", None)),
+    ] {
+        match call_ok(&sock, fork(model, effort)).await {
+            ResponsePayload::AgentForked { agent, .. } => {
+                assert_eq!((agent.model.as_deref().unwrap(), agent.effort), expected);
+            }
+            other => panic!("unexpected payload: {other:?}"),
+        }
+    }
+
+    // (c) Summaries and triggers.
+    let runs = || async {
+        let runs = audit_payloads(&sock, agent_id, "CliInference").await;
+        let choice = |run: &serde_json::Value| json!([run["model"], run["effort"]]);
+        runs.iter().map(choice).collect::<Vec<_>>()
+    };
+    for (model, effort, expected) in [
+        (None, None, json!(["n", "max"])),
+        (Some("m"), low, json!(["m", "low"])),
+    ] {
+        for _ in 0..3 {
+            ask_ok(&sock, agent_id, &"hello ".repeat(40)).await;
+        }
+        let before = runs().await.len();
+        match call_ok(&sock, compact(model, effort)).await {
+            ResponsePayload::VcmCompacted(res) => assert!(res.compacted, "{res:?}"),
+            other => panic!("unexpected payload: {other:?}"),
+        }
+        assert_eq!(runs().await[before..], [expected]);
+    }
+    let before = runs().await.len();
+    call_ok(
+        &sock,
+        SyscallRequest::TriggerCreate {
+            agent_id,
+            name: "once".into(),
+            kind: aether_proto::TriggerKind::OneShot { delay_ms: 1 },
+            prompt: "which?".into(),
+            cooldown_ms: None,
+            max_fires: Some(1),
+            max_steps: Some(2),
+        },
+    )
+    .await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while runs().await.len() == before {
+        assert!(Instant::now() < deadline, "the trigger did not fire");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(runs().await[before..], [json!(["n", "max"])]);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+/// An API hears of an effort only if there is one, since many models refuse the field. The limit of the
+/// agent holds in any case.
+#[tokio::test]
+async fn v5_cuj34_effort_over_http() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let api = |name: &'static str| {
+        let requests = requests.clone();
+        spawn_http_mock(move |request| {
+            let (_, body) = request.split_once("\r\n\r\n").unwrap();
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let prompt = body["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+            let outage = name == "api" && prompt == "OUTAGE";
+            // OpenAI's models do that if they think.
+            let refused = name == "spare" && body["max_tokens"].is_u64();
+            requests.lock().unwrap().push(body);
+            if refused {
+                let message = "Unsupported parameter: 'max_tokens' is not supported with this \
+                               model. Use 'max_completion_tokens' instead.";
+                let reply = json!({ "error": { "message": message, "param": "max_tokens" } });
+                return (400, vec![], reply.to_string());
+            }
+            let (content, finish_reason) = match prompt.as_str() {
+                Some("LONG THOUGHT") => ("", "length"),
+                Some("LONG ANSWER") => ("half", "length"),
+                _ => (name, "stop"),
+            };
+            let reply = json!({
+                "choices": [{ "message": { "content": content }, "finish_reason": finish_reason }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 5 },
+            });
+            (if outage { 503 } else { 200 }, vec![], reply.to_string())
+        })
+    };
+    let ((api_port, api_task), (spare_port, spare_task)) = (api("api").await, api("spare").await);
+    let url = |port: u16| format!("http://127.0.0.1:{port}/v1");
+    // What the requests since the last call said about the model, the effort and the limit.
+    let sent = || -> Vec<serde_json::Value> {
+        let requests = std::mem::take(&mut *requests.lock().unwrap());
+        let told = |r: &serde_json::Value| {
+            let limits = [&r["max_tokens"], &r["max_completion_tokens"]];
+            json!([
+                r["model"],
+                r["reasoning_effort"],
+                limits,
+                r["temperature"].is_null()
+            ])
+        };
+        requests.iter().map(told).collect()
+    };
+
+    let config = json!({
+        "default_provider": "api",
+        "providers": {
+            "api": {
+                "kind": "openai", "base_url": url(api_port), "default_model": "big",
+                "fallback_provider": "spare",
+            },
+            "spare": {
+                "kind": "openai", "base_url": url(spare_port), "default_model": "small",
+                "default_effort": "low",
+            },
+        },
+    });
+    let parsed = serde_json::from_value(config).unwrap();
+    let mut registry =
+        aetherd::config::file_config_to_registry_config(&parsed, &state_dir, |_| None).unwrap();
+    registry.profiles.get_mut("api").unwrap().resilience = Some(ProviderResilienceConfig {
+        max_retries: 0,
+        base_backoff_ms: 1,
+        failure_threshold: 5,
+        circuit_cooldown_ms: 1_000,
+    });
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: state_dir.join("aetherd.sock"),
+        provider_registry: Some(registry),
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let (agent_id, _) = spawn_on(&sock, None, &["big", "small"], vec![]).await;
+    for (model, effort, expected) in [
+        (None, None, json!([["big", null, [256, null], false]])),
+        (
+            None,
+            Some(Effort::Off),
+            json!([["big", "none", [256, null], true]]),
+        ),
+        (
+            None,
+            Some(Effort::Xhigh),
+            json!([["big", "xhigh", [256, null], true]]),
+        ),
+        (
+            Some("small"),
+            None,
+            json!([
+                ["small", "low", [256, null], true],
+                ["small", "low", [null, 256], true],
+            ]),
+        ),
+    ] {
+        answer_to(&sock, question(agent_id, model, effort)).await;
+        assert_eq!(json!(sent()), expected);
+    }
+
+    // The fallback gets its own default, not what was chosen for the other model.
+    let change = SyscallRequest::AgentSetModel {
+        agent_id,
+        model: None,
+        effort: Some(Effort::High),
+    };
+    call_ok(&sock, change).await;
+    assert_eq!(ask_ok(&sock, agent_id, "OUTAGE").await.0, "spare");
+    let expected = [
+        json!(["big", "high", [256, null], true]),
+        json!(["small", "low", [null, 256], true]),
+    ];
+    assert_eq!(sent(), expected);
+
+    // Thinking counts towards the limit too. A turn that it leaves without an answer is an error, which
+    // costs its tokens and stays out of the history.
+    let (before, vcm) = inspect(&sock, agent_id).await;
+    let err = call_err(&sock, ask(agent_id, "LONG THOUGHT")).await;
+    assert!(err.message.contains("limit of 256 tokens"), "{err:?}");
+    let (after, vcm_after) = inspect(&sock, agent_id).await;
+    assert_eq!(after.state, AgentState::Ready);
+    assert_eq!(after.token_budget_used, before.token_budget_used + 15);
+    assert_eq!(vcm_after.resident_pages, vcm.resident_pages);
+    assert_eq!(ask_ok(&sock, agent_id, "LONG ANSWER").await.0, "half");
+    assert_eq!(sent().len(), 2);
+    handle.shutdown();
+    handle.wait().await.unwrap();
+
+    // Without profiles, the default comes from the environment or else from `llm_effort`.
+    let config = tmp.path().join("config.json");
+    fs::write(&config, r#"{ "llm_effort": "medium" }"#).unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let daemon = |effort: Option<&str>| {
+        // `timeout` ends a daemon that a failed check leaves behind.
+        let mut command = Command::new("timeout");
+        command
+            .args(["30", env!("CARGO_BIN_EXE_aetherd"), "--config"])
+            .arg(&config)
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .env("AETHER_LLM_BASE_URL", url(api_port))
+            .env("AETHER_LLM_MODEL", "big")
+            .env_remove("AETHER_LLM_EFFORT")
+            .envs(effort.map(|effort| ("AETHER_LLM_EFFORT", effort)))
+            .env_remove("AETHER_LLM_API_KEY")
+            .env_remove("AETHER_SOCKET")
+            .env_remove("AETHER_STATE_DIR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    };
+    let refused = daemon(Some("extreme")).output().unwrap();
+    assert_eq!(refused.status.code(), Some(1));
+    let printed = [refused.stdout, refused.stderr].concat();
+    let printed = String::from_utf8_lossy(&printed);
+    assert!(printed.contains("unknown effort 'extreme'"), "{printed}");
+
+    for (effort, expected) in [(Some("high"), "high"), (None, "medium")] {
+        let mut running = daemon(effort).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while UnixStream::connect(&sock).await.is_err() {
+            assert!(Instant::now() < deadline, "aetherd did not start");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let (agent_id, _) = spawn_on(&sock, None, &["big"], vec![]).await;
+        answer_to(&sock, question(agent_id, None, None)).await;
+        assert_eq!(sent(), [json!(["big", expected, [256, null], true])]);
+        call_ok(&sock, SyscallRequest::DaemonShutdown).await;
+        assert!(running.wait().unwrap().success());
+    }
+
+    api_task.abort();
+    spare_task.abort();
 }

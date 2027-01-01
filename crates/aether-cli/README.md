@@ -8,22 +8,23 @@
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/main.rs` | `clap` CLI definition (`secret`, `provider`, `agent top-up`, `agent prune`, `audit query`, `--model`, `--infer-model`, `--secret-*`, `--max-calls-per-minute`, `--auth-secret`, plus v1–v3 commands), socket/state-dir resolution (`sun_path <= 107`), UDS framing client, `run_doctor`, `run_events_follow`, `run_swarm_follow`, `error_exit_code` (`ErrorCode::RateLimited => 1`), and `ExitCode` handling. |
+| `src/main.rs` | `clap` CLI definition (`secret`, `provider`, `agent top-up`, `agent set-model`, `agent prune`, `audit query`, `--model`, `--effort`, `--infer-model`, `--secret-*`, `--max-calls-per-minute`, `--auth-secret`, plus v1–v3 commands), socket/state-dir resolution (`sun_path <= 107`), UDS framing client, `run_doctor`, `run_events_follow`, `run_swarm_follow`, `error_exit_code` (`ErrorCode::RateLimited => 1`), and `ExitCode` handling. |
 | `src/discover.rs` | `aether provider discover`: looks for vendor CLIs in their standard places and on `PATH`, for login directories, and for Omarchy's account list, and builds a suggested `config.json`. |
-| `src/format.rs` | `DoctorReport`, `format_metrics_prometheus` (**50 `aether_*` series**), `format_event_line`, `format_response` (all 56 `ResponsePayload` variants, `MODEL` column in `format_agent_table`, `[rpm=<N>]` and `[approval]` tags in `CapGranted`/`format_cap_table`, `Infer(max=<n>, models=[...])` and `SecretUse(...)`, `PROVIDER_CIRCUITS` in `Health`, `UNVERIFIED` and `LAST_ERR` in `ProviderList`), and `format_error`. |
-| `tests/e2e_cli.rs` | Black-box E2E tests (6 integration tests) covering v0.1, v1.0, v2.0, v3.0, v4.0, and v5.0 CLI workflows including secrets, providers, `provider discover`, top-up, prune, audit query, rate limits, and 50 Prometheus series. |
+| `src/format.rs` | `DoctorReport`, `format_metrics_prometheus` (**50 `aether_*` series**), `format_event_line`, `format_response` (all 56 `ResponsePayload` variants, `MODEL` and `EFFORT` columns in `format_agent_table`, `[rpm=<N>]` and `[approval]` tags in `CapGranted`/`format_cap_table`, `Infer(max=<n>, models=[...])` and `SecretUse(...)`, `PROVIDER_CIRCUITS` in `Health`, `DEFAULT_EFFORT`, `EFFORTS`, `UNVERIFIED` and `LAST_ERR` in `ProviderList`), and `format_error`. |
+| `tests/e2e_cli.rs` | Black-box E2E tests (7 integration tests) covering v0.1, v1.0, v2.0, v3.0, v4.0, and v5.0 CLI workflows including secrets, providers, `provider discover`, models and effort levels, top-up, prune, audit query, rate limits, and 50 Prometheus series. |
 
 ## Key v5.0 & v4.0 Subcommands & Flags
 
-- **`provider discover`** (v5.0): list the installed `claude`, `codex` and `agy` binaries and the accounts that Omarchy knows, and print a `config.json` to start from, with a profile for each account and warnings about what still needs doing. It runs without the daemon, changes nothing and opens no credentials. What only the user can decide stays a placeholder that `aetherd` refuses to start with. In a profile for `agy`, that includes `allow_unverified_tool_isolation: false`.
+- **`provider discover`** (v5.0): list the installed `claude`, `codex` and `agy` binaries and the accounts that Omarchy knows, and print a `config.json` to start from, with a profile for each account, the current Claude models, and warnings about what still needs doing. It runs without the daemon, changes nothing and opens no credentials. What only the user can decide stays a placeholder that `aetherd` refuses to start with. In a profile for `agy`, that includes `allow_unverified_tool_isolation: false`.
 
 - **`secret set <NAME> (--stdin | --value-env <ENV_VAR>)`** — store or rotate a write-only secret (mutually exclusive required `ArgGroup`; no raw `--value` argv flag; `--stdin` strips a single trailing `\r\n`/`\n`; unset `--value-env` fails locally with exit code `1`)
 - **`secret list`** / **`secret delete <NAME>`**
-- **`provider list`**: list configured provider profiles and circuit-breaker state (no API keys). For vendor CLI profiles, `UNVERIFIED` shows whether the CLI may use its own tools, and `LAST_ERR` how it last failed.
+- **`provider list`**: list configured provider profiles with their models, effort levels and circuit-breaker state (no API keys). For vendor CLI profiles, `UNVERIFIED` shows whether the CLI may use its own tools, and `LAST_ERR` how it last failed.
 - **`agent top-up <AGENT_ID> --add-tokens <N> [--resume-if-preempted]`** — top up a quiescent root `Elephant`'s token budget and optionally revive `Preempted -> Ready`
 - **`agent prune [--older-than-ms <MS>] [--dry-run]`** — FK-safe pruning of eligible `Terminated` agents (`audit.db` untouched)
 - **`audit query [--agent <ID>] [--event-type <TYPE>] [--since-ms <MS>] [--until-ms <MS>] [--after-seq <SEQ>] [--limit <N>]`** — filtered read-only query on `audit.db`
-- **`--model <MODEL>`** on `agent spawn`, `agent fork`, `ask`, `vcm compact`, `agent delegate`
+- **`agent set-model <AGENT_ID> [--model <MODEL>] [--effort <LEVEL>]`** (v5.0): change the model or the effort of an agent that isn't in a turn, from its next turn on. With `--model` alone, the agent gets the default effort of that model.
+- **`--model <MODEL>`** and, since v5.0, **`--effort <LEVEL>`** (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) on `agent spawn`, `agent fork`, `ask`, `vcm compact`, `agent delegate`. The tasks of `agent delegate-swarm` have `model` and `effort` in their JSON.
 - **`--max-calls-per-minute <N>`** on `cap grant`, `cap attenuate`, `agent spawn`, `agent fork`
 - **`--infer-model <MODEL>`** (repeatable, requires `--infer-max-tokens`) on `ScopeFlags` and `SingleScopeArgs`
 - **`--secret-name <NAME>`**, **`--secret-host <HOST>`** (repeatable), **`--secret-header <HEADER>`** (default `Authorization`), **`--secret-scheme <PREFIX>`** (optional) on `ScopeFlags` and `SingleScopeArgs`
@@ -59,4 +60,4 @@
 
 ## Verification
 
-- Run: `cargo test -p aether-cli` (28 passed: 22 bin + 6 `e2e_cli`)
+- Run: `cargo test -p aether-cli` (29 passed: 22 bin + 7 `e2e_cli`)

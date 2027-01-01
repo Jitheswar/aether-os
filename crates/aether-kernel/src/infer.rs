@@ -1,6 +1,7 @@
+use crate::cap::validate_model_name;
 use crate::vcm::{estimate_page_tokens, estimate_tokens, truncate_to_tokens};
 use crate::KernelError;
-use aether_proto::MessageRole;
+use aether_proto::{AgentInfo, Effort, MessageRole};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -60,9 +61,45 @@ pub enum FinishReason {
     Length,
 }
 
+/// A choice of model and effort. What is `None` is left to whoever comes next: a question leaves it
+/// to its agent, and an agent to the provider profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub model: Option<String>,
+    pub effort: Option<Effort>,
+}
+
+impl ModelChoice {
+    pub fn of_agent(agent: &AgentInfo) -> Self {
+        Self {
+            model: agent.model.clone(),
+            effort: agent.effort,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), KernelError> {
+        self.model.as_deref().map_or(Ok(()), validate_model_name)
+    }
+
+    /// Takes what this choice leaves open from `inherited`. An effort belongs to the model it was
+    /// chosen for, so a choice that names a model inherits none: that model may not have the level.
+    pub fn or(self, inherited: Self) -> Self {
+        if self.model.is_some() {
+            return self;
+        }
+        Self {
+            model: inherited.model,
+            effort: self.effort.or(inherited.effort),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct InferenceRequest {
     pub model: String,
+    /// `None` leaves it to the provider.
+    #[serde(default)]
+    pub effort: Option<Effort>,
     pub messages: Vec<InferenceMessage>,
     pub tools: Vec<ToolDefinition>,
     pub max_tokens: u32,
@@ -76,6 +113,16 @@ pub struct InferenceResponse {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
     pub finish_reason: FinishReason,
+}
+
+impl InferenceResponse {
+    /// Whether the model reached its token limit without an answer. A model that thinks first can
+    /// use up all its tokens on that.
+    pub fn ran_out_before_answer(&self) -> bool {
+        self.finish_reason == FinishReason::Length
+            && self.tool_calls.is_empty()
+            && self.content.as_deref().is_none_or(|c| c.trim().is_empty())
+    }
 }
 
 pub trait InferenceProvider: Send + Sync {
@@ -138,7 +185,8 @@ pub enum CassetteMode {
     Replay,
 }
 
-/// Computes canonical SHA-256 hex digest over `(model, messages, tools, max_tokens)`.
+/// Computes canonical SHA-256 hex digest over `(model, messages, tools, max_tokens)`, and over the
+/// effort if there is one. Without one, the digest is that of the cassettes recorded before v5.0.
 pub fn compute_cassette_hash(req: &InferenceRequest) -> Result<String, KernelError> {
     #[derive(Serialize)]
     struct CanonicalKey<'a> {
@@ -146,12 +194,15 @@ pub fn compute_cassette_hash(req: &InferenceRequest) -> Result<String, KernelErr
         messages: &'a [InferenceMessage],
         tools: &'a [ToolDefinition],
         max_tokens: u32,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        effort: Option<Effort>,
     }
     let key = CanonicalKey {
         model: &req.model,
         messages: &req.messages,
         tools: &req.tools,
         max_tokens: req.max_tokens,
+        effort: req.effort,
     };
     let json = serde_json::to_vec(&key)
         .map_err(|e| KernelError::InferenceFailed(format!("cassette serialization error: {e}")))?;
@@ -430,11 +481,65 @@ mod tests {
     fn mk_req(messages: Vec<InferenceMessage>) -> InferenceRequest {
         InferenceRequest {
             model: "det-v1".into(),
+            effort: None,
             messages,
             tools: Vec::new(),
             max_tokens: 256,
             temperature: 0.0,
         }
+    }
+
+    #[test]
+    fn whoever_names_a_model_gets_its_own_effort() {
+        let choice = |model: Option<&str>, effort| ModelChoice {
+            model: model.map(String::from),
+            effort,
+        };
+        let agent = choice(Some("smart-1"), Some(Effort::High));
+        let cases = [
+            (choice(None, None), agent.clone()),
+            (
+                choice(None, Some(Effort::Low)),
+                choice(Some("smart-1"), Some(Effort::Low)),
+            ),
+            (choice(Some("fast-1"), None), choice(Some("fast-1"), None)),
+            // Even if it is the same one, so that there is a way back to the default.
+            (choice(Some("smart-1"), None), choice(Some("smart-1"), None)),
+            (
+                choice(Some("fast-1"), Some(Effort::Max)),
+                choice(Some("fast-1"), Some(Effort::Max)),
+            ),
+        ];
+        for (asked, expected) in cases {
+            assert_eq!(asked.clone().or(agent.clone()), expected, "{asked:?}");
+        }
+        // An agent without a model of its own passes on its effort all the same.
+        let undecided = choice(None, Some(Effort::High));
+        assert_eq!(ModelChoice::default().or(undecided.clone()), undecided);
+
+        assert!(choice(None, Some(Effort::Max)).validate().is_ok());
+        assert!(choice(Some("--effort=max"), None).validate().is_err());
+    }
+
+    #[test]
+    fn cassettes_tell_efforts_apart_and_old_ones_stay_valid() {
+        let req = mk_req(vec![InferenceMessage {
+            role: MessageRole::User,
+            content: "hi".into(),
+            tool_calls: None,
+            tool_call_id: None,
+        }]);
+        let hash = |effort| {
+            compute_cassette_hash(&InferenceRequest {
+                effort,
+                ..req.clone()
+            })
+            .unwrap()
+        };
+        let before_v5 = r#"{"model":"det-v1","messages":[{"role":"User","content":"hi","tool_calls":null,"tool_call_id":null}],"tools":[],"max_tokens":256}"#;
+        assert_eq!(hash(None), hex::encode(Sha256::digest(before_v5)));
+        assert_ne!(hash(Some(Effort::Low)), hash(None));
+        assert_ne!(hash(Some(Effort::Low)), hash(Some(Effort::High)));
     }
 
     #[tokio::test]
@@ -545,6 +650,7 @@ mod tests {
         let resp = provider
             .complete(InferenceRequest {
                 model: "det-v1".into(),
+                effort: None,
                 messages: vec![
                     InferenceMessage {
                         role: MessageRole::System,
@@ -578,6 +684,7 @@ mod tests {
         let non_compact = provider
             .complete(InferenceRequest {
                 model: "det-v1".into(),
+                effort: None,
                 messages: vec![
                     InferenceMessage {
                         role: MessageRole::System,
@@ -613,6 +720,7 @@ mod tests {
         let clamped = provider
             .complete(InferenceRequest {
                 model: "det-v1".into(),
+                effort: None,
                 messages: vec![
                     InferenceMessage {
                         role: MessageRole::System,

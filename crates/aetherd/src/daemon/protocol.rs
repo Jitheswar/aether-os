@@ -5,6 +5,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aether_kernel::infer::ModelChoice;
 use aether_kernel::swarm::{DEFAULT_RECENT_POSTS, DEFAULT_SWARM_READ_LIMIT};
 use aether_kernel::vcm::HistoryPageOptions;
 use aether_kernel::{Kernel, KernelError, KillAgentResult, SpawnAgentParams};
@@ -722,11 +723,14 @@ pub(crate) async fn dispatch_syscall(
             ttl_secs,
             require_approval,
             model,
+            effort,
             max_calls_per_minute,
         } => {
-            if let Some(m) = model.as_deref() {
-                aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
-            }
+            let choice = ModelChoice { model, effort };
+            choice.validate().map_err(map_kernel_err)?;
+            ctx.provider_registry
+                .resolve(&choice)
+                .map_err(map_kernel_err)?;
             let _mutation = ctx.mutation_lock.lock().await;
 
             let mut canon_scopes = Vec::with_capacity(initial_scopes.len());
@@ -781,7 +785,8 @@ pub(crate) async fn dispatch_syscall(
                 path_bounds: canon_bounds,
                 ttl_secs,
                 require_approval,
-                model,
+                model: choice.model,
+                effort: choice.effort,
                 max_calls_per_minute,
             };
 
@@ -1077,6 +1082,7 @@ pub(crate) async fn dispatch_syscall(
             recall_query,
             recall_k,
             model,
+            effort,
         } => {
             handle_ask_inner(
                 ctx,
@@ -1088,7 +1094,7 @@ pub(crate) async fn dispatch_syscall(
                 recall_k.unwrap_or(DEFAULT_RECALL_K),
                 true,
                 Vec::new(),
-                model,
+                ModelChoice { model, effort },
             )
             .await
         }
@@ -1106,6 +1112,7 @@ pub(crate) async fn dispatch_syscall(
             recall_k,
             ttl_secs,
             model,
+            effort,
         } => {
             handle_delegate_goldfish(
                 ctx,
@@ -1124,7 +1131,7 @@ pub(crate) async fn dispatch_syscall(
                     ttl_secs: ttl_secs.unwrap_or(DEFAULT_TTL_SECS),
                     nested: false,
                     parent_turn_token: None,
-                    model,
+                    choice: ModelChoice { model, effort },
                     already_rate_charged: false,
                 },
             )
@@ -2217,6 +2224,7 @@ pub(crate) async fn dispatch_syscall(
             ttl_secs,
             require_approval,
             model,
+            effort,
             max_calls_per_minute,
         } => {
             handle_agent_fork(
@@ -2230,7 +2238,7 @@ pub(crate) async fn dispatch_syscall(
                 initial_scopes,
                 ttl_secs,
                 require_approval,
-                model,
+                ModelChoice { model, effort },
                 max_calls_per_minute,
             )
             .await
@@ -2240,6 +2248,7 @@ pub(crate) async fn dispatch_syscall(
             preserve_recent_pages,
             max_summary_tokens,
             model,
+            effort,
         } => {
             handle_vcm_compact(
                 ctx,
@@ -2247,7 +2256,7 @@ pub(crate) async fn dispatch_syscall(
                 agent_id,
                 preserve_recent_pages,
                 max_summary_tokens,
-                model,
+                ModelChoice { model, effort },
             )
             .await
         }
@@ -2302,6 +2311,11 @@ pub(crate) async fn dispatch_syscall(
             handle_agent_top_up_budget(ctx, actor_uid, agent_id, add_tokens, resume_if_preempted)
                 .await
         }
+        SyscallRequest::AgentSetModel {
+            agent_id,
+            model,
+            effort,
+        } => handle_agent_set_model(ctx, actor_uid, agent_id, ModelChoice { model, effort }).await,
         SyscallRequest::AuditQuery {
             agent_id,
             event_type,

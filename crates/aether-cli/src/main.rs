@@ -3,10 +3,11 @@ mod format;
 
 use aether_proto::{
     read_frame, write_frame, AgentId, AgentRole, ApprovalDecision, ApprovalId, ApprovalStatus,
-    CapId, CapabilityScope, CheckpointId, ErrorCode, HttpMethod, PageId, ProtocolError,
+    CapId, CapabilityScope, CheckpointId, Effort, ErrorCode, HttpMethod, PageId, ProtocolError,
     RequestEnvelope, ResponseEnvelope, ResponsePayload, SecretString, SwarmId, SwarmTaskSpec,
     SyscallRequest, SyscallResponse, TriggerId, TriggerKind,
 };
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -67,8 +68,8 @@ enum Command {
         recall_query: Option<String>,
         #[arg(long)]
         recall_k: Option<usize>,
-        #[arg(long)]
-        model: Option<String>,
+        #[command(flatten)]
+        choice: ModelArgs,
     },
     /// Capability management commands
     Cap {
@@ -191,6 +192,12 @@ enum AgentCommand {
     },
     /// Fork an independent root Elephant from an agent or checkpoint
     Fork(AgentForkArgs),
+    /// Change the model or the effort of an agent, from its next turn on
+    SetModel {
+        agent_id: Uuid,
+        #[command(flatten)]
+        choice: ModelArgs,
+    },
     /// Increase a quiescent root Elephant's token budget (optionally reviving Preempted -> Ready)
     TopUp {
         agent_id: Uuid,
@@ -227,8 +234,8 @@ enum AgentCommand {
         recall_k: Option<usize>,
         #[arg(long)]
         ttl_secs: Option<u64>,
-        #[arg(long)]
-        model: Option<String>,
+        #[command(flatten)]
+        choice: ModelArgs,
         prompt: String,
     },
     /// Fan out 1..=8 concurrent read-only Goldfish workers
@@ -249,6 +256,23 @@ enum AgentCommand {
         #[arg(long = "task-json", group = "tasks_input")]
         task_json: Vec<String>,
     },
+}
+
+/// The model and effort for an agent or for one request.
+#[derive(Debug, Args)]
+struct ModelArgs {
+    /// Model to use. `aether provider list` shows the known ones
+    #[arg(long)]
+    model: Option<String>,
+    /// How much the model thinks before it answers. It belongs to the model that it was chosen for,
+    /// so --model without --effort means the default of that model
+    #[arg(long, value_parser = effort_parser())]
+    effort: Option<Effort>,
+}
+
+/// Lets `--help` and the error for a wrong level name all of them.
+fn effort_parser() -> impl TypedValueParser<Value = Effort> {
+    PossibleValuesParser::new(Effort::ALL.map(Effort::as_str)).try_map(|name| name.parse())
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -437,8 +461,8 @@ struct AgentSpawnArgs {
     ttl_secs: u64,
     #[arg(long)]
     require_approval: bool,
-    #[arg(long)]
-    model: Option<String>,
+    #[command(flatten)]
+    choice: ModelArgs,
     #[arg(long)]
     max_calls_per_minute: Option<u32>,
     #[command(flatten)]
@@ -462,8 +486,8 @@ struct AgentForkArgs {
     ttl_secs: Option<u64>,
     #[arg(long)]
     require_approval: bool,
-    #[arg(long)]
-    model: Option<String>,
+    #[command(flatten)]
+    choice: ModelArgs,
     #[arg(long)]
     max_calls_per_minute: Option<u32>,
     #[command(flatten)]
@@ -889,8 +913,8 @@ enum VcmCommand {
         preserve_recent: Option<usize>,
         #[arg(long)]
         max_summary_tokens: Option<u32>,
-        #[arg(long)]
-        model: Option<String>,
+        #[command(flatten)]
+        choice: ModelArgs,
     },
 }
 
@@ -1254,7 +1278,8 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     path_bounds,
                     ttl_secs: Some(args.ttl_secs),
                     require_approval: args.require_approval,
-                    model: args.model,
+                    model: args.choice.model,
+                    effort: args.choice.effort,
                     max_calls_per_minute: args.max_calls_per_minute,
                 }
             }
@@ -1346,10 +1371,16 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     initial_scopes,
                     ttl_secs: args.ttl_secs,
                     require_approval: args.require_approval,
-                    model: args.model,
+                    model: args.choice.model,
+                    effort: args.choice.effort,
                     max_calls_per_minute: args.max_calls_per_minute,
                 }
             }
+            AgentCommand::SetModel { agent_id, choice } => SyscallRequest::AgentSetModel {
+                agent_id: AgentId(agent_id),
+                model: choice.model,
+                effort: choice.effort,
+            },
             AgentCommand::TopUp {
                 agent_id,
                 add_tokens,
@@ -1377,7 +1408,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 recall_query,
                 recall_k,
                 ttl_secs,
-                model,
+                choice,
                 prompt,
             } => SyscallRequest::DelegateGoldfish {
                 parent_agent_id: AgentId(parent_id),
@@ -1395,7 +1426,8 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 recall_query,
                 recall_k,
                 ttl_secs,
-                model,
+                model: choice.model,
+                effort: choice.effort,
             },
         },
         Command::Ask {
@@ -1404,14 +1436,15 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             max_steps,
             recall_query,
             recall_k,
-            model,
+            choice,
         } => SyscallRequest::Ask {
             agent_id: AgentId(agent_id),
             prompt,
             max_steps,
             recall_query,
             recall_k,
-            model,
+            model: choice.model,
+            effort: choice.effort,
         },
         Command::Cap { command } => match command {
             CapCommand::Grant {
@@ -1628,12 +1661,13 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 agent_id,
                 preserve_recent,
                 max_summary_tokens,
-                model,
+                choice,
             } => SyscallRequest::VcmCompact {
                 agent_id: AgentId(agent_id),
                 preserve_recent_pages: preserve_recent,
                 max_summary_tokens,
-                model,
+                model: choice.model,
+                effort: choice.effort,
             },
         },
         Command::Approval { command } => match command {
@@ -2293,10 +2327,11 @@ mod tests {
                 ttl_secs,
                 require_approval,
                 model,
+                effort,
                 max_calls_per_minute,
             } => {
                 assert!(!require_approval);
-                assert_eq!(model, None);
+                assert_eq!((model, effort), (None, None));
                 assert_eq!(max_calls_per_minute, None);
                 assert_eq!(name, "child");
                 assert_eq!(role, AgentRole::Goldfish);
@@ -2399,6 +2434,7 @@ mod tests {
                 recall_k: Some(2),
                 ttl_secs: Some(120),
                 model: None,
+                effort: None,
             }
         );
 
@@ -2424,6 +2460,7 @@ mod tests {
                 recall_query: Some("notes".into()),
                 recall_k: Some(4),
                 model: None,
+                effort: None,
             }
         );
 
@@ -3105,6 +3142,7 @@ mod tests {
                 ttl_secs: Some(600),
                 require_approval: true,
                 model: None,
+                effort: None,
                 max_calls_per_minute: None,
             }
         );
@@ -3130,6 +3168,7 @@ mod tests {
                 preserve_recent_pages: Some(6),
                 max_summary_tokens: Some(128),
                 model: None,
+                effort: None,
             }
         );
 
@@ -3495,6 +3534,8 @@ mod tests {
                 "elephant",
                 "--model",
                 "smart-1",
+                "--effort",
+                "max",
                 "--max-calls-per-minute",
                 "30",
                 "--infer-max-tokens",
@@ -3518,11 +3559,13 @@ mod tests {
         {
             SyscallRequest::SpawnAgent {
                 model,
+                effort,
                 max_calls_per_minute,
                 initial_scopes,
                 ..
             } => {
                 assert_eq!(model, Some("smart-1".into()));
+                assert_eq!(effort, Some(Effort::Max));
                 assert_eq!(max_calls_per_minute, Some(30));
                 assert!(initial_scopes.contains(&CapabilityScope::Infer {
                     max_tokens_per_turn: 512,
@@ -3605,10 +3648,13 @@ mod tests {
             }
         );
 
-        // --model on ask, vcm compact, agent fork, agent delegate
+        // --model and --effort on ask, vcm compact, agent fork, agent delegate, agent set-model
         assert_eq!(
-            build_request(parse(&["aether", "ask", &aid_s, "hi", "--model", "fast-1"]).command)
-                .unwrap(),
+            build_request(
+                parse(&["aether", "ask", &aid_s, "hi", "--model", "fast-1", "--effort", "high",])
+                    .command
+            )
+            .unwrap(),
             SyscallRequest::Ask {
                 agent_id: AgentId(aid),
                 prompt: "hi".into(),
@@ -3616,18 +3662,18 @@ mod tests {
                 recall_query: None,
                 recall_k: None,
                 model: Some("fast-1".into()),
+                effort: Some(Effort::High),
             }
         );
         assert_eq!(
-            build_request(
-                parse(&["aether", "vcm", "compact", &aid_s, "--model", "fast-1"]).command
-            )
-            .unwrap(),
+            build_request(parse(&["aether", "vcm", "compact", &aid_s, "--effort", "none"]).command)
+                .unwrap(),
             SyscallRequest::VcmCompact {
                 agent_id: AgentId(aid),
                 preserve_recent_pages: None,
                 max_summary_tokens: None,
-                model: Some("fast-1".into()),
+                model: None,
+                effort: Some(Effort::Off),
             }
         );
         assert_eq!(
@@ -3643,6 +3689,8 @@ mod tests {
                     "100",
                     "--model",
                     "fast-1",
+                    "--effort",
+                    "xhigh",
                     "--max-calls-per-minute",
                     "12",
                 ])
@@ -3659,12 +3707,13 @@ mod tests {
                 ttl_secs: None,
                 require_approval: false,
                 model: Some("fast-1".into()),
+                effort: Some(Effort::Xhigh),
                 max_calls_per_minute: Some(12),
             }
         );
         assert_eq!(
             build_request(
-                parse(&["aether", "agent", "delegate", &aid_s, "--model", "fast-1", "do it",])
+                parse(&["aether", "agent", "delegate", &aid_s, "--effort", "minimal", "do it",])
                     .command
             )
             .unwrap(),
@@ -3680,9 +3729,36 @@ mod tests {
                 recall_query: None,
                 recall_k: None,
                 ttl_secs: None,
-                model: Some("fast-1".into()),
+                model: None,
+                effort: Some(Effort::Minimal),
             }
         );
+        assert_eq!(
+            build_request(
+                parse(&[
+                    "aether",
+                    "agent",
+                    "set-model",
+                    &aid_s,
+                    "--model",
+                    "fast-1",
+                    "--effort",
+                    "low",
+                ])
+                .command
+            )
+            .unwrap(),
+            SyscallRequest::AgentSetModel {
+                agent_id: AgentId(aid),
+                model: Some("fast-1".into()),
+                effort: Some(Effort::Low),
+            }
+        );
+        let wrong = Cli::try_parse_from(["aether", "ask", &aid_s, "hi", "--effort", "extreme"]);
+        let message = wrong.unwrap_err().to_string();
+        for effort in Effort::ALL {
+            assert!(message.contains(effort.as_str()), "{message}");
+        }
 
         // --auth-secret on net fetch
         assert_eq!(

@@ -4,9 +4,9 @@
 
 ## System Overview
 
-AetherOS v5.0 is a user-space recoverable, operator-governed, event-driven multi-agent AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities with optional human-in-the-loop (HITL) approval gates and sliding-window rate quotas, daemon-brokered outbound HTTP secrets (`SecretUse`), multi-provider/multi-model routing (`ProviderRegistry` + `Infer.allowed_models`) to HTTP APIs or to the vendors' own sandboxed CLIs (`claude`, `codex`, `agy`), `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, reversible Elephant checkpoints/rewinds/independent root forks, operator-only `VcmCompact` summarization with persisted `chars_per_token_milli`, budget top-up revival (`AgentTopUpBudget`), bounded autonomous triggers (`Interval`, `OneShot`, `SwarmMention`) driven by an in-daemon `TriggerScheduler`, capability-gated Swarm Board IPC (`Notify`-driven), parallel `DelegateSwarm` Goldfish fan-out (`JoinSet` inside a drop-safe supervisor), priority-weighted starvation-free `TurnGate` scheduling, bounded Elephant-to-Elephant delegation (`MAX_DELEGATION_DEPTH = 4`), SSRF-proof brokered HTTP(S) egress (with opt-in mutating methods), 3-zone Virtual Context Memory (VCM) paging, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, FD-pinned backup verification and two-phase atomic restore, read-only filtered `AuditQuery`, FK-safe `AgentPrune`, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
+AetherOS v5.0 is a user-space recoverable, operator-governed, event-driven multi-agent AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities with optional human-in-the-loop (HITL) approval gates and sliding-window rate quotas, daemon-brokered outbound HTTP secrets (`SecretUse`), multi-provider/multi-model routing (`ProviderRegistry` + `Infer.allowed_models`) to HTTP APIs or to the vendors' own sandboxed CLIs (`claude`, `codex`, `agy`), a choice of model and effort level for each agent and each question, `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, reversible Elephant checkpoints/rewinds/independent root forks, operator-only `VcmCompact` summarization with persisted `chars_per_token_milli`, budget top-up revival (`AgentTopUpBudget`), bounded autonomous triggers (`Interval`, `OneShot`, `SwarmMention`) driven by an in-daemon `TriggerScheduler`, capability-gated Swarm Board IPC (`Notify`-driven), parallel `DelegateSwarm` Goldfish fan-out (`JoinSet` inside a drop-safe supervisor), priority-weighted starvation-free `TurnGate` scheduling, bounded Elephant-to-Elephant delegation (`MAX_DELEGATION_DEPTH = 4`), SSRF-proof brokered HTTP(S) egress (with opt-in mutating methods), 3-zone Virtual Context Memory (VCM) paging, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, FD-pinned backup verification and two-phase atomic restore, read-only filtered `AuditQuery`, FK-safe `AgentPrune`, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
 
-The workspace is at version `5.0.0`, keeps the hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1/v1.0/v2.0/v3.0/v4.0 wire compatibility (`protocol_version = 1..=6`) and lossless SQLite migrations (`user_version = 0/1/2/3 -> 4`), keeps `BACKUP_DB_FILES = ["state.db", "audit.db", "semfs.db"]` unchanged, exposes **50 Prometheus `aether_*` series**, and introduces **zero new external Cargo dependencies**.
+The workspace is at version `5.0.0`, keeps the hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1/v1.0/v2.0/v3.0/v4.0 wire compatibility (`protocol_version = 1..=6`) and lossless SQLite migrations (`user_version = 0/1/2/3/4 -> 5`), keeps `BACKUP_DB_FILES = ["state.db", "audit.db", "semfs.db"]` unchanged, exposes **50 Prometheus `aether_*` series**, and introduces **zero new external Cargo dependencies**.
 
 ### Architecture
 
@@ -32,7 +32,7 @@ The workspace is at version `5.0.0`, keeps the hardened `[profile.release]` (`lt
 |  providers.rs (ProviderRegistry + fallback)          |
 |  cli_provider.rs (vendor CLIs) | breaker.rs          |
 |  config.rs (0600 JSON + JSON logs) | lock.rs         |
-|  metrics.rs (50 Prom series) | migrations.rs (v4)    |
+|  metrics.rs (50 Prom series) | migrations.rs (v5)    |
 |  backup.rs | net.rs (SSRF + SecretUse) | openai.rs   |
 |                                                      |
 |  +-----------------+ +----------------+ +----------+ |
@@ -40,7 +40,7 @@ The workspace is at version `5.0.0`, keeps the hardened `[profile.release]` (`lt
 |  | Kernel facade:  | | openat2 +      | |   WAL    | |
 |  |  cap (rpm +     | | bwrap +        | |  audit   | |
 |  |  allowed_models)| | 53-insn cBPF   | |  state   | |
-|  |  secret / vcm / | | + cgroup v2    | |   (v4)   | |
+|  |  secret / vcm / | | + cgroup v2    | |   (v5)   | |
 |  |  sched (prio +  | | vendor CLIs:   | |  semfs   | |
 |  |  turn_gen) /    | | + net, 60-insn | |          | |
 |  |  swarm / ipc /  | |                | |          | |
@@ -55,7 +55,7 @@ The workspace is at version `5.0.0`, keeps the hardened `[profile.release]` (`lt
    |  (no workspace  |    CheckpointId, ApprovalId,
    |   dependencies) |    TriggerId; SecretString;
    +-----------------+    10 CapabilityScopes; 13 ErrorCodes;
-                          60 req / 56 resp; proto v6)
+                          61 req / 56 resp; proto v6)
 ```
 
 Workspace dependency DAG (strictly acyclic):
@@ -73,16 +73,21 @@ Workspace dependency DAG (strictly acyclic):
   - The CLI only answers one inference step at a time. It reads the history and the tool definitions on stdin, and replies with text or tool calls in a fixed JSON format. `aetherd` checks the reply and runs the tools itself, under the agent's capabilities, approvals and budget.
   - A step charges at least the daemon's own token estimate, even if the CLI reports less. Cached prompt tokens count too, and a run that fails after it got the prompt charges the prompt.
   - `model_aliases`, for every kind of profile, gives an upstream model other local names, so that two accounts can offer the same model and back each other up.
+- **Model and Effort Level**:
+  - Every agent and every question can have its own model, and its own effort level, which is how much the model thinks before it answers ([how to choose](#choose-a-model-and-an-effort-level-v50)). Both work the same on an API key and on a subscription, and `aether agent set-model` changes them for an agent that exists.
+  - An effort level belongs to the model it was chosen for. Another model starts with its own default, and so does a fallback.
+  - `aetherd` refuses a level that the profile doesn't know before it asks for an approval, charges a rate limit or starts a CLI. `claude` would ignore it without a word.
 - **A Separate Sandbox for Vendor CLIs (`cli_bwrap.rs`)**:
   - It has the network, which an agent's `Exec` still never gets. Of your files, the CLI sees only its login directory (`auth_home`). Its home and its working directory are otherwise empty. A 60-instruction seccomp filter refuses Unix sockets, which could otherwise reach D-Bus or X11 on the host. The one exception is a connected `SOCK_STREAM` pair, which `codex` needs to start.
   - Only one CLI at a time uses a login, because two that renew it at once can lose it. The next run starts only when every process of the last one is gone, also after a turn was paused or killed.
 - **Errors and Fallback**:
-  - What a CLI prints on stderr is never shown, logged or stored. A failure is reported as one of nine classes, such as `quota_limited` or `auth_expired`. `aether provider list` shows the last one, and a `CliInference` audit entry records every run with its sizes, times and exit code.
+  - What a CLI prints on stderr is never shown, logged or stored. A failure is reported as one of ten classes, such as `quota_limited`, `auth_expired` or `model_rejected`. `aether provider list` shows the last one, and a `CliInference` audit entry records every run with its sizes, times and exit code.
   - A used-up quota, an expired login and a timeout fall back to the profile's `fallback_provider`. An expired login also opens the circuit breaker at once.
 - **Goldfish Gate**: Only `claude` has one option that switches off all of its built-in tools, even those that a later version brings. Every other preset runs with `allow_unverified_tool_isolation: true`, and Goldfish agents can't use such a profile, not even as a fallback. For `codex` that is the default. With `agy` and `custom`, `aetherd` doesn't start until you set it yourself.
 - **`aether provider discover`**: Finds installed vendor CLIs and login directories, and prints a config to start from. It opens no credentials, changes nothing and doesn't need the daemon.
 - **Protocol v6 & 50 Prometheus Series**:
-  - `PROTOCOL_VERSION = 6` (`1..=6` accepted; `0` and `>= 7` rejected with `UnsupportedProtocolVersion`). The 10 `CapabilityScope`, 13 `ErrorCode`, 60 `SyscallRequest` and 56 `ResponsePayload` variants are unchanged, and `state.db` stays at v4.
+  - `PROTOCOL_VERSION = 6` (`1..=6` accepted; `0` and `>= 7` rejected with `UnsupportedProtocolVersion`). `AgentSetModel` is the 61st `SyscallRequest`. The 10 `CapabilityScope`, 13 `ErrorCode` and 56 `ResponsePayload` variants are unchanged.
+  - `state.db` moves to v5, which adds the effort level of each agent. A v4.0 `aetherd` can't open it any more, so make a backup before you upgrade if you might go back.
   - Adds **4 counters** to `MetricsSnapshot` (46 fields -> **50 series**): `aether_cli_spawns_total`, `aether_cli_failures_total`, `aether_cli_output_truncations_total` and `aether_cli_auth_lock_wait_ms_total`.
 
 ## Baseline v4.0, v3.0, v2.0 & v1.0 Capabilities
@@ -204,6 +209,53 @@ Before you rely on it:
 - Agents can't replace what the daemon runs. Write access to a directory is refused if the CLI of a profile, `bwrap`, `systemd-run` or the config file is anywhere in it. So keep a CLI that isn't installed system-wide out of the directories that agents work in.
 - If a profile fails, look at `LAST_ERR` in `aether provider list` and at `aether audit query --event-type CliInference`.
 
+### Choose a Model and an Effort Level (v5.0)
+
+The effort level is how much a model thinks before it answers. Higher levels are better at hard problems, but slower, and they use up more tokens or more of your plan. `aether provider list` shows which models and levels each profile has.
+
+```bash
+# For an agent
+./target/release/aether agent spawn --name coder --role elephant --token-budget 200000 \
+  --infer-max-tokens 16000 --model opus --effort high
+
+# For one question to it
+./target/release/aether ask <AGENT_ID> 'What is the capital of France?' --model haiku
+./target/release/aether ask <AGENT_ID> 'Find the race condition' --effort max
+
+# For the same agent from now on
+./target/release/aether agent set-model <AGENT_ID> --model sonnet --effort medium
+```
+
+`agent fork`, `agent delegate` and `vcm compact` take the same two options, and the tasks of `agent delegate-swarm` have `model` and `effort` fields. In the config file, a profile names what counts when nobody chooses, and which other models it has:
+
+```json
+"claude-sub": {
+  "kind": "cli",
+  "default_model": "sonnet",
+  "default_effort": "medium",
+  "models": ["opus", "haiku"],
+  "cli": { "preset": "claude", "binary": "/usr/lib/claude-code/claude", "auth_home": "/home/you/.aether-logins/claude" }
+}
+```
+
+A model that no profile lists goes to the default profile. Without profiles, `AETHER_LLM_MODEL` and `AETHER_LLM_EFFORT` set the defaults.
+
+| Profile | Levels | If nobody chooses one |
+| :--- | :--- | :--- |
+| `openai` (any HTTP API) | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | The API decides |
+| `claude` | `low`, `medium`, `high`, `xhigh`, `max` | Claude Code decides |
+| `codex` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `medium` |
+| `agy` | `none`, `low`, `medium`, `high`, `xhigh`, `max` | Antigravity decides |
+| `custom` | All, if `{effort}` is one of the profile's `args`, or else none | With `{effort}`, the profile must have a `default_effort` |
+
+Not every model has every level of its profile. `claude` then takes the next lower level that the model has. `codex` and `agy` refuse, and `aetherd` passes that on as an error. An API may do either, or ignore the level.
+
+- `--model` without `--effort` means the default level of that model, even if the agent has another one. So `set-model <AGENT_ID> --model sonnet` also goes back to the default.
+- Helpers that an agent starts itself get its model and effort level. If the agent names another model for one, that gets the default level.
+- On an API, the thinking counts towards `--infer-max-tokens`. If that is too low for the level, the model never gets to its answer, and the turn fails with an error that says so.
+- On an API, the level goes out as `reasoning_effort`, which models that don't think may refuse. `default_effort` counts for every model of a profile, so put those models into a profile of their own.
+- On an API, a request without a level has a `temperature`. If a model that thinks refuses it, choose a level.
+
 ### Verify Host, Providers, Health & Metrics (50 Prometheus Series)
 
 ```bash
@@ -283,11 +335,11 @@ systemctl --user enable --now aetherd.service
 
 ## Subdirectories & System Boundaries
 
-- [`crates/aether-proto`](./crates/aether-proto/README.md) - Leaf wire-protocol crate: IDs, safe-Rust `SecretString`, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), protocol v6 `RawRequestHeader` (`1..=6`), 60 `SyscallRequest` / 56 `ResponsePayload` variants, 13 `ErrorCode`s (incl. `RateLimited`), 46 `MetricsSnapshot` fields (50 Prometheus series), and 4-byte length-prefixed JSON codec (`MAX_FRAME_BYTES = 1_048_576`).
+- [`crates/aether-proto`](./crates/aether-proto/README.md) - Leaf wire-protocol crate: IDs, safe-Rust `SecretString`, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), protocol v6 `RawRequestHeader` (`1..=6`), 61 `SyscallRequest` / 56 `ResponsePayload` variants, 13 `ErrorCode`s (incl. `RateLimited`), 46 `MetricsSnapshot` fields (50 Prometheus series), and 4-byte length-prefixed JSON codec (`MAX_FRAME_BYTES = 1_048_576`).
 - [`crates/aether-sandbox`](./crates/aether-sandbox/README.md) - Leaf Linux confinement crate: `openat2` file I/O, `systemd-run --user --scope` cgroup v2 quotas, `probe_sandbox_capabilities`, and two `bwrap` runners. `bwrap.rs` runs what agents `Exec`, without a network and behind a 53-instruction x86_64 cBPF seccomp denylist. `cli_bwrap.rs` runs vendor CLIs, with the host's network and a 60-instruction filter that also refuses Unix sockets.
 - [`crates/aether-kernel`](./crates/aether-kernel/README.md) - Pure in-process `Kernel` facade: `secret.rs` validators/multi-form scrubbers, `Infer.allowed_models` + `SecretUse` + sliding-window `max_calls_per_minute` rate quotas in `cap.rs`, `top_up_budget` + `prune_agents` across `sched`/`cap`/`vcm`/`swarm`, 3-zone VCM, `TurnGate`, `SwarmManager`, `trigger.rs`, `KernelEventBus`, and `InferenceProvider`.
-- [`crates/aetherd`](./crates/aetherd/README.md) - Daemon binary and library adapter (`src/daemon/` 12 modules, `providers.rs`, `cli_provider.rs`): `state.db` v4 (`secrets`, `agents.model`, `capabilities.max_calls_per_minute`), `Secret*` CRUD, dual-cap HTTPS-only no-redirect scrubbed `net.rs`, `ProviderRegistry` with capability-checked single-hop fallback, `cli` profiles that run a vendor CLI on the user's subscription, `AgentTopUpBudget`, read-only `AuditQuery`, FK-safe `AgentPrune`, `TriggerScheduler`, HITL `ApprovalWaiters`, and backup verify/restore.
-- [`crates/aether-cli`](./crates/aether-cli/README.md) - Thin `aether` CLI binary reusing `aether-sandbox` for `doctor` and `provider discover`; adds `secret`, `provider`, `agent top-up`, `agent prune`, `audit query`, `--model`, `--infer-model`, `--secret-*`, `--max-calls-per-minute`, `--auth-secret`, tables, `--json`, **50 Prometheus metrics**, streaming `events --follow` / `swarm read --follow`, and exit codes (`0`/`1`/`2`/`3`/`4`).
+- [`crates/aetherd`](./crates/aetherd/README.md) - Daemon binary and library adapter (`src/daemon/` 12 modules, `providers.rs`, `cli_provider.rs`): `state.db` v5 (`secrets`, `agents.model`, `agents.effort`, `capabilities.max_calls_per_minute`), `Secret*` CRUD, dual-cap HTTPS-only no-redirect scrubbed `net.rs`, `ProviderRegistry` with capability-checked single-hop fallback, `cli` profiles that run a vendor CLI on the user's subscription, `AgentTopUpBudget`, read-only `AuditQuery`, FK-safe `AgentPrune`, `TriggerScheduler`, HITL `ApprovalWaiters`, and backup verify/restore.
+- [`crates/aether-cli`](./crates/aether-cli/README.md) - Thin `aether` CLI binary reusing `aether-sandbox` for `doctor` and `provider discover`; adds `secret`, `provider`, `agent top-up`, `agent set-model`, `agent prune`, `audit query`, `--model`, `--effort`, `--infer-model`, `--secret-*`, `--max-calls-per-minute`, `--auth-secret`, tables, `--json`, **50 Prometheus metrics**, streaming `events --follow` / `swarm read --follow`, and exit codes (`0`/`1`/`2`/`3`/`4`).
 
 ## Global Invariants
 
@@ -300,7 +352,7 @@ systemctl --user enable --now aetherd.service
 - A sandboxed run ends only when none of its processes is left, also after a timeout or a cancellation.
 - No sandboxed program can read the environment that `aetherd` was started with, apart from the two variables that `systemd-run --user` needs.
 - The stderr and raw stdout of a vendor CLI never reach an error, `audit.db`, a `KernelEvent`, a log line, `ProviderList` or VCM pages.
-- `audit.db` and `state.db` (`user_version = 4`) run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL`. `AgentPrune` never modifies `audit.db`.
+- `audit.db` and `state.db` (`user_version = 5`) run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL`. `AgentPrune` never modifies `audit.db`.
 - `BACKUP_DB_FILES = ["state.db", "audit.db", "semfs.db"]` is unchanged.
 - `allow_loopback_net_for_tests` defaults to `false`, is hardcoded `false` in `aetherd`, and is never exposed via CLI flags, env vars, or `--config`.
 - Zero new external Cargo dependencies beyond `Cargo.lock`; `[workspace.package] version = "5.0.0"`; zero `unsafe` in `aether-proto` and `aether-kernel`.
@@ -374,10 +426,10 @@ Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
 - `cargo fmt --all -- --check` — passed
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings)
-- `cargo test --workspace` — **298 passed, 0 failed, 0 ignored**
-  - `aether-proto`: 16 passed
+- `cargo test --workspace` — **311 passed, 0 failed, 0 ignored**
+  - `aether-proto`: 17 passed
   - `aether-sandbox`: 58 passed
-  - `aether-kernel`: 60 passed
-  - `aetherd`: 136 passed (92 lib + 44 `e2e_os`)
-  - `aether-cli`: 28 passed (22 bin + 6 `e2e_cli`)
+  - `aether-kernel`: 63 passed
+  - `aetherd`: 144 passed (97 lib + 47 `e2e_os`)
+  - `aether-cli`: 29 passed (22 bin + 7 `e2e_cli`)
 - `Cargo.lock` contains only the 5 workspace crate version bumps (`4.0.0 -> 5.0.0`); zero external dependency changes.

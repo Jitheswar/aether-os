@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
 
-use aether_kernel::infer::{InferenceMessage, InferenceRequest, InferenceResponse};
+use aether_kernel::infer::{InferenceMessage, InferenceRequest, InferenceResponse, ModelChoice};
 use aether_kernel::vcm::{
     truncate_to_tokens_with_milli, HistoryPageOptions, PreparedVcmAppend,
     DEFAULT_CHARS_PER_TOKEN_MILLI, PRIORITY_SEMFS_RECALL,
@@ -253,11 +253,9 @@ pub(crate) async fn handle_ask_inner(
     recall_k: usize,
     acquire_turn_gate: bool,
     extra_cancel: Vec<CancellationToken>,
-    requested_model: Option<String>,
+    asked: ModelChoice,
 ) -> Result<ResponsePayload, ProtocolError> {
-    if let Some(m) = requested_model.as_deref() {
-        aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
-    }
+    asked.validate().map_err(map_kernel_err)?;
     let mut turn_permit = if acquire_turn_gate {
         let priority = lock_kernel(&ctx.kernel)?
             .get_agent(agent_id)
@@ -282,63 +280,55 @@ pub(crate) async fn handle_ask_inner(
         infer_max_tokens,
         current_turn_num,
         effective_model,
+        effort,
     ) = {
         let _mut = ctx.mutation_lock.lock().await;
         let now = read_now_ms(ctx, actor_uid);
-        let pre = (|| -> Result<
-            (
-                AgentRole,
-                u8,
-                aether_kernel::cap::ResolvedToolCap,
-                u32,
-                u64,
-                String,
-            ),
-            ProtocolError,
-        > {
-                let k = lock_kernel(&ctx.kernel)?;
-                let agent = k
-                    .get_agent(agent_id)
-                    .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
-                if agent.state != AgentState::Ready {
-                    return Err(map_kernel_err(KernelError::AgentNotReady {
-                        agent_id,
-                        state: agent.state,
-                    }));
-                }
-                let effective_model = requested_model
-                    .clone()
-                    .or_else(|| agent.model.clone())
-                    .unwrap_or_else(|| ctx.provider_registry.default_model().to_string());
-                let (resolved_infer, infer_cap, _) = k
-                    .resolve_infer_cap_for_model(agent_id, &effective_model, now)
-                    .map_err(map_kernel_err)?;
-                let infer_max = match infer_cap.scope {
-                    CapabilityScope::Infer {
-                        max_tokens_per_turn,
-                        ..
-                    } => max_tokens_per_turn,
-                    _ => 256,
-                };
-                let remaining = agent
-                    .token_budget_total
-                    .saturating_sub(agent.token_budget_used);
-                if remaining == 0 {
-                    return Err(map_kernel_err(KernelError::BudgetPreempted {
-                        needed: 1,
-                        remaining: 0,
-                    }));
-                }
-                Ok((
-                    agent.role,
-                    agent.priority,
-                    resolved_infer,
-                    infer_max,
-                    agent.current_turn,
-                    effective_model,
-                ))
-            })();
-        let (role, prio, res_infer, infer_max, cur_turn, eff_model) = match pre {
+        let pre = (|| {
+            let k = lock_kernel(&ctx.kernel)?;
+            let agent = k
+                .get_agent(agent_id)
+                .ok_or_else(|| map_kernel_err(KernelError::AgentNotFound(agent_id)))?;
+            if agent.state != AgentState::Ready {
+                return Err(map_kernel_err(KernelError::AgentNotReady {
+                    agent_id,
+                    state: agent.state,
+                }));
+            }
+            let (effective_model, effort) = ctx
+                .provider_registry
+                .resolve(&asked.or(ModelChoice::of_agent(&agent)))
+                .map_err(map_kernel_err)?;
+            let (resolved_infer, infer_cap, _) = k
+                .resolve_infer_cap_for_model(agent_id, &effective_model, now)
+                .map_err(map_kernel_err)?;
+            let infer_max = match infer_cap.scope {
+                CapabilityScope::Infer {
+                    max_tokens_per_turn,
+                    ..
+                } => max_tokens_per_turn,
+                _ => 256,
+            };
+            let remaining = agent
+                .token_budget_total
+                .saturating_sub(agent.token_budget_used);
+            if remaining == 0 {
+                return Err(map_kernel_err(KernelError::BudgetPreempted {
+                    needed: 1,
+                    remaining: 0,
+                }));
+            }
+            Ok::<_, ProtocolError>((
+                agent.role,
+                agent.priority,
+                resolved_infer,
+                infer_max,
+                agent.current_turn,
+                effective_model,
+                effort,
+            ))
+        })();
+        let (role, prio, res_infer, infer_max, cur_turn, eff_model, effort) = match pre {
             Ok(v) => v,
             Err(pe) => {
                 audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), "Ask", &pe).await;
@@ -360,11 +350,16 @@ pub(crate) async fn handle_ask_inner(
         k.record_event(
             "TurnStarted",
             Some(agent_id),
-            json!({ "max_steps": max_steps.max(1), "turn_gen": tgen }),
+            json!({
+                "max_steps": max_steps.max(1),
+                "turn_gen": tgen,
+                "model": eff_model,
+                "effort": effort,
+            }),
             now,
         );
         (
-            tok, tgen, role, prio, res_infer, infer_max, cur_turn, eff_model,
+            tok, tgen, role, prio, res_infer, infer_max, cur_turn, eff_model, effort,
         )
     };
     let is_goldfish = agent_role == AgentRole::Goldfish;
@@ -400,6 +395,7 @@ pub(crate) async fn handle_ask_inner(
                     "turn": current_turn_num,
                     "max_tokens": infer_max_tokens,
                     "model": effective_model,
+                    "effort": effort,
                 }),
                 resolve_args: json!({ "model": effective_model }),
                 resolved: resolved_infer,
@@ -575,6 +571,7 @@ pub(crate) async fn handle_ask_inner(
                 let max_tokens = infer_max.min(remaining.max(1).min(u32::MAX as u64) as u32);
                 Ok(Some(InferenceRequest {
                     model: effective_model.clone(),
+                    effort,
                     messages,
                     tools: tools.clone(),
                     max_tokens,
@@ -765,6 +762,14 @@ pub(crate) async fn handle_ask_inner(
                 "post_call",
             )
             .await;
+        }
+
+        if resp.ran_out_before_answer() {
+            let limit = req_for_budget.max_tokens;
+            return Err(proto_err(
+                ErrorCode::Internal,
+                format!("the model used up its limit of {limit} tokens before it answered (thinking counts too): choose a lower effort or raise max_tokens_per_turn"),
+            ));
         }
 
         if !user_committed {

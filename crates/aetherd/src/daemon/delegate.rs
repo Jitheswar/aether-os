@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use aether_kernel::infer::ModelChoice;
 use aether_kernel::{KernelError, SpawnAgentParams};
 use aether_proto::{
     AgentId, AgentRole, AgentState, AskOutcome, CapId, CapabilityRecord, CapabilityScope,
@@ -30,7 +31,7 @@ pub(crate) struct DelegateRequest {
     pub(crate) ttl_secs: u64,
     pub(crate) nested: bool,
     pub(crate) parent_turn_token: Option<CancellationToken>,
-    pub(crate) model: Option<String>,
+    pub(crate) choice: ModelChoice,
     pub(crate) already_rate_charged: bool,
 }
 
@@ -63,13 +64,11 @@ async fn handle_delegate_goldfish_inner(
         ttl_secs,
         nested,
         parent_turn_token,
-        model,
+        choice,
         already_rate_charged,
     } = req;
 
-    if let Some(m) = model.as_deref() {
-        aether_kernel::cap::validate_model_name(m).map_err(map_kernel_err)?;
-    }
+    choice.validate().map_err(map_kernel_err)?;
 
     let canon_bounds = match path_bounds {
         Some(bounds) => {
@@ -190,7 +189,10 @@ async fn handle_delegate_goldfish_inner(
             }
 
             let child_name = name.unwrap_or_else(|| format!("{}-goldfish", parent.name));
-            let child_model = model.clone().or_else(|| parent.model.clone());
+            let choice = choice.or(ModelChoice::of_agent(&parent));
+            ctx.provider_registry
+                .resolve(&choice)
+                .map_err(map_kernel_err)?;
             let prep = k
                 .prepare_spawn_agent(
                     SpawnAgentParams {
@@ -205,7 +207,8 @@ async fn handle_delegate_goldfish_inner(
                         path_bounds: canon_bounds,
                         ttl_secs: Some(ttl_secs),
                         require_approval: false,
-                        model: child_model,
+                        model: choice.model,
+                        effort: choice.effort,
                         max_calls_per_minute: None,
                     },
                     now,
@@ -305,7 +308,7 @@ async fn handle_delegate_goldfish_inner(
             recall_k,
             !nested,
             extra_cancel,
-            model,
+            ModelChoice::default(),
         ))
         .await;
         let budget_refunded =
@@ -601,6 +604,20 @@ pub(crate) fn handle_delegate_swarm(
                     ),
                 ));
                 }
+                let choose = |task: &SwarmTaskSpec| {
+                    let asked = ModelChoice {
+                        model: task.model.clone(),
+                        effort: task.effort,
+                    };
+                    asked.validate()?;
+                    let choice = asked.or(ModelChoice::of_agent(&parent));
+                    ctx.provider_registry.resolve(&choice).map(|_| choice)
+                };
+                let choices = tasks
+                    .iter()
+                    .map(choose)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(map_kernel_err)?;
                 if !already_rate_charged {
                     k.check_and_record_rate_limits(&rate_cap_ids, now)
                         .map_err(map_kernel_err)?;
@@ -683,10 +700,10 @@ pub(crate) fn handle_delegate_swarm(
                     parent.name.clone(),
                     parent.max_context_tokens,
                     parent.priority,
-                    parent.model.clone(),
+                    choices,
                 ))
             })();
-            let (del_tok, board_cap_opt, parent_name, parent_max_ctx, parent_prio, parent_model) =
+            let (del_tok, board_cap_opt, parent_name, parent_max_ctx, parent_prio, choices) =
                 match admitted {
                     Ok(v) => v,
                     Err(pe) => {
@@ -703,18 +720,12 @@ pub(crate) fn handle_delegate_swarm(
                 };
 
             let mut spawn_err: Option<ProtocolError> = None;
-            for (idx, (task, bounds)) in tasks.into_iter().zip(canon_bounds_list).enumerate() {
-                if let Some(m) = task.model.as_deref() {
-                    if let Err(e) = aether_kernel::cap::validate_model_name(m) {
-                        spawn_err = Some(map_kernel_err(e));
-                        break;
-                    }
-                }
+            let planned = tasks.into_iter().zip(canon_bounds_list).zip(choices);
+            for (idx, ((task, bounds), choice)) in planned.enumerate() {
                 let worker_name = task
                     .name
                     .clone()
                     .unwrap_or_else(|| format!("{parent_name}-swarm-{idx}"));
-                let worker_model = task.model.clone().or_else(|| parent_model.clone());
                 // Spawn with initial_scopes: Vec::new() so attenuate_goldfish_readonly derives
                 // Infer/FsRead/SemFsQuery/read-only Net; attach BoardAccess separately below.
                 let prep_res = lock_kernel(&ctx.kernel)?.prepare_spawn_agent(
@@ -730,7 +741,8 @@ pub(crate) fn handle_delegate_swarm(
                         path_bounds: bounds,
                         ttl_secs: Some(ttl_secs),
                         require_approval: false,
-                        model: worker_model,
+                        model: choice.model,
+                        effort: choice.effort,
                         max_calls_per_minute: None,
                     },
                     now,
@@ -902,7 +914,7 @@ pub(crate) fn handle_delegate_swarm(
                         w.spec.recall_k.unwrap_or(DEFAULT_RECALL_K),
                         false,
                         vec![w_cancel],
-                        w.spec.model,
+                        ModelChoice::default(),
                     ))
                     .await;
                     (w.task_index, w.child_id, w.name, sup_res)

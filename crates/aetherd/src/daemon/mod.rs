@@ -704,9 +704,11 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
             metrics.inference_retries_total.clone(),
             Some(&sandbox_runtime),
         )?,
-        None => {
-            ProviderRegistry::from_single(config.provider, metrics.inference_retries_total.clone())?
-        }
+        None => ProviderRegistry::from_single(
+            config.provider,
+            config.default_effort,
+            metrics.inference_retries_total.clone(),
+        )?,
     });
     kernel.protect_login_dirs(login_dirs.clone());
     kernel.write_protect(guarded_files);
@@ -1029,6 +1031,7 @@ mod tests {
                     ttl_secs: Some(3600),
                     require_approval: false,
                     model: None,
+                    effort: None,
                     max_calls_per_minute: None,
                 },
                 1000,
@@ -1051,6 +1054,7 @@ mod tests {
                     ttl_secs: Some(3600),
                     require_approval: false,
                     model: None,
+                    effort: None,
                     max_calls_per_minute: None,
                 },
                 1001,
@@ -1073,6 +1077,7 @@ mod tests {
                     ttl_secs: Some(3600),
                     require_approval: false,
                     model: None,
+                    effort: None,
                     max_calls_per_minute: None,
                 },
                 1002,

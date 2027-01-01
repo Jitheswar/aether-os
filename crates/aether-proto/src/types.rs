@@ -398,6 +398,65 @@ pub struct SwarmPostView {
     pub created_at_ms: i64,
 }
 
+/// How much a model thinks before it answers. More takes longer and costs more tokens. No model has
+/// all of these levels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Effort {
+    /// No thinking at all. `None` would read as "no level chosen".
+    #[serde(rename = "none")]
+    Off,
+    Minimal,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl Effort {
+    pub const ALL: [Self; 7] = [
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+    ];
+
+    /// The name that users, config files and model providers use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "none",
+            Self::Minimal => "minimal",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
+        }
+    }
+}
+
+impl std::fmt::Display for Effort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Effort {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let found = Self::ALL.into_iter().find(|effort| effort.as_str() == s);
+        found.ok_or_else(|| {
+            let known = Self::ALL.map(Self::as_str).join(", ");
+            format!("unknown effort '{s}' (expected one of {known})")
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmTaskSpec {
     pub name: Option<String>,
@@ -410,6 +469,8 @@ pub struct SwarmTaskSpec {
     pub recall_k: Option<usize>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<Effort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -578,6 +639,13 @@ pub struct ProviderProfileInfo {
     pub unverified_tool_isolation: bool,
     #[serde(default)]
     pub last_error_class: Option<String>,
+    /// The level that applies if neither the question nor the agent has one. Without it, the
+    /// provider decides.
+    #[serde(default)]
+    pub default_effort: Option<Effort>,
+    /// The levels that the provider knows. A model may have fewer.
+    #[serde(default)]
+    pub efforts: Vec<Effort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -720,6 +788,8 @@ pub struct AgentInfo {
     pub updated_at_ms: i64,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<Effort>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1362,7 +1432,7 @@ mod tests {
             }
         );
 
-        // Legacy AgentInfo omitting model defaults to None.
+        // Legacy AgentInfo omitting model and effort defaults to None.
         let legacy_agent = serde_json::json!({
             "agent_id": AgentId::new(),
             "name": "ele",
@@ -1378,9 +1448,9 @@ mod tests {
             "updated_at_ms": 1
         });
         let agent: AgentInfo = serde_json::from_value(legacy_agent).unwrap();
-        assert_eq!(agent.model, None);
+        assert_eq!((agent.model, agent.effort), (None, None));
 
-        // Legacy SwarmTaskSpec omitting model defaults to None.
+        // Legacy SwarmTaskSpec omitting model and effort defaults to None.
         let legacy_task = serde_json::json!({
             "name": "w1",
             "system_prompt": "sys",
@@ -1392,7 +1462,7 @@ mod tests {
             "recall_k": null
         });
         let task: SwarmTaskSpec = serde_json::from_value(legacy_task).unwrap();
-        assert_eq!(task.model, None);
+        assert_eq!((task.model, task.effort), (None, None));
 
         // Legacy HealthReport omitting provider_circuits defaults to empty vec.
         let legacy_health = serde_json::json!({
@@ -1449,6 +1519,8 @@ mod tests {
         let legacy_prof: ProviderProfileInfo = serde_json::from_value(legacy_prof).unwrap();
         assert!(!legacy_prof.unverified_tool_isolation);
         assert_eq!(legacy_prof.last_error_class, None);
+        assert_eq!(legacy_prof.default_effort, None);
+        assert!(legacy_prof.efforts.is_empty());
 
         let prof = ProviderProfileInfo {
             name: "primary".into(),
@@ -1461,6 +1533,8 @@ mod tests {
             fallback_model: Some("fast-1".into()),
             unverified_tool_isolation: true,
             last_error_class: Some("quota_limited".into()),
+            default_effort: Some(Effort::High),
+            efforts: vec![Effort::Low, Effort::High],
         };
         assert_eq!(
             prof,
@@ -1476,5 +1550,27 @@ mod tests {
             ph,
             serde_json::from_str(&serde_json::to_string(&ph).unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn effort_has_one_name_everywhere() {
+        let names = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+        assert_eq!(Effort::ALL.map(Effort::as_str), names);
+        for effort in Effort::ALL {
+            let name = effort.as_str();
+            assert_eq!(serde_json::to_value(effort).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<Effort>(name.into()).unwrap(),
+                effort
+            );
+            assert_eq!(name.parse(), Ok(effort));
+            assert_eq!(format!("{effort:>8}"), format!("{name:>8}"));
+        }
+        for unknown in ["", "off", "High", "ultra", "high "] {
+            assert!(unknown.parse::<Effort>().is_err(), "{unknown}");
+            assert!(serde_json::from_value::<Effort>(unknown.into()).is_err());
+        }
+        let err = "ultra".parse::<Effort>().unwrap_err();
+        assert!(err.contains("'ultra'") && err.contains("xhigh"), "{err}");
     }
 }

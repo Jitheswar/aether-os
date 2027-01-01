@@ -3,7 +3,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aether_kernel::infer::{SWARM_MENTION_BEGIN, SWARM_MENTION_END};
+use aether_kernel::infer::{ModelChoice, SWARM_MENTION_BEGIN, SWARM_MENTION_END};
 use aether_kernel::trigger::{
     compute_initial_next_fire_ms, validate_trigger_create, MAX_CONSECUTIVE_TRIGGER_FAILURES,
 };
@@ -574,7 +574,7 @@ async fn dispatch_trigger(
             super::DEFAULT_RECALL_K,
             true,
             Vec::new(),
-            None,
+            ModelChoice::default(),
         )
         .await;
         TriggerTaskOutcome {

@@ -429,12 +429,12 @@ fn discover_omarchy_accounts(
     out
 }
 
-/// The upstream model a suggested profile starts with. `claude` has a name for its latest model;
-/// the others only know names that go out of date.
-fn suggested_model(preset: &str) -> &'static str {
+/// The upstream models that a suggested profile offers, its default one first. `claude` has names for
+/// its latest models; the others only know names that go out of date.
+fn suggested_models(preset: &str) -> &'static [&'static str] {
     match preset {
-        "claude" => "sonnet",
-        _ => MODEL_PLACEHOLDER,
+        "claude" => &["sonnet", "opus", "fable", "haiku"],
+        _ => &[MODEL_PLACEHOLDER],
     }
 }
 
@@ -512,10 +512,12 @@ fn build_config_snippet(
             logins.push((format!("{preset}-cli"), auth_home));
         }
 
-        let model = suggested_model(preset);
-        if model == MODEL_PLACEHOLDER {
+        let (model, others) = suggested_models(preset)
+            .split_first()
+            .expect("every preset has a default model");
+        if *model == MODEL_PLACEHOLDER {
             warnings.push(format!(
-                "Replace {MODEL_PLACEHOLDER} with a model that {preset} offers you (see `/model` in {preset})."
+                "Replace {MODEL_PLACEHOLDER} with a model that {preset} offers you (see `/model` in {preset}). List others that you want to choose from in \"models\"."
             ));
         }
         // Only one profile can claim a model name, so accounts of one vendor each get their own.
@@ -534,8 +536,13 @@ fn build_config_snippet(
                 }
             });
             if needs_alias {
+                let alias = |other: &&str| (format!("{name}/{other}"), json!(other));
+                let mut aliases: Map<String, Value> = others.iter().map(alias).collect();
+                aliases.insert(name.clone(), json!(model));
                 profile["default_model"] = json!(name);
-                profile["model_aliases"] = json!({ name.as_str(): model });
+                profile["model_aliases"] = Value::Object(aliases);
+            } else if !others.is_empty() {
+                profile["models"] = json!(others);
             }
             providers.insert(name, profile);
         }
@@ -877,7 +884,12 @@ mod tests {
         assert_eq!(providers["claude-work"]["default_model"], "claude-work");
         assert_eq!(
             providers["claude-main"]["model_aliases"],
-            json!({ "claude-main": "sonnet" })
+            json!({
+                "claude-main": "sonnet",
+                "claude-main/opus": "opus",
+                "claude-main/fable": "fable",
+                "claude-main/haiku": "haiku",
+            })
         );
         assert_eq!(providers["codex-cli"]["default_model"], "<SET_MODEL>");
         // `aetherd` refuses the profile for `agy` until the user accepts its tools.
@@ -943,7 +955,7 @@ mod tests {
         ] {
             let profile = &providers[name];
             assert_eq!(profile["cli"]["auth_home"], json!(tmp.path().join(id)));
-            assert_eq!(profile["model_aliases"], json!({ name: "sonnet" }));
+            assert_eq!(profile["model_aliases"][name], "sonnet");
         }
         assert_eq!(providers.len(), ids.len());
     }
@@ -1000,6 +1012,7 @@ mod tests {
         assert_eq!(report.config_snippet["default_provider"], "claude-cli");
         let profile = &report.config_snippet["providers"]["claude-cli"];
         assert_eq!(profile["default_model"], "sonnet");
+        assert_eq!(profile["models"], json!(["opus", "fable", "haiku"]));
         assert_eq!(profile["model_aliases"], Value::Null);
         assert_eq!(profile["cli"]["auth_home"], AUTH_HOME_PLACEHOLDER);
         assert!(report.format(false).contains("chmod 600"));

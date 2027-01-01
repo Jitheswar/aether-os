@@ -4,7 +4,7 @@ use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags};
 
-pub const STATE_SCHEMA_VERSION: i32 = 4;
+pub const STATE_SCHEMA_VERSION: i32 = 5;
 pub const AUDIT_SCHEMA_VERSION: i32 = 1;
 pub const SEMFS_SCHEMA_VERSION: i32 = 1;
 
@@ -414,7 +414,7 @@ fn verify_required_base_columns(conn: &Connection) -> Result<(), MigrationError>
     Ok(())
 }
 
-/// Migrates `state.db` losslessly (`0/1/2/3 -> 4`) inside `BEGIN IMMEDIATE ... COMMIT`.
+/// Migrates `state.db` losslessly (`0/1/2/3/4 -> 5`) inside `BEGIN IMMEDIATE ... COMMIT`.
 pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
     let version = read_user_version(conn)?;
     if !(0..=STATE_SCHEMA_VERSION).contains(&version) {
@@ -462,6 +462,10 @@ pub fn migrate_state_db(conn: &Connection) -> Result<(), MigrationError> {
                     )?;
                 }
                 conn.execute_batch(STATE_SCHEMA_V4)?;
+            }
+            // Without a `CHECK`, which could only be changed by rebuilding the table.
+            if version <= 4 && !column_exists(conn, "agents", "effort")? {
+                conn.execute_batch("ALTER TABLE agents ADD COLUMN effort TEXT;")?;
             }
             set_user_version(conn, STATE_SCHEMA_VERSION)?;
             Ok(())
@@ -618,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v1_state_to_v4_cleanly() {
+    fn migrates_v1_state_to_v5_cleanly() {
         let dir = TempDir::new().unwrap();
         let state_db = dir.path().join("state.db");
         let conn = Connection::open(&state_db).unwrap();
@@ -632,6 +636,7 @@ mod tests {
         assert!(column_exists(&conn, "vcm_pages", "summary_covers_until_seq").unwrap());
         assert!(column_exists(&conn, "agents", "model").unwrap());
         assert!(column_exists(&conn, "capabilities", "max_calls_per_minute").unwrap());
+        assert!(column_exists(&conn, "agents", "effort").unwrap());
         for table in [
             "swarms",
             "agent_checkpoints",
@@ -647,7 +652,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v2_state_to_v4_losslessly() {
+    fn migrates_v2_state_to_v5_losslessly() {
         let dir = TempDir::new().unwrap();
         let state_db = dir.path().join("state.db");
         let conn = Connection::open(&state_db).unwrap();
@@ -674,7 +679,7 @@ mod tests {
         conn.execute_batch("PRAGMA user_version = 2;").unwrap();
 
         migrate_state_db(&conn).unwrap();
-        assert_eq!(read_user_version(&conn).unwrap(), 4);
+        assert_eq!(read_user_version(&conn).unwrap(), 5);
         verify_quick_check(&conn, "state.db").unwrap();
 
         let cpt: i64 = conn
@@ -706,8 +711,8 @@ mod tests {
     const AGENT_INSERT: &str = "INSERT INTO agents (agent_id, name, role, state, priority, token_budget_total, token_budget_used, max_context_tokens, current_turn, created_at_ms, updated_at_ms)
          VALUES ('a1', 'ele', 'Elephant', 'Ready', 100, 1000, 7, 4096, 2, 10, 20)";
 
-    fn assert_v4_lossless(conn: &Connection) {
-        assert_eq!(read_user_version(conn).unwrap(), 4);
+    fn assert_v5_lossless(conn: &Connection) {
+        assert_eq!(read_user_version(conn).unwrap(), 5);
         verify_quick_check(conn, "state.db").unwrap();
         let (name, used, upd, model): (String, i64, i64, Option<String>) = conn
             .query_row(
@@ -747,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn migrates_v0_with_data_to_v4_has_new_columns() {
+    fn migrates_v0_with_data_to_v5_has_new_columns() {
         let dir = TempDir::new().unwrap();
         let conn = Connection::open(dir.path().join("state.db")).unwrap();
         conn.execute_batch(STATE_SCHEMA).unwrap();
@@ -759,13 +764,10 @@ mod tests {
         )
         .unwrap();
         migrate_state_db(&conn).unwrap();
-        assert_v4_lossless(&conn);
+        assert_v5_lossless(&conn);
     }
 
-    #[test]
-    fn migrates_v3_state_to_v4_losslessly() {
-        let dir = TempDir::new().unwrap();
-        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+    fn create_v3(conn: &Connection) {
         conn.execute_batch(STATE_SCHEMA).unwrap();
         conn.execute_batch(STATE_SCHEMA_V2).unwrap();
         conn.execute_batch(
@@ -775,6 +777,13 @@ mod tests {
         )
         .unwrap();
         conn.execute_batch(STATE_SCHEMA_V3).unwrap();
+    }
+
+    #[test]
+    fn migrates_v3_state_to_v5_losslessly() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        create_v3(&conn);
         conn.execute(AGENT_INSERT, []).unwrap();
         conn.execute(
             "INSERT INTO capabilities (cap_id, owner_agent_id, scope_json, expires_at_ms, revoked, created_at_ms, require_approval)
@@ -784,7 +793,7 @@ mod tests {
         .unwrap();
         conn.execute_batch("PRAGMA user_version = 3;").unwrap();
         migrate_state_db(&conn).unwrap();
-        assert_v4_lossless(&conn);
+        assert_v5_lossless(&conn);
         let ra: i64 = conn
             .query_row(
                 "SELECT require_approval FROM capabilities WHERE cap_id='c1'",
@@ -796,16 +805,60 @@ mod tests {
     }
 
     #[test]
+    fn migrates_v4_state_to_v5_losslessly() {
+        let dir = TempDir::new().unwrap();
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        create_v3(&conn);
+        conn.execute_batch(
+            "ALTER TABLE agents ADD COLUMN model TEXT;
+             ALTER TABLE capabilities ADD COLUMN max_calls_per_minute INTEGER CHECK(max_calls_per_minute IS NULL OR max_calls_per_minute >= 1);",
+        )
+        .unwrap();
+        conn.execute_batch(STATE_SCHEMA_V4).unwrap();
+        conn.execute(AGENT_INSERT, []).unwrap();
+        conn.execute_batch(
+            "UPDATE agents SET model = 'sonnet', chars_per_token_milli = 3500;
+             INSERT INTO secrets VALUES ('key', 'hunter2hunter2', 'f', 14, 1, 1);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        let agent = |columns: &str| -> Vec<rusqlite::types::Value> {
+            conn.query_row(&format!("SELECT {columns} FROM agents"), [], |row| {
+                (0..row.as_ref().column_count())
+                    .map(|i| row.get(i))
+                    .collect()
+            })
+            .unwrap()
+        };
+        let before = agent("*");
+
+        migrate_state_db(&conn).unwrap();
+        assert_eq!(read_user_version(&conn).unwrap(), 5);
+        verify_quick_check(&conn, "state.db").unwrap();
+        // The new column comes last and is empty. All others are as they were.
+        let mut after = agent("*");
+        assert_eq!(after.pop(), Some(rusqlite::types::Value::Null));
+        assert_eq!(after, before);
+        assert_eq!(agent("effort"), [rusqlite::types::Value::Null]);
+        let secrets: i64 = conn
+            .query_row("SELECT count(*) FROM secrets", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secrets, 1);
+    }
+
+    #[test]
     fn migration_is_idempotent_and_tolerates_preexisting_columns() {
         let dir = TempDir::new().unwrap();
         let conn = Connection::open(dir.path().join("state.db")).unwrap();
         conn.execute_batch(STATE_SCHEMA).unwrap();
-        conn.execute_batch("ALTER TABLE agents ADD COLUMN model TEXT;")
-            .unwrap();
+        conn.execute_batch(
+            "ALTER TABLE agents ADD COLUMN model TEXT; ALTER TABLE agents ADD COLUMN effort TEXT;",
+        )
+        .unwrap();
         conn.execute_batch("PRAGMA user_version = 1;").unwrap();
         migrate_state_db(&conn).unwrap();
         migrate_state_db(&conn).unwrap();
-        assert_eq!(read_user_version(&conn).unwrap(), 4);
+        assert_eq!(read_user_version(&conn).unwrap(), 5);
         verify_quick_check(&conn, "state.db").unwrap();
     }
 
@@ -825,24 +878,24 @@ mod tests {
             err,
             MigrationError::UnsupportedVersion {
                 found: 99,
-                max_supported: 4,
+                max_supported: 5,
                 ..
             }
         ));
         drop(conn);
         assert_eq!(std::fs::read(&db).unwrap(), before);
-        // v5 is also rejected by the read-only pre-check.
+        // v6 is also rejected by the read-only pre-check.
         {
             let conn = Connection::open(&db).unwrap();
-            conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+            conn.execute_batch("PRAGMA user_version = 6;").unwrap();
         }
         assert!(matches!(
             check_existing_user_version_ro(&db, "state.db", STATE_SCHEMA_VERSION),
-            Err(MigrationError::UnsupportedVersion { found: 5, .. })
+            Err(MigrationError::UnsupportedVersion { found: 6, .. })
         ));
         {
             let conn = Connection::open(&db).unwrap();
-            conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+            conn.execute_batch("PRAGMA user_version = 5;").unwrap();
         }
         check_existing_user_version_ro(&db, "state.db", STATE_SCHEMA_VERSION).unwrap();
     }

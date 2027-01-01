@@ -9,6 +9,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use aether_kernel::infer::CassetteMode;
+use aether_proto::Effort;
 use serde::Deserialize;
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
@@ -54,6 +55,7 @@ pub struct ProviderProfileConfig {
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
     pub default_model: String,
+    pub default_effort: Option<Effort>,
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]
@@ -130,6 +132,7 @@ pub struct FileConfig {
     pub log_format: Option<LogFormat>,
     pub llm_base_url: Option<String>,
     pub llm_model: Option<String>,
+    pub llm_effort: Option<Effort>,
     pub default_provider: Option<String>,
     pub providers: Option<BTreeMap<String, ProviderProfileConfig>>,
 }
@@ -322,6 +325,7 @@ where
             crate::ProviderProfileSpec {
                 provider,
                 default_model: p.default_model.clone(),
+                default_effort: p.default_effort,
                 models: p.models.clone(),
                 model_aliases: p.model_aliases.clone(),
                 fallback_provider: p.fallback_provider.clone(),

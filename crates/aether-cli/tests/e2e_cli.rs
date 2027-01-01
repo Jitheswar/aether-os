@@ -6,8 +6,8 @@ use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 
 use aether_proto::{
-    AgentRole, AgentState, AskOutcome, CapabilityScope, ErrorCode, KernelEvent, ProtocolError,
-    ResponsePayload,
+    AgentRole, AgentState, AskOutcome, CapabilityScope, Effort, ErrorCode, KernelEvent,
+    ProtocolError, ResponsePayload,
 };
 use aetherd::{start_daemon, DaemonConfig, ProviderConfig};
 use tempfile::Builder;
@@ -1416,6 +1416,7 @@ async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metric
         aetherd::ProviderProfileSpec {
             provider: ProviderConfig::Deterministic,
             default_model: "fast-1".to_string(),
+            default_effort: None,
             models: vec!["fast-1".to_string()],
             model_aliases: Default::default(),
             fallback_provider: Some("backup".to_string()),
@@ -1428,6 +1429,7 @@ async fn v4_cli_secrets_providers_topup_prune_audit_query_rate_limits_and_metric
         aetherd::ProviderProfileSpec {
             provider: ProviderConfig::Deterministic,
             default_model: "backup-1".to_string(),
+            default_effort: None,
             models: vec!["backup-1".to_string()],
             model_aliases: Default::default(),
             fallback_provider: None,
@@ -1988,6 +1990,108 @@ async fn v5_cuj33_provider_discover_offline_fifo_and_symlink_safety() {
     for expected in ["UNVERIFIED", "LAST_ERR", "claude-main", "claude-work"] {
         assert!(list.contains(expected), "{expected}: {list}");
     }
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v5_cuj34_cli_chooses_model_and_effort() {
+    let tmp = Builder::new()
+        .prefix("ae5")
+        .tempdir_in("/tmp")
+        .expect("create short tempdir in /tmp");
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let profile = |model: &str, default_effort| aetherd::ProviderProfileSpec {
+        provider: ProviderConfig::Deterministic,
+        default_model: model.to_string(),
+        default_effort,
+        models: vec![],
+        model_aliases: Default::default(),
+        fallback_provider: None,
+        fallback_model: None,
+        resilience: None,
+    };
+    let profiles = [
+        ("plain".to_string(), profile("m", None)),
+        ("eager".to_string(), profile("h", Some(Effort::High))),
+    ];
+    let handle = start_daemon(DaemonConfig {
+        state_dir,
+        socket_path: socket_path.clone(),
+        provider_registry: Some(aetherd::ProviderRegistryConfig {
+            default_provider: "plain".to_string(),
+            profiles: profiles.into(),
+        }),
+        ..DaemonConfig::default()
+    })
+    .await
+    .expect("start_daemon failed");
+    // Returns the exit code, and what was printed to stdout and stderr.
+    let run = |args: Vec<String>| {
+        let socket_path = socket_path.clone();
+        async move {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = run_aether(&socket_path, &args).await;
+            let printed = [out.stdout, out.stderr].concat();
+            (out.status.code(), String::from_utf8(printed).unwrap())
+        }
+    };
+    let words = |line: &str| -> Vec<String> { line.split(' ').map(String::from).collect() };
+
+    let spawn = "--json agent spawn --name a --role elephant --infer-max-tokens 64 \
+                 --model m --effort low";
+    let (code, printed) = run(words(spawn)).await;
+    assert_eq!(code, Some(0), "{printed}");
+    let agent_id = match serde_json::from_str(&printed).unwrap() {
+        ResponsePayload::AgentSpawned { agent, .. } => {
+            assert_eq!(agent.effort, Some(Effort::Low));
+            agent.agent_id
+        }
+        other => panic!("unexpected AgentSpawned: {other:?}"),
+    };
+
+    for (args, shown) in [
+        ("--effort max", "MODEL: m\nEFFORT: max"),
+        ("--model h", "MODEL: h\nEFFORT: -"),
+        ("--model m --effort none", "MODEL: m\nEFFORT: none"),
+    ] {
+        let set = format!("agent set-model {agent_id} {args}");
+        for command in [set, format!("agent inspect {agent_id}")] {
+            let (code, printed) = run(words(&command)).await;
+            assert_eq!(code, Some(0), "{command}: {printed}");
+            assert!(printed.contains(shown), "{command}: {printed}");
+        }
+    }
+    let (_, agents) = run(words("agent list")).await;
+    assert!(agents.lines().any(|l| l.contains("none")), "{agents}");
+    let (_, providers) = run(words("provider list")).await;
+    let eager = providers.lines().find(|l| l.starts_with("eager")).unwrap();
+    let levels = "none,minimal,low,medium,high,xhigh,max";
+    assert!(eager.contains("high") && eager.contains(levels), "{eager}");
+
+    // For one question only.
+    let (code, printed) = run(words(&format!("ask {agent_id} hi --model h"))).await;
+    assert_eq!(code, Some(0), "{printed}");
+    let (code, printed) = run(words("events --limit 500")).await;
+    assert_eq!(code, Some(0), "{printed}");
+    let turn = printed.lines().find(|l| l.contains("TurnStarted")).unwrap();
+    assert!(turn.contains(r#""effort":"high""#), "{turn}");
+
+    // The daemon refuses a change without a choice, and the CLI a level that doesn't exist.
+    let (code, printed) = run(words(&format!("agent set-model {agent_id}"))).await;
+    assert_eq!(code, Some(1), "{printed}");
+    assert!(
+        printed.contains("model") && printed.contains("effort"),
+        "{printed}"
+    );
+    let (code, printed) = run(words(&format!("ask {agent_id} hi --effort extreme"))).await;
+    assert_eq!(code, Some(2), "{printed}");
+    assert!(
+        printed.contains("minimal, low, medium, high, xhigh, max"),
+        "{printed}"
+    );
+
     handle.shutdown();
     handle.wait().await.unwrap();
 }

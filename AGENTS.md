@@ -18,6 +18,7 @@ This file covers what the code and the compiler won't tell you. For the rest, re
 | Turn | One run of the inference and tool loop in `daemon/ask.rs`, started by an `Ask` syscall, a trigger or a delegation |
 | Capability, scope | A revocable grant (`CapabilityRecord`) and what it permits (`CapabilityScope`) |
 | Attenuation | Deriving one capability from another. The result can only be narrower |
+| Effort | How much a model thinks before it answers. An `Effort` belongs to the model that it was chosen for |
 | CLI profile | A model provider that runs a vendor's own CLI (`claude`, `codex`, `agy`) on the user's subscription, in a sandbox apart from the agents' |
 | HITL approval | A person's sign-off, needed each time a turn uses a capability marked `require_approval` |
 | VCM | Virtual Context Memory: an agent's prompt history, stored as pages |
@@ -109,6 +110,7 @@ Apply before you audit. In the other order, a failed audit write returns early a
 ### Turns
 
 - An agent can be paused, killed or rewound at any `.await` in its turn. Before writing its state afterwards, check that `current_turn_gen` hasn't changed, the turn isn't cancelled, and the agent is still `Inferring` or `WaitingTool`. Without that check, a killed agent comes back to life.
+- Get the model and effort of a request from `ProviderRegistry::resolve`, and let `ModelChoice::or` fill in what the question leaves to its agent. Otherwise an effort can end up with a model that it wasn't chosen for.
 - Every tool call the model makes needs a tool reply in the history, even if the call was cancelled.
 - When a vendor CLI fails and a fallback takes over, `complete_routed` tells your `authorize_fallback` closure how many runs to charge for. Charge them there with `charge_failed_cli_runs`, not after the fallback has answered, because the turn can end before that.
 - A vendor CLI keeps its `auth_home` locked until every process in its sandbox is gone. Whatever has to happen after a run belongs in `CliInferenceProvider::supervise`, which finishes even if the turn is dropped.
@@ -151,6 +153,7 @@ A new variant or field breaks every exhaustive `match` and constructor, and the 
 | An error code (`ErrorCode`) | `is_sandbox_audit_code` if it's a security refusal. The test `exit_code_mapping_is_exact_for_all_error_codes` |
 | A metric (`MetricsSnapshot`) | `format_metrics_prometheus` and the `Metrics` arm of `format_response`. Three assertions in `aether-cli` that hard-code the number of series |
 | A field on `AgentInfo` or `CapabilityRecord` | A migration. The SQL in `insert_agent_row` or `insert_cap_row`, in both the column list and `DO UPDATE SET`, or the field is never saved. The query in `load_all`: a placeholder like `None` there compiles, and loses the value on restart |
+| An effort level (`Effort`) | `Effort::ALL`, or nobody can choose it. The levels of each vendor CLI in `CliProviderConfig::efforts`, because `claude` ignores one that it doesn't know |
 | An agent state (`AgentState`) | `str_to_state` and `is_legal_transition`. The `CHECK` on `agents.state`: it has no name, so it can't be dropped, and the migration has to rebuild the table |
 | A table that references agents | `prune_terminated_agents` in `state.rs`, or pruning fails on the foreign key |
 
@@ -167,9 +170,9 @@ A new variant or field breaks every exhaustive `match` and constructor, and the 
 
 In `crates/aetherd/src/migrations.rs`:
 
-1. Raise `STATE_SCHEMA_VERSION` and add a `STATE_SCHEMA_V<n>` constant.
+1. Raise `STATE_SCHEMA_VERSION`. If you add tables, put them in a new `STATE_SCHEMA_V<n>` constant.
 2. Add an `if version <= <n-1>` block to `migrate_state_db`, with a `column_exists` check around each `ALTER TABLE`.
-3. Prove that existing data survives, as `migrates_v3_state_to_v4_losslessly` does. Older tests in `migrations.rs` and `e2e_os.rs` assert the current version number, so update those too.
+3. Prove that existing data survives, as `migrates_v4_state_to_v5_losslessly` does. Older tests in `migrations.rs` and `e2e_os.rs` assert the current version number, so update those too.
 
 ## Writing tests
 

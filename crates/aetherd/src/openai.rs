@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aether_kernel::infer::{
@@ -67,22 +68,34 @@ fn role_to_openai(role: MessageRole) -> &'static str {
     }
 }
 
-/// Builds the JSON payload sent to `/chat/completions`.
-pub fn build_request_body(req: &InferenceRequest, default_model: &str) -> Value {
-    let model = if req.model.trim().is_empty() {
-        default_model
-    } else {
-        req.model.as_str()
-    };
+/// Whether the model wants its limit as `max_completion_tokens`. Every server knows `max_tokens`, but
+/// OpenAI's models refuse it if they think. Some servers refuse `max_completion_tokens`, or ignore it
+/// and leave the agent without a limit, so only a model that asks for it gets it.
+fn asks_for_new_limit(status: reqwest::StatusCode, body: &[u8]) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST
+        && String::from_utf8_lossy(body).contains("max_completion_tokens")
+}
 
+/// Builds the JSON payload sent to `/chat/completions`. Models that think may refuse a
+/// `temperature`, so it goes neither to those that want the `new_limit` nor along with an effort.
+pub fn build_request_body(req: &InferenceRequest, model: &str, new_limit: bool) -> Value {
     let messages: Vec<Value> = req.messages.iter().map(encode_message).collect();
 
+    let limit = if new_limit {
+        "max_completion_tokens"
+    } else {
+        "max_tokens"
+    };
     let mut body = json!({
         "model": model,
         "messages": messages,
-        "max_tokens": req.max_tokens,
-        "temperature": req.temperature,
+        limit: req.max_tokens,
     });
+    if let Some(effort) = req.effort {
+        body["reasoning_effort"] = json!(effort);
+    } else if !new_limit {
+        body["temperature"] = json!(req.temperature);
+    }
 
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
@@ -255,6 +268,8 @@ pub struct OpenAiCompatProvider {
     base_backoff: Duration,
     retries_counter: Option<Arc<AtomicU64>>,
     breaker: Arc<CircuitBreaker>,
+    /// The models that took a request only with `max_completion_tokens`.
+    new_limit_models: Mutex<HashSet<String>>,
 }
 
 impl OpenAiCompatProvider {
@@ -287,6 +302,7 @@ impl OpenAiCompatProvider {
                 DEFAULT_FAILURE_THRESHOLD,
                 DEFAULT_CIRCUIT_COOLDOWN,
             )),
+            new_limit_models: Mutex::default(),
         })
     }
 
@@ -315,6 +331,12 @@ impl OpenAiCompatProvider {
     pub fn model(&self) -> &str {
         &self.model
     }
+
+    fn new_limit_models(&self) -> MutexGuard<'_, HashSet<String>> {
+        self.new_limit_models
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 }
 
 impl InferenceProvider for OpenAiCompatProvider {
@@ -332,9 +354,16 @@ impl InferenceProvider for OpenAiCompatProvider {
     ) -> Pin<Box<dyn Future<Output = Result<InferenceResponse, KernelError>> + Send + 'a>> {
         Box::pin(async move {
             let probe = self.breaker.allow_request()?;
-            let body = build_request_body(&req, &self.model);
+            let model = if req.model.trim().is_empty() {
+                &self.model
+            } else {
+                &req.model
+            };
+            let mut new_limit = self.new_limit_models().contains(model);
+            let mut body = build_request_body(&req, model, new_limit);
+            let mut attempt = 0;
 
-            for attempt in 0..=self.max_retries {
+            loop {
                 let mut request = self.client.post(&self.endpoint).json(&body);
                 if let Some(key) = &self.api_key {
                     request = request.bearer_auth(key);
@@ -349,6 +378,7 @@ impl InferenceProvider for OpenAiCompatProvider {
                                 c.fetch_add(1, Ordering::Relaxed);
                             }
                             tokio::time::sleep(jittered_backoff(self.base_backoff, attempt)).await;
+                            attempt += 1;
                             continue;
                         }
                         if let Some(p) = probe {
@@ -375,6 +405,7 @@ impl InferenceProvider for OpenAiCompatProvider {
                     let delay =
                         retry_after.unwrap_or_else(|| jittered_backoff(self.base_backoff, attempt));
                     tokio::time::sleep(delay).await;
+                    attempt += 1;
                     continue;
                 }
 
@@ -423,6 +454,11 @@ impl InferenceProvider for OpenAiCompatProvider {
                     buf.extend_from_slice(&chunk);
                 }
 
+                if !new_limit && asks_for_new_limit(status, &buf) {
+                    new_limit = true;
+                    body = build_request_body(&req, model, new_limit);
+                    continue;
+                }
                 if !status.is_success() {
                     let snippet = String::from_utf8_lossy(&buf[..buf.len().min(512)]);
                     let msg = format!("OpenAI endpoint returned HTTP {status}: {snippet}");
@@ -440,6 +476,9 @@ impl InferenceProvider for OpenAiCompatProvider {
                         p.neutral();
                     }
                     return Err(KernelError::InferenceFailed(msg));
+                }
+                if new_limit {
+                    self.new_limit_models().insert(model.clone());
                 }
 
                 let parsed = parse_chat_completion_response(&buf);
@@ -461,15 +500,6 @@ impl InferenceProvider for OpenAiCompatProvider {
                 }
                 return parsed;
             }
-
-            if let Some(p) = probe {
-                p.fail();
-            } else {
-                self.breaker.record_upstream_failure();
-            }
-            Err(KernelError::InferenceUnavailable(
-                "OpenAI request exhausted retries".to_string(),
-            ))
         })
     }
 }
@@ -477,12 +507,14 @@ impl InferenceProvider for OpenAiCompatProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aether_proto::Effort;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     fn sample_req() -> InferenceRequest {
         InferenceRequest {
             model: "test-model".into(),
+            effort: None,
             messages: vec![InferenceMessage {
                 role: MessageRole::User,
                 content: "hello".into(),
@@ -519,6 +551,117 @@ mod tests {
         );
         assert!(normalize_endpoint("http://api.example.com/v1", true).is_err());
         assert!(normalize_endpoint("ftp://api.example.com/v1", false).is_err());
+    }
+
+    #[test]
+    fn a_request_holds_only_what_the_model_may_take() {
+        let body = |effort, new_limit| {
+            let req = InferenceRequest {
+                effort,
+                ..sample_req()
+            };
+            let mut body = build_request_body(&req, "m", new_limit);
+            let body = body.as_object_mut().unwrap();
+            assert_eq!(body.remove("model"), Some(json!("m")));
+            let messages = json!([{ "role": "user", "content": "hello" }]);
+            assert_eq!(body.remove("messages"), Some(messages));
+            json!(body)
+        };
+        assert_eq!(
+            body(None, false),
+            json!({ "max_tokens": 32, "temperature": 0.0 })
+        );
+        assert_eq!(body(None, true), json!({ "max_completion_tokens": 32 }));
+        for effort in Effort::ALL {
+            let name = effort.as_str();
+            assert_eq!(
+                body(Some(effort), false),
+                json!({ "max_tokens": 32, "reasoning_effort": name })
+            );
+            assert_eq!(
+                body(Some(effort), true),
+                json!({ "max_completion_tokens": 32, "reasoning_effort": name })
+            );
+        }
+    }
+
+    /// Many servers ignore `max_completion_tokens`, and an agent would have no limit there.
+    #[tokio::test]
+    async fn only_a_model_that_asks_for_it_gets_the_new_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let body: Value = loop {
+                    sock.read_buf(&mut raw).await.unwrap();
+                    let text = String::from_utf8_lossy(&raw);
+                    let body = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                    if let Ok(body) = serde_json::from_str(body) {
+                        break body;
+                    }
+                };
+                let wrong = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.";
+                let error = match body["model"].as_str().unwrap() {
+                    "thinker" if body["max_tokens"].is_u64() => Some(wrong),
+                    "never" => Some(wrong),
+                    "broken" => Some("something else"),
+                    _ => None,
+                };
+                let (status, reply) = match error {
+                    Some(message) => (400, json!({ "error": { "message": message } })),
+                    None => (
+                        200,
+                        json!({ "choices": [{ "message": { "content": "hi" } }] }),
+                    ),
+                };
+                let field = |name| body.get(name).is_some();
+                seen.lock().unwrap().push((
+                    body["model"].as_str().unwrap().to_string(),
+                    field("max_tokens"),
+                    field("max_completion_tokens"),
+                    field("temperature"),
+                ));
+                let reply = reply.to_string();
+                let http = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len(),
+                );
+                sock.write_all(http.as_bytes()).await.unwrap();
+            }
+        });
+
+        // None of this is a retry or an outage.
+        let retries = Arc::new(AtomicU64::new(0));
+        let provider = OpenAiCompatProvider::new(format!("http://{addr}/v1"), None, "m".into())
+            .unwrap()
+            .with_retries_counter(retries.clone())
+            .with_resilience_config(0, Duration::ZERO, 1, Duration::from_secs(60));
+        let old = |model: &str| (model.to_string(), true, false, true);
+        let new = |model: &str| (model.to_string(), false, true, false);
+        for (model, works, expected) in [
+            ("plain", true, vec![old("plain")]),
+            ("thinker", true, vec![old("thinker"), new("thinker")]),
+            ("thinker", true, vec![new("thinker")]),
+            ("plain", true, vec![old("plain")]),
+            ("never", false, vec![old("never"), new("never")]),
+            ("never", false, vec![old("never"), new("never")]),
+            ("broken", false, vec![old("broken")]),
+        ] {
+            let req = InferenceRequest {
+                model: model.into(),
+                ..sample_req()
+            };
+            let result = provider.complete(req).await;
+            assert_eq!(result.is_ok(), works, "{model}: {result:?}");
+            assert_eq!(std::mem::take(&mut *requests.lock().unwrap()), expected);
+        }
+        assert_eq!(retries.load(Ordering::Relaxed), 0);
+        assert!(!provider.is_circuit_open());
+        server.abort();
     }
 
     #[test]

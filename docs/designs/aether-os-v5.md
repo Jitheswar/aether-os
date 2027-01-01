@@ -12,7 +12,9 @@
 
 AetherOS v5.0 adds subscription-backed CLI inference providers (`kind: "cli"`) to `aetherd` across the existing five acyclic Rust crates (`aether-proto`, `aether-sandbox`, `aether-kernel`, `aetherd`, `aether-cli`). It executes unmodified official vendor CLI binaries (`claude`, `codex`, `agy`, or an explicit `custom` adapter) inside a dedicated bubblewrap sandbox (`CliSandboxSpec` / `run_cli_sandboxed`) that keeps filesystem, user, PID, IPC, UTS, and environment isolation while enabling IP network access (`--share-net`) and refusing Unix sockets, except connected `SOCK_STREAM` pairs, via a new 60-instruction cBPF seccomp filter.
 
-Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictly networkless and unchanged at its public API. v5.0 introduces zero new external Cargo dependencies, keeps `aether-proto` and `aether-kernel` safe Rust (`#![forbid(unsafe_code)]`), keeps `STATE_SCHEMA_VERSION = 4` unchanged (zero database migration, `BACKUP_DB_FILES` unchanged), bumps workspace crate versions from `4.0.0` to `5.0.0`, raises `PROTOCOL_VERSION` from `5` to `6` (`1..=6` accepted), adds 4 Prometheus series (`46 -> 50`), and adds client-side `aether provider discover [--json]`.
+Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictly networkless and unchanged at its public API. v5.0 introduces zero new external Cargo dependencies, keeps `aether-proto` and `aether-kernel` safe Rust (`#![forbid(unsafe_code)]`), raises `STATE_SCHEMA_VERSION` from `4` to `5` for the one new column `agents.effort` (`BACKUP_DB_FILES` unchanged), bumps workspace crate versions from `4.0.0` to `5.0.0`, raises `PROTOCOL_VERSION` from `5` to `6` (`1..=6` accepted), adds 4 Prometheus series (`46 -> 50`), and adds client-side `aether provider discover [--json]`.
+
+v5.0 also lets users choose the model and its effort level for an agent, for a single question and as a default of a profile, on HTTP APIs as well as on subscriptions (§7). This was added after the reviews of this specification.
 
 ### Terminology Glossary
 
@@ -20,7 +22,8 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
 *   **`auth_home`**: Host directory holding a vendor CLI's login credentials (e.g., `~/.claude`, `~/.codex`, or a dedicated `0o700` directory). Validated on startup and every spawn; mounted only inside synthetic `/home/aether` (never overmounting `/home/aether` itself).
 *   **`allow_unverified_tool_isolation`**: Must be `true` on `codex`, `agy`, and `custom` profiles, because the vendor CLI exposes no verified hard zero-tool flag (`--tools ""`). On `agy` and `custom` it is an opt-in that the user has to write into the config. On `codex` it is the default, because `aetherd` takes away its tools one by one (§4D) and drops the answer if it used one anyway (§5B). Goldfish agents are strictly refused from invoking any profile with this flag set to `true`.
 *   **`model_aliases`**: Optional `BTreeMap<String, String>` on `ProviderProfileConfig` mapping a locally claimed model name in `ProviderRegistry` to the upstream model string sent to the provider or CLI.
-*   **`CliFailureClass`**: Fixed enum of safe diagnostic failure categories (`SpawnError`, `Timeout`, `QuotaLimited`, `AuthExpired`, `OutputTruncated`, `MalformedOutput`, `NonZeroExit`, `LockTimeout`, `Cancelled`). Raw CLI stderr and stdout never leave the subprocess adapter.
+*   **`Effort`**: How much a model thinks before it answers: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Vendors also call it the reasoning level.
+*   **`CliFailureClass`**: Fixed enum of safe diagnostic failure categories (`SpawnError`, `Timeout`, `QuotaLimited`, `AuthExpired`, `ModelRejected`, `OutputTruncated`, `MalformedOutput`, `NonZeroExit`, `LockTimeout`, `Cancelled`). Raw CLI stderr and stdout never leave the subprocess adapter.
 *   **`aether-cli-v1`**: Structured JSON prompt written on stdin and strict JSON response envelope validated on stdout by hand-rolled `serde_json::Value` checks.
 *   **`ProviderBackend`**: Internal enum in `aetherd/src/providers.rs` (`Standard(Arc<dyn InferenceProvider>) | Cli(Arc<CliInferenceProvider>)`) allowing `ProviderRegistry` to pass `CancellationToken` and `caller_role` directly to CLI profiles without altering `aether-kernel::infer::InferenceProvider`.
 *   **Inherited v4.0 / external terms**:
@@ -49,11 +52,11 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
     *   `aether-cli` -> `aether-proto`, `aether-sandbox` *(dev-dep only: `aetherd`)*
 3.  **Agent `Exec` remains strictly networkless**: `BwrapSpec`, `run_sandboxed`, and `build_seccomp_filter` (53 instructions) preserve their existing public API and networkless behavior.
 4.  **Explicit `--share-net` boundary**: CLI sandboxes pass `--share-net` so official CLIs reach vendor endpoints. Because `--share-net` shares the host IP network namespace, CLI egress bypasses `aetherd/src/net.rs` (`SsrfSafeResolver`) and `HttpFetch` capabilities. Host abstract and filesystem `AF_UNIX` sockets are blocked by `build_cli_seccomp_bpf` returning `EPERM` on `socket(AF_UNIX, ...)` and on `socketpair(AF_UNIX, ...)` of every type but `SOCK_STREAM` (§2A).
-5.  **Wire compatibility & zero DB migration**:
+5.  **Wire compatibility & lossless DB migration**:
     *   `PROTOCOL_VERSION = 6` (`is_supported_protocol_version` accepts `1..=6`; `0` and `>= 7` return `ErrorCode::UnsupportedProtocolVersion`; responses carry `protocol_version = 6`).
     *   All new DTO fields carry `#[serde(default)]`; legacy JSON tests in `aether-proto` cover `1..=6`.
-    *   `STATE_SCHEMA_VERSION = 4` and `BACKUP_DB_FILES = ["state.db", "audit.db", "semfs.db"]` are unchanged.
-    *   `SyscallRequest` (60), `ResponsePayload` (56), `CapabilityScope` (10), and `ErrorCode` (13) variant counts are unchanged.
+    *   `STATE_SCHEMA_VERSION = 5` adds the nullable column `agents.effort`. `BACKUP_DB_FILES = ["state.db", "audit.db", "semfs.db"]` is unchanged.
+    *   `SyscallRequest` grows from 60 to 61 variants (`AgentSetModel`). `ResponsePayload` (56), `CapabilityScope` (10), and `ErrorCode` (13) variant counts are unchanged.
 6.  **Drop-safe async reaping before `auth_home` unlock**: No queued turn may acquire the `auth_home` lock until every process in the prior CLI's sandbox has exited.
 7.  **Zero raw CLI output leakage**: Raw CLI stdout and stderr never enter `KernelError`, `ProtocolError`, `audit.db`, `KernelEvent`, `tracing`, `ProviderProfileInfo`, or VCM history.
 8.  **Goldfish isolation gate**: Goldfish agents are strictly refused from invoking any CLI profile with `allow_unverified_tool_isolation: true` (both direct dispatch and fallback hops), returning `ErrorCode::CapabilityDenied` and audited once by callers via `audit_if_sandbox_denied` (`"SandboxDenied"`).
@@ -63,6 +66,7 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
 12. **Login directories are out of agents' reach**: No capability may overlap an `auth_home` (equal, descendant, or ancestor), as for `state_dir`. The kernel refuses it with `SandboxDenied` when it is granted and each time it is used, because it can be older than the CLI profile. `SemFsIndex` and `DaemonBackup` refuse such a path too, and `semfs.db` forgets at startup what it holds of one. All of this also covers the profiles of a config file that `--provider` overrides.
 13. **Agents can't replace what the daemon runs**: No capability may allow writing to a directory that contains the config file, `bwrap`, `systemd-run`, `systemctl`, the `binary` of a CLI profile, or a symlink that leads to one of them. `aetherd` refuses to start if one of them is inside an `auth_home`, where a CLI could replace it.
 14. **Prompts can't mention files**: A vendor CLI may replace `@path` in its prompt with the content of that file, even with all its tools switched off. So the request on stdin contains no `@` (§5A).
+15. **An effort belongs to the model it was chosen for**: Whoever names a model, and every fallback, gets the default effort of that model, never one that was chosen for another (§7).
 
 --------------------------------------------------------------------------------
 
@@ -86,7 +90,8 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
 *   Add `model_aliases`, `kind: "cli"`, `CliProfileConfig` (redacted `Debug`), `ProviderBackend::{Standard, Cli}`, and `SandboxRuntime` plumbing in `config.rs`, `lib.rs`, `providers.rs`, and `daemon/mod.rs`.
 *   Embed verbatim `aether-cli-v1` stdin instructions, strict JSON Schemas (`arguments_json`), hand-rolled stdout validator, strict `CliFailureClass` classification, Goldfish gate, and shared `compute_step_tokens` floor across `ask.rs` and `vcm_rpc.rs`.
 *   Add `ProviderProfileInfo` metadata fields, 4 `MetricsSnapshot` fields (46 fields / 50 Prometheus series), `"CliInference"` spawn audits, and client-side `aether provider discover [--json]`.
-*   Verify all Critical User Journeys (`v5_cuj26`..`v5_cuj33`) offline under `cargo test --workspace --locked`.
+*   Let users choose a model and an effort level per agent, per question and per profile, for every kind of provider (`AgentSetModel`, `--effort`, `default_effort`).
+*   Verify all Critical User Journeys (`v5_cuj26`..`v5_cuj34`) offline under `cargo test --workspace --locked`.
 
 ### Non-Goals
 
@@ -127,13 +132,13 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
 
 ### CUJ 30: Error Classification, Breaker Safety, Fallback, & `model_aliases`
 *   **Given**: Two CLI profiles with distinct local alias keys pointing to the same upstream model: `acct-a` (`model_aliases: { "sonnet-primary": "claude-sonnet-4-6" }`, `default_model: "sonnet-primary"`, `fallback_provider: "acct-b"`, `fallback_model: "sonnet-backup"`) and `acct-b` (`model_aliases: { "sonnet-backup": "claude-sonnet-4-6" }`, `default_model: "sonnet-backup"`). Elephant `E` holds `Infer { max_tokens_per_turn: 256, allowed_models: ["sonnet-primary", "sonnet-backup"] }`.
-*   **When**: `acct-a` returns (a) `MalformedOutput` repeatedly (including stdout containing `"auth 401 429 quota"`), (b) `Timeout`, (c) non-zero exit with stderr `"usage limit exceeded"`, (d) non-zero exit with stderr `"not logged in"`.
-*   **Then**: (a) `MalformedOutput` returns `InferenceFailed`, does not trip `acct-a`'s breaker, and does not fall back; (b) `Timeout` maps to `InferenceUnavailable`, trips breaker after threshold, and falls back to `acct-b` (sending upstream `"claude-sonnet-4-6"`); (c) `QuotaLimited` makes zero retries, maps to `InferenceUnavailable`, updates `last_error_class = "quota_limited"`, and falls back to `acct-b`; (d) `AuthExpired` makes zero retries, trips `acct-a`'s breaker immediately, maps to `InferenceUnavailable`, updates `last_error_class = "auth_expired"`, and falls back to `acct-b`.
+*   **When**: `acct-a` returns (a) `MalformedOutput` repeatedly (including stdout containing `"auth 401 429 quota"`), (b) `Timeout`, (c) non-zero exit with stderr `"usage limit exceeded"`, (d) non-zero exit with stderr `"not logged in"`, (e) non-zero exit with stderr `"There's an issue with the selected model (…)"`.
+*   **Then**: (a) `MalformedOutput` returns `InferenceFailed`, does not trip `acct-a`'s breaker, and does not fall back; (b) `Timeout` maps to `InferenceUnavailable`, trips breaker after threshold, and falls back to `acct-b` (sending upstream `"claude-sonnet-4-6"`); (c) `QuotaLimited` makes zero retries, maps to `InferenceUnavailable`, updates `last_error_class = "quota_limited"`, and falls back to `acct-b`; (d) `AuthExpired` makes zero retries, trips `acct-a`'s breaker immediately, maps to `InferenceUnavailable`, updates `last_error_class = "auth_expired"`, and falls back to `acct-b`; (e) `ModelRejected` returns `InferenceFailed`, charges nothing, does not trip the breaker, and does not fall back.
 
 ### CUJ 31: Goldfish Unverified-Tool-Isolation Gate
 *   **Given**: A `codex` (or `agy`/`custom`) profile with `allow_unverified_tool_isolation: true` and a `claude` profile with `allow_unverified_tool_isolation: false`.
-*   **When**: (a) A Goldfish agent invokes `Ask` targeting the unverified profile; (b) a Goldfish agent invokes `claude` whose fallback is the unverified profile and `claude` returns `InferenceUnavailable`.
-*   **Then**: Both attempts return `ErrorCode::CapabilityDenied` and write a critical `"SandboxDenied"` audit record (emitted once by the caller via `audit_if_sandbox_denied`); the unverified CLI is never spawned.
+*   **When**: (a) A Goldfish agent invokes `Ask` targeting the unverified profile; (b) a Goldfish agent invokes `claude` whose fallback is the unverified profile and `claude` returns `InferenceUnavailable`; (c) an operator switches a Goldfish to the unverified profile with `AgentSetModel`, and it invokes `Ask`.
+*   **Then**: All attempts return `ErrorCode::CapabilityDenied` and write a critical `"SandboxDenied"` audit record (emitted once by the caller via `audit_if_sandbox_denied`); the unverified CLI is never spawned.
 
 ### CUJ 32: Zero Raw Stderr Leakage, Budget Floor, Failed-Spawn Charge, & Calibration Guard
 *   **Given**: An Elephant with `token_budget = 200` runs `Ask` against a mock CLI that (a) reports `usage: { input_tokens: 0, output_tokens: 0 }`, and (b) writes a registered secret plus a fake `sk-ant-api03-TESTSECRETVALUE` token to stderr and exits non-zero.
@@ -144,6 +149,11 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
 *   **Given**: A temp `XDG_STATE_HOME` with a valid Omarchy `accounts/claude.json` fixture, a `.pending/` dir, a planted FIFO named `.credentials.json` (any open would hang the test), a symlinked `accounts/codex.json`, and a v4.0 client sending `protocol_version = 5` JSON omitting new v5.0 DTO fields.
 *   **When**: Operator runs `aether provider discover` (and `--json`), `aether daemon metrics --prometheus`, and sends v1–v6 requests (`0` and `7` also tested).
 *   **Then**: `discover` reads only the valid non-symlink metadata JSON (`<= 256 KiB`) via `aether_sandbox::read_regular_file_nofollow`, ignores `.pending/`, never opens the FIFO, prints `config.json` snippets with `chmod 600` / `chmod 700` guidance and Claude `seat()` caveat, and makes zero daemon RPCs. Prometheus emits 50 `aether_*` series. v1–v6 succeed with `protocol_version = 6` responses; `0` and `7` fail with `UnsupportedProtocolVersion`.
+
+### CUJ 34: Model and Effort of an Agent, a Question and a Profile
+*   **Given**: Two `claude` profiles, one with a `default_effort`, whose mock CLI answers with the model and the effort it was started with, and two `openai` profiles on loopback, one the fallback of the other. The fallback refuses `max_tokens`, as OpenAI's reasoning models do.
+*   **When**: (a) An operator spawns an agent with a model and an effort, asks it with and without choices of their own, and changes it with `AgentSetModel`, also while a turn runs and across a restart; (b) they fork and compact it, delegate to Goldfish agents and swarms, and let a trigger wake it; (c) they ask over HTTP, and the first API goes down; (d) a reasoning model uses up its tokens before it answers; (e) a level that the profile doesn't know is asked for anywhere; (f) `aetherd` starts without profiles, with `AETHER_LLM_EFFORT` or `llm_effort`.
+*   **Then**: (a), (b) every run gets the question's choice, else the agent's, else the profile's default, and whoever names a model inherits no effort; `AgentSetModel` fails with `AgentNotReady` during the turn and is saved otherwise; (c) a request with an effort has `reasoning_effort` and no `temperature`, every request has the agent's limit in a field that the model takes, and the fallback gets its own default effort; (d) the turn fails with an error that names the limit, charges the tokens and leaves no trace in the history; (e) it is refused with `InvalidRequest` and the known levels, before an approval, a rate charge or a run; (f) agents without a choice get that effort.
 
 --------------------------------------------------------------------------------
 
@@ -188,8 +198,8 @@ Existing agent `Exec` sandboxing (`BwrapSpec` / `run_sandboxed`) remains strictl
 
 *   **Workspace version**: `[workspace.package] version = "5.0.0"` in `Cargo.toml`. `git diff Cargo.lock` must show only the 5 workspace crate version bumps.
 *   **Protocol version**: `pub const PROTOCOL_VERSION: u16 = 6;` in `crates/aether-proto/src/types.rs`. `is_supported_protocol_version` accepts `1..=6`; `0` and `>= 7` return `ErrorCode::UnsupportedProtocolVersion`. Responses carry `protocol_version = 6`.
-*   **Database schema**: `STATE_SCHEMA_VERSION = 4`, `AUDIT_SCHEMA_VERSION = 1`, `SEMFS_SCHEMA_VERSION = 1`, and `BACKUP_DB_FILES` are unchanged.
-*   **Downgrade / rollback**: An older v4.0 `aetherd` exits at startup on `kind: "cli"` ("unsupported kind") and on unknown JSON keys (`deny_unknown_fields`: `model_aliases`, `cli`). Operators downgrading from v5.0 to v4.0 must remove all `kind: "cli"` profiles and v5.0 keys from `config.json` before starting the v4.0 binary. A v5.0 daemon accepts unmodified v4.0 configs and `state.db` files.
+*   **Database schema**: `STATE_SCHEMA_VERSION` goes from `4` to `5`: `ALTER TABLE agents ADD COLUMN effort TEXT`, without a `CHECK`, because one can only be changed by rebuilding the table. `AUDIT_SCHEMA_VERSION = 1`, `SEMFS_SCHEMA_VERSION = 1`, and `BACKUP_DB_FILES` are unchanged.
+*   **Downgrade / rollback**: An older v4.0 `aetherd` exits at startup on `kind: "cli"` ("unsupported kind") and on unknown JSON keys (`deny_unknown_fields`: `model_aliases`, `cli`, `default_effort`, `llm_effort`). It also refuses a `state.db` of v5. Operators downgrading from v5.0 to v4.0 must remove all `kind: "cli"` profiles and v5.0 keys from `config.json`, and restore a backup from before the upgrade. A v5.0 daemon accepts unmodified v4.0 configs and migrates v4.0 `state.db` files at its first start.
 
 ### 2. `aether-sandbox` CLI Sandbox & Shared Helpers
 
@@ -371,6 +381,7 @@ pub struct ProviderProfileConfig {
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
     pub default_model: String,
+    pub default_effort: Option<Effort>, // for every model of the profile (§7)
     #[serde(default)]
     pub models: Vec<String>,
     #[serde(default)]
@@ -410,7 +421,8 @@ Validation split:
     *   `model_aliases`: supported across all profile kinds (allows multi-endpoint `openai` or multi-account `cli` fallback sharing one upstream model string). Every key and value must pass `validate_model_name` (rejecting leading `-`). `default_model` may be an alias key. Alias keys are automatically registered in `model_to_profile` (globally unique across profiles) and included deduplicated in `ProviderProfileInfo.models`. `fallback_model: None` uses `fallback_profile.default_model`.
     *   `preset == "claude"`: requires `auth_home: Some(_)`, forbids non-empty `args`, permits `allow_unverified_tool_isolation: false`.
     *   `preset == "codex" | "agy"`: requires `auth_home: Some(_)`, forbids non-empty `args`, requires `allow_unverified_tool_isolation: true`. That is the default for `codex` only.
-    *   `preset == "custom"`: optional `auth_home`, requires `allow_unverified_tool_isolation: true`, allows static `args` containing only standalone `"{model}"` placeholders (no `{schema_file}` templating).
+    *   `preset == "custom"`: optional `auth_home`, requires `allow_unverified_tool_isolation: true`, allows static `args` containing only standalone `"{model}"` and `"{effort}"` placeholders (no `{schema_file}` templating).
+    *   `default_effort` must be one of the levels that the provider knows (§7). `ProviderRegistry::build` checks that, and that a `custom` profile with `"{effort}"` has one, because the argument would be empty otherwise.
 *   `ProviderRegistry::build` (and every spawn) runs live filesystem validation (`validate_auth_home` including cross-profile overlap checks, and `aether_sandbox::cli_bwrap` executable validation).
 
 #### 4C. `SandboxRuntime`, `ProviderBackend`, & `ProviderRegistry` (`crates/aetherd/src/providers.rs`, `daemon/mod.rs`)
@@ -453,17 +465,17 @@ Inside `ProviderRegistry`:
 
 | Preset | Verified zero-tool? | Opt-In Required | Exact argv (excluding binary) | Extra env |
 | :--- | :--- | :--- | :--- | :--- |
-| `claude` (`2.1.358`) | Yes | No | `-p --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources "" --permission-mode dontAsk --permission-prompts none --safe-mode --disable-slash-commands --no-session-persistence --output-format json --json-schema <schema_json> --model=<model>` | `DISABLE_UPDATES=1`, `DISABLE_INSTALLATION_CHECKS=1`, `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`, `CLAUDE_CODE_MAX_RETRIES=2` (+ `CLAUDE_CONFIG_DIR=/home/aether/.claude-cfg` if non-primary) |
+| `claude` (`2.1.358`) | Yes | No | `-p --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --setting-sources "" --permission-mode dontAsk --permission-prompts none --safe-mode --disable-slash-commands --no-session-persistence --output-format json --json-schema <schema_json> --model=<model> [--effort <level>]` | `DISABLE_UPDATES=1`, `DISABLE_INSTALLATION_CHECKS=1`, `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`, `CLAUDE_CODE_MAX_RETRIES=2` (+ `CLAUDE_CONFIG_DIR=/home/aether/.claude-cfg` if non-primary) |
 | `codex` (`0.180.0`) | No | No (`allow_unverified_tool_isolation: true` by default) | `exec -c check_for_update_on_startup=false -c tools.experimental_request_user_input.enabled=false -c skills.include_instructions=false -c include_permissions_instructions=false -c include_environment_context=false --ephemeral --ignore-user-config --ignore-rules --skip-git-repo-check -s read-only --web-search disabled --no-subagents --disable shell_tool --disable view_image --disable apps --disable plugins --disable statsig_gates --disable image_generation --disable goals --disable sleep_tool --json -c model_catalog_json="/tmp/aether-models.json" --output-schema /tmp/aether-schema.json -m <model> -` | `CODEX_HOME=/home/aether/.codex` |
-| `agy` (`1.6.6`) | No | `allow_unverified_tool_isolation: true` | `--no-server --disable-slash-commands --input-format stream-json --output-format stream-json --json-schema <schema_json> --model <model>` | *(none; `HOME=/home/aether`, `auth_home` at `/home/aether/.gemini`)* |
-| `custom` | No | `allow_unverified_tool_isolation: true` | Static `args` with standalone `{model}` replaced by `<model>` | `AETHER_CLI_AUTH_HOME=/home/aether/.auth` (if `auth_home` set) |
+| `agy` (`1.6.6`) | No | `allow_unverified_tool_isolation: true` | `--no-server --disable-slash-commands --input-format stream-json --output-format stream-json --json-schema <schema_json> --model <model> [--effort <level>]` | *(none; `HOME=/home/aether`, `auth_home` at `/home/aether/.gemini`)* |
+| `custom` | No | `allow_unverified_tool_isolation: true` | Static `args` with standalone `{model}` and `{effort}` replaced by `<model>` and `<level>` | `AETHER_CLI_AUTH_HOME=/home/aether/.auth` (if `auth_home` set) |
 
 *   **Never pass `--bare` to `claude`** (it disables OAuth).
 *   `CLAUDE_CODE_MAX_RETRIES=2` keeps `claude` from retrying a 401 or 429 for minutes while it holds the `auth_home` lock. Falling back is the daemon's decision.
 *   `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1` is a second safeguard beside the escaped `@` of §5A.
 *   `codex` finds the schema JSON at `/tmp/aether-schema.json` and its list of models at `/tmp/aether-models.json`. Both exist only in its sandbox (`CliSandboxSpec.files`).
 *   `codex` has no switch for all of its tools, only one per feature (`codex features list`). `--disable` takes away its shell, which could read its login, and the apps and plugins that the user connected to their ChatGPT account, which it offers only with a ChatGPT login. `statsig_gates` lets OpenAI switch on other features.
-*   No switch takes away the tools that come with a model. In Codex's own list, most models have `exec`, which runs scripts that can use other tools. So `codex` gets a list with nothing but `<model>`: `"tool_mode": "direct"` in place of `exec`, `"shell_type": "disabled"`, no `experimental_supported_tools`, and the `instructions` of §5A in place of its own. With that, its requests offer no tools, and they are about 30 KB smaller. The other `-c` options leave out a tool that asks the user, and texts about skills, permissions and the working directory.
+*   No switch takes away the tools that come with a model. In Codex's own list, most models have `exec`, which runs scripts that can use other tools. So `codex` gets a list with nothing but `<model>`: `"tool_mode": "direct"` in place of `exec`, `"shell_type": "disabled"`, no `experimental_supported_tools`, and the `instructions` of §5A in place of its own. With that, its requests offer no tools, and they are about 30 KB smaller. The list also sets `default_reasoning_level` to the effort, or to `medium` if nobody chose one, because `codex` asks for no reasoning level if the list has none. The other `-c` options leave out a tool that asks the user, and texts about skills, permissions and the working directory.
 *   `codex` doesn't start if it doesn't know a name after `--disable` or an option after `-c`.
 *   Emit `tracing::warn!` at daemon startup whenever any profile enables `allow_unverified_tool_isolation: true`.
 *   `agy` gets no `-p`, which would take the next argument as the prompt. `--input-format stream-json` reads one event per line from stdin and requires `--output-format stream-json`. `CliInferenceProvider` sends a single `{"event":"user","message":{"role":"user","content":[{"type":"text","text":...}]}}` whose text is the serialized `aether-cli-v1` JSON.
@@ -552,12 +564,13 @@ Hand-rolled validation (`serde_json::Value`, zero new crates):
 #### 5C. `CliFailureClass`, Precedence & Error Matrix
 
 Strict evaluation precedence when multiple signals occur:
-`Cancelled` > `Timeout` > `SpawnError` > `LockTimeout` > `OutputTruncated` > `AuthExpired` > `QuotaLimited` > `NonZeroExit` > `MalformedOutput`.
+`Cancelled` > `Timeout` > `SpawnError` > `LockTimeout` > `OutputTruncated` > `AuthExpired` > `QuotaLimited` > `ModelRejected` > `NonZeroExit` > `MalformedOutput`.
 
-Lowercase phrase matchers run **only** on `stderr` and structured vendor error fields (§5B) — **never** on raw model stdout. `QUOTA_MARKERS` and `AUTH_MARKERS` in `cli_provider.rs` hold the full lists, collected from the verified CLI versions:
+Lowercase phrase matchers run **only** on `stderr` and structured vendor error fields (§5B) — **never** on raw model stdout. `QUOTA_MARKERS`, `AUTH_MARKERS` and `MODEL_MARKERS` in `cli_provider.rs` hold the full lists, collected from the verified CLI versions:
 *   `QuotaLimited`: for example `"status 429"`, `"rate limit"`, `"usage limit"`, `"hit your"`, `"quota exceeded"`, `"resource_exhausted"`, `"credit balance is too low"`.
 *   `AuthExpired`: for example `"status 401"`, `"unauthorized"`, `"not logged in"`, `"not signed in"`, `"authentication_error"`, `"token expired"`, `"invalid api key"`.
-*   A vendor error that matches neither list is `NonZeroExit`, or `MalformedOutput` after exit code 0.
+*   `ModelRejected`: the model doesn't exist, the plan doesn't have it, or it lacks the effort level. For example `"issue with the selected model"`, `"model is not supported"`, `"invalid model selection"`, `"reasoning.effort"`.
+*   A vendor error that matches none of the lists is `NonZeroExit`, or `MalformedOutput` after exit code 0.
 
 | `CliFailureClass` | Retries | `KernelError` | Breaker | Fallback Eligible |
 | :--- | :---: | :--- | :--- | :---: |
@@ -568,6 +581,7 @@ Lowercase phrase matchers run **only** on `stderr` and structured vendor error f
 | `OutputTruncated` | 0 | `InferenceFailed` | No | No |
 | `AuthExpired` | 0 | `InferenceUnavailable` | Yes (immediate open) | Yes |
 | `QuotaLimited` | 0 | `InferenceUnavailable` | Yes (threshold) | Yes |
+| `ModelRejected` | 0 | `InferenceFailed` | No | No |
 | `NonZeroExit` | 0 | `InferenceFailed` | No | No |
 | `MalformedOutput` | 0 | `InferenceFailed` | No | No |
 
@@ -579,7 +593,7 @@ Add one shared helper in `aetherd/src/daemon/ask.rs` (`pub(crate) fn compute_ste
 *   Reuses `measure_prompt_chars(req)` plus response `content` and serialized `tool_calls` char count, converted via `aether_kernel::vcm::estimate_tokens_with_milli(..., DEFAULT_CHARS_PER_TOKEN_MILLI)` (minimum `1` for any non-empty call).
 *   If `provider_kind == "cli"`, returns `reported.max(kernel_est)`; otherwise returns `reported`.
 *   Called from **both** `daemon/ask.rs` and `daemon/vcm_rpc.rs`.
-*   When a CLI spawn ran and failed with `MalformedOutput`, `OutputTruncated`, `NonZeroExit`, or `Timeout`, `charge_failed_cli_runs` charges the serialized prompt estimate (`measure_prompt_chars` at `DEFAULT_CHARS_PER_TOKEN_MILLI`) against `token_budget_used` in both files, so repeated failing loops cannot burn subscription quota for zero budget cost. They call it as soon as the run has failed, in the `authorize_fallback` closure or with the `RoutedError`. The charge counts at once, and a supervisor task saves it even if the turn ends. A cancelled run is not charged.
+*   When a CLI spawn ran and failed with `MalformedOutput`, `OutputTruncated`, `NonZeroExit`, or `Timeout`, `charge_failed_cli_runs` charges the serialized prompt estimate (`measure_prompt_chars` at `DEFAULT_CHARS_PER_TOKEN_MILLI`) against `token_budget_used` in both files, so repeated failing loops cannot burn subscription quota for zero budget cost. They call it as soon as the run has failed, in the `authorize_fallback` closure or with the `RoutedError`. The charge counts at once, and a supervisor task saves it even if the turn ends. A cancelled run is not charged, and neither is a `ModelRejected` one, because the vendor refused it before the model read anything.
 *   Keep `chars_per_token_milli` calibration gated to `matches!(routed.provider_kind, "openai" | "cassette")` in `ask.rs` (and skipped in `vcm_rpc.rs`).
 
 ### 6. Observability, Wire DTOs, Metrics & Client-Side `aether provider discover`
@@ -587,6 +601,7 @@ Add one shared helper in `aetherd/src/daemon/ask.rs` (`pub(crate) fn compute_ste
 #### 6A. Wire DTOs (`crates/aether-proto/src/types.rs`)
 
 *   `ProviderProfileInfo`: append `#[serde(default)] pub unverified_tool_isolation: bool` and `#[serde(default)] pub last_error_class: Option<String>` (never expose host `auth_home` or `binary` paths). `aether-cli` `ProviderList` appends two columns: `UNVERIFIED` (`bool`) and `LAST_ERR` (`last_error_class.as_deref().unwrap_or("-")`).
+*   `Effort` and the fields that hold it: see §7.
 *   `MetricsSnapshot`: append 4 `#[serde(default)]` scalar `u64` fields (**42 -> 46 fields / 46 -> 50 Prometheus `aether_*` series**):
     *   `cli_spawns_total` -> `aether_cli_spawns_total` (`counter`)
     *   `cli_failures_total` -> `aether_cli_failures_total` (`counter`)
@@ -601,6 +616,8 @@ The supervisor task writes one entry per run via `audit.log_critical(AuditEntry 
   "profile": "<profile_name>",
   "preset": "claude",
   "binary_basename": "claude",
+  "model": "sonnet",
+  "effort": "high",
   "failure_class": null,
   "exit_code": 0,
   "duration_ms": 142,
@@ -634,7 +651,36 @@ Add `Discover` (with the global `--json` flag) under `ProviderCommand` in `crate
     *   Check only whether the login file exists, and warn if it does not. `agy` keeps its login in the system keyring by default, which the sandbox can't reach.
     *   Validate candidate `auth_home` paths (absolute, non-symlink, `<= 0o700`, disjoint from `$HOME`/`/`) before emitting them in snippets.
     *   For Claude, resolve candidate path from `account.login` (else `~/.claude` if `id == seated`, else `<accounts_root>/claude/.primary` if `primary`, else `account.home`) and emit an explicit warning that Omarchy's `seat()` moves Claude logins on switch.
-*   Output: human mode prints detected binaries, metadata-only accounts, `config.json` snippet with a `default_provider` (leaving `allow_unverified_tool_isolation: false` for `agy`, placeholders for a model or `auth_home` that only the user can choose, and `model_aliases` when one vendor has several accounts, each with a profile name of its own), `chmod 600 <config.json>` and `chmod 700 <auth_home>` reminders, `--share-net` warning, and Claude `seat()` caveat. `--json` emits `{ "binaries": [...], "accounts": [...], "config_snippet": {...}, "warnings": [...] }`.
+*   Output: human mode prints detected binaries, metadata-only accounts, `config.json` snippet with a `default_provider` (leaving `allow_unverified_tool_isolation: false` for `agy`, placeholders for a model or `auth_home` that only the user can choose, the names that `claude` has for its current models, and `model_aliases` when one vendor has several accounts, each with a profile name of its own), `chmod 600 <config.json>` and `chmod 700 <auth_home>` reminders, `--share-net` warning, and Claude `seat()` caveat. `--json` emits `{ "binaries": [...], "accounts": [...], "config_snippet": {...}, "warnings": [...] }`.
+
+### 7. Model & Effort Selection
+
+Whoever comes first in this list decides, for the model and for the effort:
+1.  The question or task: `model` and `effort` of `Ask`, `VcmCompact`, `AgentFork`, `DelegateGoldfish` and `SwarmTaskSpec`.
+2.  The agent: `AgentInfo.model` and `AgentInfo.effort`, from `SpawnAgent` or `AgentSetModel`. A fork and a delegated child start with those of their source or parent.
+3.  The provider profile of the model: `default_model` and `default_effort`. A provider without a profile has `AETHER_LLM_MODEL` and `AETHER_LLM_EFFORT`, or `llm_model` and `llm_effort` in the config file.
+
+*   **`Effort`** (`aether-proto/src/types.rs`) has the levels `none` (`Off`), `minimal`, `low`, `medium`, `high`, `xhigh` and `max`. `ProviderProfileInfo.default_effort` and `ProviderProfileInfo.efforts` tell a client what it can choose.
+*   **`ModelChoice::or`** (`aether-kernel/src/infer.rs`) puts 1 before 2. A choice that names a model takes no effort from the agent, not even if it names the agent's own model. The agent's level may not exist for the other model, or cost more than the user expects there. It is also the way back to the default.
+*   **`ProviderRegistry::resolve`** (`aetherd/src/providers.rs`) adds 3, and refuses a level that the profile doesn't know with `InvalidRequest` and a list of those it does. Every handler calls it before it asks for an approval, charges a rate limit or starts a run.
+*   **A fallback** runs with the `default_effort` of its own profile, because the chosen one belongs to the other model.
+*   **`AgentSetModel { agent_id, model, effort }`** needs at least one of the two. It works for both roles in the states `Ready`, `Paused`, `Interrupted` and `Preempted`, and fails with `AgentNotReady` in any other. It saves `agents.model` and `agents.effort`, answers with `AgentUpdated`, and writes the audit entry and event `AgentModelSet`. The Goldfish gate (invariant 8) is checked on every request, so a new model is no way around it.
+*   **The tools of an agent** (`delegate_goldfish`, `delegate_swarm`) have no `effort` parameter. How much a model may think is for the user to decide.
+*   **Approvals** name the model and the effort (`infer model=opus effort=high …`), and hold for these only.
+
+| Provider | Levels | How a level is passed on | Without one |
+| :--- | :--- | :--- | :--- |
+| `openai` | All | `reasoning_effort`, and no `temperature`, which some models that think refuse | The API decides |
+| `claude` | `low` to `max` | `--effort <level>`. If the model lacks it, the CLI takes the next lower one | The CLI decides |
+| `codex` | All | `default_reasoning_level` in its list of models (§4D) | `medium` |
+| `agy` | All but `minimal` | `--effort <level>`. If the model lacks it, the CLI refuses | The CLI decides |
+| `custom` | All if `args` have `{effort}`, else none | In place of `{effort}` | Not possible with `{effort}`, which needs a `default_effort` |
+| `cassette` | All | To the provider that it records. Its recordings are looked up by it too | As the recorded provider |
+| `deterministic` | All | Ignored | |
+
+On an HTTP API, `max_tokens_per_turn` goes out as `max_tokens`. OpenAI's models that think refuse that with a 400 that names `max_completion_tokens`. `OpenAiCompatProvider` then repeats the request with this field and without a `temperature`, and if that works, does so from the start for this model. No other model gets `max_completion_tokens`, because some servers document only `max_tokens`, and one that ignores the newer field would leave the agent without a limit.
+
+Thinking counts towards `max_tokens_per_turn` on an HTTP API. If a model uses all of it up before it answers, `InferenceResponse::ran_out_before_answer` is true. The turn then charges the tokens and fails with an error that names the limit, instead of ending with an empty answer. `VcmCompact` gives the same as its `reason`.
 
 --------------------------------------------------------------------------------
 
@@ -653,6 +699,8 @@ Add `Discover` (with the global `--json` flag) under `ProviderCommand` in `crate
 | A vendor CLI replaces `@path` in its prompt with that file | Any text an agent reads could pull the CLI's login into the conversation | Escape every `@` in the request (§5A); set `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`. |
 | An agent that may write where a CLI, `bwrap`, `systemd-run` or the config file is replaces it | Its code runs outside its own sandbox | Refuse such capabilities (invariant 13); pass files from memory (§2C). Files that a program loads itself, and hard links, are not covered. |
 | All agents on a profile share its `auth_home` | A CLI that saves conversations there passes them from one agent to the next | `claude` and `codex` are told not to save sessions (§4D); `masked_dirs` cover what `agy` saves (§3B). What a `custom` CLI saves is up to the operator. |
+| A server ignores `max_completion_tokens` | An agent has no limit per turn there | Only a model that refuses `max_tokens` and asks for it gets it (§7). |
+| `claude` ignores an effort level that it doesn't know | The user pays for, or waits on, something other than what they chose | `resolve` refuses it (§7). |
 | Host interactive CLI vs `aetherd` OAuth refresh race | Advisory `flock` only serializes cooperating `aetherd` instances | Recommend dedicated `auth_home` directories for `aetherd`; `AuthExpired` trips circuit immediately with zero retries. |
 
 --------------------------------------------------------------------------------
@@ -665,6 +713,7 @@ Add `Discover` (with the global `--json` flag) under `ProviderCommand` in `crate
 *   **Persistent CLI worker pool (`stream-json` / `acp` / `app-server`)**: Rejected for v5.0 — risks cross-agent context leaks and orphaned stateful daemons.
 *   **Allowing `codex`/`agy`/`custom` for Goldfish**: Rejected — violates `is_goldfish_allowed_scope` containment guarantees.
 *   **Using `jsonschema` crate**: Rejected — violates zero-new-dependencies invariant.
+*   **Listing the effort levels of every model in the config**: Rejected — out of date with every new model. The vendor knows them, and its refusal is reported as `model_rejected`.
 *   **`--unshare-net` vendor-allowlist proxy**: Deferred to Future Improvements (requires per-vendor domain allowlist maintenance and proxy forwarding).
 
 --------------------------------------------------------------------------------
@@ -673,7 +722,7 @@ Add `Discover` (with the global `--json` flag) under `ProviderCommand` in `crate
 
 *   **Security & Containment**: Separate `CliSandboxSpec`; 60-insn cBPF refusing `AF_UNIX` except `SOCK_STREAM` pairs; `open_confined_dir` + `LOCK_UN`; Goldfish denied unverified isolation; zero raw stderr/stdout leakage; zero new Cargo deps; safe `aether-proto`/`aether-kernel`.
 *   **Performance & Latency**: Ephemeral ~317–378 MB ELF spawns add cold-start latency per inference step and serialize per `auth_home`. `lock_timeout_ms` and `timeout_ms` both default to `120 s`.
-*   **Rollout & Rollback**: Backward compatible with `protocol_version = 1..=6` and `state.db` v4. Rollback requires removing `kind: "cli"` profiles and v5.0 keys (`model_aliases`, `cli`) from `config.json` before downgrading `aetherd` to `4.0.0`.
+*   **Rollout & Rollback**: Backward compatible with `protocol_version = 1..=6` and `state.db` v4, which is migrated to v5. Rollback to `4.0.0` requires a backup from before the upgrade, and removing `kind: "cli"` profiles and v5.0 keys (`model_aliases`, `cli`, `default_effort`, `llm_effort`) from `config.json`.
 
 --------------------------------------------------------------------------------
 
@@ -712,6 +761,12 @@ Add `Discover` (with the global `--json` flag) under `ProviderCommand` in `crate
 ### Wave 4: Offline Verification
 16. `crates/aetherd/tests/e2e_os.rs` (**Modify**): Update protocol assertions (`:5144-5160, :7985`); add `v5_cuj26`..`v5_cuj32` using a mock Python CLI inside real `bwrap --share-net` + seccomp + cgroup v2 scopes.
 17. `crates/aether-cli/tests/e2e_cli.rs` (**Modify**): Update series count assertions (`:1300, :1839` `46 -> 50`); add `v5_cuj33` (`aether provider discover [--json]`, FIFO non-read proof, symlinked registry refusal, protocol `1..=6` check).
+
+### Wave 5: Model & Effort Selection (§7)
+18. `crates/aether-proto/src/{types,syscall}.rs`, `crates/aether-kernel/src/{infer,sched,lib}.rs` (**Modify**): Add `Effort`, its fields and `AgentSetModel`; add `ModelChoice`, `set_model` and `prepare_set_model`/`commit_set_model`.
+19. `crates/aetherd/src/{config,lib,main,migrations,state,openai,cli_provider,providers}.rs`, `crates/aetherd/src/daemon/*.rs` (**Modify**): Add `default_effort`, `AETHER_LLM_EFFORT`, `state.db` v5, the arguments of each provider, `ModelRejected`, `resolve` and `handle_agent_set_model`.
+20. `crates/aether-cli/src/{main,format,discover}.rs` (**Modify**): Add `--effort`, `agent set-model` and the new columns.
+21. `crates/aetherd/tests/e2e_os.rs`, `crates/aether-cli/tests/e2e_cli.rs` (**Modify**): Add `v5_cuj34`.
 
 ### Verification Commands
 

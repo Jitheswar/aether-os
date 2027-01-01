@@ -13,6 +13,8 @@
 #   AETHER_LLM_BASE_URL=https://api.example.com/v1
 #   AETHER_LLM_API_KEY=...
 #   AETHER_LLM_MODEL=gpt-4o-mini
+#   # Only for a model that thinks before it answers:
+#   AETHER_LLM_EFFORT=medium
 
 [Unit]
 Description=AetherOS v5.0 User-Space AI Kernel Daemon

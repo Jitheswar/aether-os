@@ -1,6 +1,8 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
+use aether_kernel::infer::ModelChoice;
+use aether_kernel::sched::is_quiescent;
 use aether_kernel::KernelError;
 use aether_proto::{AgentId, AgentRole, AgentState, ErrorCode, ProtocolError, ResponsePayload};
 use serde_json::json;
@@ -60,13 +62,7 @@ pub(crate) async fn handle_agent_top_up_budget(
                 "AgentTopUpBudget is only permitted for root agents",
             ));
         }
-        if !matches!(
-            agent.state,
-            AgentState::Ready
-                | AgentState::Paused
-                | AgentState::Interrupted
-                | AgentState::Preempted
-        ) {
+        if !is_quiescent(agent.state) {
             return Err(map_kernel_err(KernelError::AgentNotReady {
                 agent_id,
                 state: agent.state,
@@ -127,6 +123,47 @@ pub(crate) async fn handle_agent_top_up_budget(
         added_tokens: add_tokens,
         resumed: actual_resumed,
     })
+}
+
+/// Handles `SyscallRequest::AgentSetModel`.
+///
+/// Whether the agent may use the model is checked with every question, as for a model that it was
+/// created with.
+pub(crate) async fn handle_agent_set_model(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    agent_id: AgentId,
+    asked: ModelChoice,
+) -> Result<ResponsePayload, ProtocolError> {
+    let _mut = ctx.mutation_lock.lock().await;
+    let now = read_now_ms(ctx, actor_uid);
+    let choice = lock_kernel(&ctx.kernel)?
+        .prepare_set_model(agent_id, asked)
+        .map_err(map_kernel_err)?;
+    ctx.provider_registry
+        .resolve(&choice)
+        .map_err(map_kernel_err)?;
+
+    let st = ctx.state.clone();
+    let saved = choice.clone();
+    tokio::task::spawn_blocking(move || st.persist_agent_model(agent_id, &saved, now))
+        .await
+        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
+        .map_err(map_kernel_err)?;
+
+    let agent = lock_kernel(&ctx.kernel)?
+        .commit_set_model(agent_id, choice, now)
+        .map_err(map_kernel_err)?;
+
+    audit_critical(
+        ctx,
+        actor_uid,
+        Some(agent_id),
+        "AgentModelSet",
+        json!({ "model": agent.model, "effort": agent.effort }),
+    )
+    .await?;
+    Ok(ResponsePayload::AgentUpdated(agent))
 }
 
 /// Handles `SyscallRequest::AuditQuery`.

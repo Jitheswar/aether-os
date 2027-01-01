@@ -238,7 +238,7 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             vcm,
         } => {
             let mut out = format!(
-                "AGENT_ID: {}\nNAME: {}\nROLE: {:?}\nPARENT: {}\nSTATE: {:?}\nPRIORITY: {}\nBUDGET: {}/{}\nTURN: {}\nMODEL: {}",
+                "AGENT_ID: {}\nNAME: {}\nROLE: {:?}\nPARENT: {}\nSTATE: {:?}\nPRIORITY: {}\nBUDGET: {}/{}\nTURN: {}\nMODEL: {}\nEFFORT: {}",
                 agent.agent_id,
                 agent.name,
                 agent.role,
@@ -248,7 +248,8 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
                 agent.token_budget_used,
                 agent.token_budget_total,
                 agent.current_turn,
-                opt_display(&agent.model)
+                opt_display(&agent.model),
+                opt_display(&agent.effort)
             );
             out.push_str("\n\nCAPABILITIES:\n");
             out.push_str(&format_cap_table(capabilities));
@@ -257,14 +258,16 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
             out
         }
         ResponsePayload::AgentUpdated(agent) => format!(
-            "AGENT_ID: {}\nNAME: {}\nROLE: {:?}\nSTATE: {:?}\nBUDGET: {}/{}\nTURN: {}",
+            "AGENT_ID: {}\nNAME: {}\nROLE: {:?}\nSTATE: {:?}\nBUDGET: {}/{}\nTURN: {}\nMODEL: {}\nEFFORT: {}",
             agent.agent_id,
             agent.name,
             agent.role,
             agent.state,
             agent.token_budget_used,
             agent.token_budget_total,
-            agent.current_turn
+            agent.current_turn,
+            opt_display(&agent.model),
+            opt_display(&agent.effort)
         ),
         ResponsePayload::AgentsKilled {
             terminated_agents,
@@ -935,11 +938,17 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
                         (Some(fp), None) => fp.clone(),
                         _ => "-".to_string(),
                     };
+                    let efforts: Vec<&str> = p.efforts.iter().map(|e| e.as_str()).collect();
                     vec![
                         p.name.clone(),
                         p.kind.clone(),
                         p.default_model.clone(),
                         p.models.join(","),
+                        opt_display(&p.default_effort),
+                        match efforts[..] {
+                            [] => "-".to_string(),
+                            _ => efforts.join(","),
+                        },
                         p.is_default.to_string(),
                         p.circuit_open.to_string(),
                         fallback,
@@ -954,6 +963,8 @@ pub fn format_response(payload: &ResponsePayload, json: bool) -> String {
                     "KIND",
                     "DEFAULT_MODEL",
                     "MODELS",
+                    "DEFAULT_EFFORT",
+                    "EFFORTS",
                     "DEFAULT",
                     "CIRCUIT_OPEN",
                     "FALLBACK",
@@ -1053,12 +1064,13 @@ fn format_agent_table(agents: &[AgentInfo]) -> String {
                 format!("{}/{}", a.token_budget_used, a.token_budget_total),
                 a.priority.to_string(),
                 opt_display(&a.model),
+                opt_display(&a.effort),
             ]
         })
         .collect::<Vec<_>>();
     render_table(
         &[
-            "ID", "NAME", "ROLE", "PARENT", "STATE", "BUDGET", "PRIORITY", "MODEL",
+            "ID", "NAME", "ROLE", "PARENT", "STATE", "BUDGET", "PRIORITY", "MODEL", "EFFORT",
         ],
         &rows,
     )
@@ -1373,9 +1385,10 @@ mod tests {
     use aether_proto::{
         AgentId, AgentPruneResult, AgentRole, AgentState, ApprovalId, ApprovalStatus, AskOutcome,
         AuditCheckpointRecord, AuditEntryView, AuditVerifyResult, BackupFileEntry, BackupManifest,
-        CapId, CheckpointId, DaemonStatus, ErrorCode, HealthReport, LatencyStats, MessageRole,
-        PageId, ProviderHealth, ProviderProfileInfo, PruneSkippedAgent, SandboxCapabilities,
-        SecretMetadata, SemFsHit, SwarmId, TriggerId, TriggerState, VcmCompactResult, VcmZone,
+        CapId, CheckpointId, DaemonStatus, Effort, ErrorCode, HealthReport, LatencyStats,
+        MessageRole, PageId, ProviderHealth, ProviderProfileInfo, PruneSkippedAgent,
+        SandboxCapabilities, SecretMetadata, SemFsHit, SwarmId, TriggerId, TriggerState,
+        VcmCompactResult, VcmZone,
     };
     use uuid::Uuid;
 
@@ -1394,6 +1407,7 @@ mod tests {
             created_at_ms: 1000,
             updated_at_ms: 2000,
             model: None,
+            effort: None,
         }
     }
 
@@ -2234,6 +2248,8 @@ mod tests {
                 fallback_model: None,
                 unverified_tool_isolation: false,
                 last_error_class: None,
+                default_effort: None,
+                efforts: vec![],
             },
             ProviderProfileInfo {
                 name: "primary".into(),
@@ -2246,6 +2262,8 @@ mod tests {
                 fallback_model: Some("fast-1".into()),
                 unverified_tool_isolation: true,
                 last_error_class: Some("quota_limited".into()),
+                default_effort: Some(Effort::High),
+                efforts: vec![Effort::Low, Effort::High],
             },
         ]);
         let p_out = format_response(&providers, false);
@@ -2254,6 +2272,8 @@ mod tests {
             "KIND",
             "DEFAULT_MODEL",
             "MODELS",
+            "DEFAULT_EFFORT",
+            "EFFORTS",
             "DEFAULT",
             "CIRCUIT_OPEN",
             "FALLBACK",
@@ -2264,6 +2284,7 @@ mod tests {
         }
         assert!(p_out.contains("fast:fast-1"));
         assert!(p_out.contains("smart-1,smart-2"));
+        assert!(p_out.contains("low,high"));
         assert!(p_out.contains("quota_limited"));
         assert!(p_out.contains("true"));
         assert_eq!(
@@ -2273,9 +2294,12 @@ mod tests {
 
         let mut agent = sample_agent();
         agent.model = Some("smart-1".into());
+        agent.effort = Some(Effort::Xhigh);
         let agents_out = format_response(&ResponsePayload::AgentList(vec![agent.clone()]), false);
         assert!(agents_out.lines().next().unwrap().contains("MODEL"));
         assert!(agents_out.contains("smart-1"));
+        assert!(agents_out.lines().next().unwrap().contains("EFFORT"));
+        assert!(agents_out.contains("xhigh"));
 
         let inspect_out = format_response(
             &ResponsePayload::AgentInspected {
@@ -2285,7 +2309,10 @@ mod tests {
             },
             false,
         );
-        assert!(inspect_out.contains("MODEL: smart-1"));
+        assert!(inspect_out.contains("MODEL: smart-1\nEFFORT: xhigh"));
+
+        let updated_out = format_response(&ResponsePayload::AgentUpdated(agent.clone()), false);
+        assert!(updated_out.contains("MODEL: smart-1\nEFFORT: xhigh"));
 
         let topup = ResponsePayload::AgentBudgetToppedUp {
             agent,
