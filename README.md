@@ -196,6 +196,7 @@ A `"kind": "cli"` profile answers each inference step by running the vendor's ow
 
 Before you rely on it:
 
+- Every step also carries the CLI's own instructions: about 5,000 tokens with `claude`, and more with `codex`. The default `--token-budget` of 4,096 is used up after one step, so give such an agent more, for example 40,000.
 - Every inference step counts against your plan. When the plan's limit is reached, the daemon uses the profile's `fallback_provider`, if it has one and the agent's `Infer` capability allows its model.
 - The sandbox shares the host's network. The CLI can reach `localhost` and your LAN, and the daemon's SSRF checks don't cover it.
 - `claude` runs with its built-in tools off. `agy`, `codex` and `custom` offer no such guarantee, so their profiles need `"allow_unverified_tool_isolation": true` under `cli`, and Goldfish agents can't use them. `codex` runs without its shell and without the apps connected to your ChatGPT account, such as your mail. If it reports that it used another tool of its own, the daemon drops its answer. Whatever such a CLI leaves in its login directory is there for the next run, which can be another agent's. The exception is the conversations that `agy` saves: each run gets empty directories for them, which are thrown away afterwards.
