@@ -109,7 +109,28 @@ mkdir -m 0700 -p /tmp/aether-state
 ./target/release/aetherd --state-dir /tmp/aether-state --log-format json
 ```
 
-With a `0o600` config file (supporting `default_provider` and `providers` profiles with `api_key_env`) and optional HMAC audit key:
+With a `0o600` config file (supporting `default_provider` and `providers` profiles with `api_key_env` only—never raw API keys) and optional HMAC audit key:
+
+```json
+{
+  "default_provider": "primary",
+  "providers": {
+    "primary": {
+      "kind": "openai",
+      "base_url": "https://api.example.com/v1",
+      "api_key_env": "OPENAI_API_KEY",
+      "default_model": "gpt-4o-mini",
+      "models": ["gpt-4o-mini"],
+      "fallback_provider": "offline",
+      "fallback_model": "deterministic"
+    },
+    "offline": {
+      "kind": "deterministic",
+      "default_model": "deterministic"
+    }
+  }
+}
+```
 
 ```bash
 chmod 0600 ~/.config/aetheros/config.json ~/.config/aetheros/audit.key
@@ -184,7 +205,9 @@ install -Dm755 target/release/aetherd ~/.local/bin/aetherd
 install -Dm755 target/release/aether ~/.local/bin/aether
 mkdir -p ~/.config/systemd/user ~/.config/aetheros
 cp deploy/aetherd.service ~/.config/systemd/user/aetherd.service
-# Optional OpenAI env file (must stay 0600):
+# Optional env file (must stay 0600):
+#   Can supply AETHER_CONFIG and api_key_env vars for config.json profiles,
+#   or legacy single-provider AETHER_LLM_* vars.
 #   install -m 0600 /dev/null ~/.config/aetheros/env
 systemctl --user daemon-reload
 systemctl --user enable --now aetherd.service
@@ -252,6 +275,7 @@ systemctl --user enable --now aetherd.service
   - [`docs/designs/reviews/v1_04_resolution.md`](./docs/designs/reviews/v1_04_resolution.md)
   - [`docs/designs/reviews/v1_05_drift_report.md`](./docs/designs/reviews/v1_05_drift_report.md)
 - AetherOS v0.1 specification: [`docs/designs/aether-os.md`](./docs/designs/aether-os.md)
+- AetherOS v0.1 concepts brief: [`concepts_brief.md`](./concepts_brief.md)
 - AetherOS v0.1 review logs:
   - [`docs/designs/reviews/01_zoom_out.md`](./docs/designs/reviews/01_zoom_out.md)
   - [`docs/designs/reviews/02_comprehension.md`](./docs/designs/reviews/02_comprehension.md)

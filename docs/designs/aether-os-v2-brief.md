@@ -2,7 +2,7 @@
 
 *   **Author:** Jitheswar
 *   **Date:** 2026-12-31
-*   **Status:** Draft (Pending Goldfish Spec Reviews)
+*   **Status:** Finalized (Frozen into [aether-os-v2.md](./aether-os-v2.md) — see [v2_04_resolution.md](./reviews/v2_04_resolution.md))
 *   **Target Spec:** [aether-os-v2.md](./aether-os-v2.md)
 
 --------------------------------------------------------------------------------

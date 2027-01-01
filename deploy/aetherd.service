@@ -1,16 +1,21 @@
-# AetherOS v1.0 hardened systemd --user service unit
+# AetherOS v4.0 hardened systemd --user service unit
 # Install:
 #   mkdir -p ~/.config/systemd/user ~/.config/aetheros
 #   cp deploy/aetherd.service ~/.config/systemd/user/aetherd.service
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now aetherd.service
-# Optional secrets/env (chmod 0600 ~/.config/aetheros/env):
+# Optional config/secrets env (chmod 0600 ~/.config/aetheros/env):
+#   # Preferred v4.0 multi-provider config (file must be 0600):
+#   AETHER_CONFIG=/path/to/config.json
+#   # Referenced by ProviderProfileConfig.api_key_env in config.json:
+#   # OPENAI_API_KEY=...
+#   # Or legacy single-provider settings:
 #   AETHER_LLM_BASE_URL=https://api.example.com/v1
 #   AETHER_LLM_API_KEY=...
 #   AETHER_LLM_MODEL=gpt-4o-mini
 
 [Unit]
-Description=AetherOS v1.0 User-Space AI Kernel Daemon
+Description=AetherOS v4.0 User-Space AI Kernel Daemon
 Documentation=https://github.com/Jitheswar/aether-os
 After=default.target
 
