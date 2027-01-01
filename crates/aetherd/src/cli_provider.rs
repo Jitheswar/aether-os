@@ -1,11 +1,9 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::future::Future;
-use std::io::Write;
 use std::ops::RangeInclusive;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -486,37 +484,6 @@ fn is_primary_claude_dir(canon_auth: &Path, real_home: Option<&Path>) -> bool {
     };
     let canon_home = fs::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
     canon_auth.parent() == Some(canon_home.as_path())
-}
-
-/// RAII `0o700` temp directory created under `std::env::temp_dir()` for staging the
-/// `codex --output-schema` file (`tempfile` is only a dev-dependency).
-struct SchemaTempDir {
-    path: PathBuf,
-}
-
-impl SchemaTempDir {
-    fn create() -> std::io::Result<Self> {
-        let path = std::env::temp_dir().join(format!("aether-schema-{}", Uuid::new_v4().simple()));
-        fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self { path })
-    }
-
-    fn write_schema(&self, schema_json: &str) -> std::io::Result<PathBuf> {
-        let path = self.path.join("schema.json");
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)?
-            .write_all(schema_json.as_bytes())?;
-        Ok(path)
-    }
-}
-
-impl Drop for SchemaTempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
 }
 
 /// Read-only mount of `~/.claude.json`, which Claude Code keeps beside `~/.claude`.
@@ -1034,9 +1001,8 @@ struct Invocation {
     args: Vec<String>,
     env: Vec<(String, String)>,
     binds: Vec<BindMount>,
+    files: Vec<(PathBuf, Vec<u8>)>,
     masked_dirs: Vec<PathBuf>,
-    /// Keeps the `codex` schema file in place while the CLI runs.
-    _schema_dir: Option<SchemaTempDir>,
 }
 
 /// Inference provider that runs an official vendor CLI, and with it the user's subscription,
@@ -1233,7 +1199,7 @@ impl CliInferenceProvider {
             tracing::warn!(profile = %self.profile_name, %error, "CLI sandbox could not run");
             CliFailureClass::SpawnError
         };
-        let invocation = self.invocation(req).map_err(|e| spawn_error(&e))?;
+        let invocation = self.invocation(req);
         let stdin = encode_stdin(self.config.preset, req);
         let stdin_bytes = stdin.len();
         let spec = CliSandboxSpec {
@@ -1243,6 +1209,7 @@ impl CliInferenceProvider {
             args: invocation.args,
             env: invocation.env,
             binds: invocation.binds,
+            files: invocation.files,
             tmpfs_dirs: vec![CLI_SYNTHETIC_HOME.into(), CLI_SYNTHETIC_WORKDIR.into()],
             masked_dirs: invocation.masked_dirs,
             workdir: CLI_SYNTHETIC_WORKDIR.into(),
@@ -1323,7 +1290,7 @@ impl CliInferenceProvider {
     }
 
     /// Builds the arguments, environment and mounts for one run.
-    fn invocation(&self, req: &InferenceRequest) -> std::io::Result<Invocation> {
+    fn invocation(&self, req: &InferenceRequest) -> Invocation {
         let model = req.model.as_str();
         let schema = if req.tools.is_empty() {
             CLI_TEXT_ONLY_SCHEMA_JSON
@@ -1339,9 +1306,9 @@ impl CliInferenceProvider {
         };
         let login_path = format!("{CLI_SYNTHETIC_HOME}/{login_dir}");
         let mut binds = Vec::new();
+        let mut files = Vec::new();
         let mut masked_dirs = Vec::new();
         let mut env: Vec<(&str, &str)> = Vec::new();
-        let mut schema_dir = None;
         if let Some(auth_home) = &self.canonical_auth_home {
             binds.push(BindMount {
                 src: auth_home.clone(),
@@ -1375,14 +1342,8 @@ impl CliInferenceProvider {
                 )
             }
             CliPreset::Codex => {
-                let dir = SchemaTempDir::create()?;
-                binds.push(BindMount {
-                    src: dir.write_schema(schema)?,
-                    dst: PathBuf::from(CODEX_SCHEMA_PATH),
-                    writable: false,
-                    kind: BindKind::File,
-                });
-                schema_dir = Some(dir);
+                // Never as a file on the host, where an agent could put another one in its place.
+                files.push((CODEX_SCHEMA_PATH.into(), schema.into()));
                 join_args(
                     CODEX_ARGS,
                     &["--output-schema", CODEX_SCHEMA_PATH, "-m", model, "-"],
@@ -1397,16 +1358,16 @@ impl CliInferenceProvider {
                 self.config.args.iter().map(fill).collect()
             }
         };
-        Ok(Invocation {
+        Invocation {
             args,
             env: env
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
             binds,
+            files,
             masked_dirs,
-            _schema_dir: schema_dir,
-        })
+        }
     }
 
     /// Updates the circuit breaker, the metrics and `last_error_class`.
@@ -2063,7 +2024,6 @@ mod tests {
             CliInferenceProvider::new("p".into(), config, runtime.clone())
                 .unwrap()
                 .invocation(&text_req())
-                .unwrap()
         };
         let mounts = |inv: &Invocation| -> Vec<(String, bool)> {
             let mount = |b: &BindMount| (b.dst.to_string_lossy().into_owned(), b.writable);
@@ -2095,13 +2055,7 @@ mod tests {
         assert_eq!(env(&primary, "CLAUDE_CONFIG_DIR"), None);
 
         let codex = invoke(CliPreset::Codex, Some("acct"), &[]);
-        assert_eq!(
-            mounts(&codex),
-            [
-                ("/home/aether/.codex".into(), true),
-                (CODEX_SCHEMA_PATH.into(), false)
-            ]
-        );
+        assert_eq!(mounts(&codex), [("/home/aether/.codex".into(), true)]);
         assert_eq!(
             env(&codex, "CODEX_HOME").as_deref(),
             Some("/home/aether/.codex")
@@ -2110,13 +2064,11 @@ mod tests {
             codex.args[codex.args.len() - 3..],
             ["-m", "some-model", "-"]
         );
-        let schema_file = codex.binds[1].src.clone();
+        assert!(codex.args.contains(&CODEX_SCHEMA_PATH.to_string()));
         assert_eq!(
-            fs::read_to_string(&schema_file).unwrap(),
-            CLI_TEXT_ONLY_SCHEMA_JSON
+            codex.files,
+            [(CODEX_SCHEMA_PATH.into(), CLI_TEXT_ONLY_SCHEMA_JSON.into())]
         );
-        drop(codex);
-        assert!(!schema_file.parent().unwrap().exists());
 
         let agy = invoke(CliPreset::Agy, Some("acct"), &[]);
         assert_eq!(mounts(&agy), [("/home/aether/.gemini".into(), true)]);

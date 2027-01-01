@@ -13,7 +13,7 @@ use crate::bwrap::{
 };
 use crate::cgroup::{CgroupMode, ResourceLimits};
 use crate::openat2::{create_dirs_beneath, open_confined_dir, open_regular_file_nofollow};
-use crate::process::{Ended, Launch, RunLimits, SandboxProcess};
+use crate::process::{create_filled_pipe, Ended, Launch, RunLimits, SandboxProcess};
 use crate::seccomp::{create_cli_seccomp_pipe, SeccompMode};
 use crate::SandboxError;
 
@@ -83,6 +83,9 @@ pub struct CliSandboxSpec {
     /// Allowlisted environment variables (checked against denylist).
     pub env: Vec<(String, String)>,
     pub binds: Vec<BindMount>,
+    /// Read-only files that exist only in the sandbox: their path there and their content,
+    /// at most 4 KiB each.
+    pub files: Vec<(PathBuf, Vec<u8>)>,
     /// Sandbox-internal `tmpfs` directories (e.g. `/home/aether`, `/work`).
     pub tmpfs_dirs: Vec<PathBuf>,
     /// Directories inside `binds` that an empty `tmpfs` covers. The CLI doesn't see what the
@@ -112,6 +115,7 @@ impl Default for CliSandboxSpec {
             args: Vec::new(),
             env: Vec::new(),
             binds: Vec::new(),
+            files: Vec::new(),
             tmpfs_dirs: vec![
                 PathBuf::from(CLI_SYNTHETIC_HOME),
                 PathBuf::from(CLI_SYNTHETIC_WORKDIR),
@@ -387,12 +391,14 @@ fn push_tmpfs_mounts(args: &mut Vec<OsString>, dirs: &[PathBuf], size_bytes: u64
     }
 }
 
-/// Builds the bubblewrap argument vector for `CliSandboxSpec`.
+/// Builds the bubblewrap argument vector for `CliSandboxSpec`. `file_fds` has one file
+/// descriptor for each of `spec.files`, from which `bwrap` reads the content.
 fn build_cli_bwrap_args(
     spec: &CliSandboxSpec,
     canon_bin: &Path,
     etc_binds: &[(PathBuf, PathBuf)],
     seccomp_fd: Option<RawFd>,
+    file_fds: &[RawFd],
 ) -> Vec<OsString> {
     let mut args = Vec::new();
     push_system_ro_binds_and_mounts(&mut args, spec.tmpfs_size_bytes);
@@ -425,6 +431,11 @@ fn build_cli_bwrap_args(
         args.push(m.dst.as_os_str().to_os_string());
     }
     push_tmpfs_mounts(&mut args, &spec.masked_dirs, spec.tmpfs_size_bytes);
+    for ((dst, _), fd) in spec.files.iter().zip(file_fds) {
+        args.push(OsString::from("--ro-bind-data"));
+        args.push(OsString::from(fd.to_string()));
+        args.push(dst.as_os_str().to_os_string());
+    }
 
     // Mount standalone executables outside /usr, /bin, /lib, /lib64 (e.g. test mocks under /tmp).
     if !is_under_system_roots(canon_bin) {
@@ -470,6 +481,9 @@ pub async fn run_cli_sandboxed(
     for dir in &spec.masked_dirs {
         validate_sandbox_internal_path(dir, "masked_dir")?;
     }
+    for (path, _) in &spec.files {
+        validate_sandbox_internal_path(path, "file")?;
+    }
 
     let (canon_bin, _bin_fd) = validate_cli_executable(&spec.bin, &spec.forbidden_roots)?;
     let mut _validated_fds = Vec::with_capacity(spec.binds.len());
@@ -496,11 +510,16 @@ pub async fn run_cli_sandboxed(
         SeccompMode::Required => Some(create_cli_seccomp_pipe()?),
         SeccompMode::Disabled => None,
     };
+    let mut file_fds = Vec::with_capacity(spec.files.len());
+    for (_, content) in &spec.files {
+        file_fds.push(create_filled_pipe(content)?);
+    }
     let bwrap_args = build_cli_bwrap_args(
         spec,
         &canon_bin,
         &etc_binds,
         seccomp_fd.as_ref().map(AsRawFd::as_raw_fd),
+        &file_fds.iter().map(AsRawFd::as_raw_fd).collect::<Vec<_>>(),
     );
 
     let use_cgroup = should_use_cgroup(spec.cgroup_mode, &spec.systemd_run_bin)?;
@@ -508,7 +527,7 @@ pub async fn run_cli_sandboxed(
     let sandbox = SandboxProcess::spawn(Launch {
         bwrap_bin: &spec.bwrap_bin,
         bwrap_args: &bwrap_args,
-        fds: seccomp_fd.into_iter().collect(),
+        fds: seccomp_fd.into_iter().chain(file_fds).collect(),
         stdin: match spec.stdin {
             Some(_) => Stdio::piped(),
             None => Stdio::null(),
@@ -596,6 +615,7 @@ mod tests {
                 writable: true,
                 kind: BindKind::Dir,
             }],
+            files: vec![("/tmp/schema.json".into(), b"{}".into())],
             ..CliSandboxSpec::default()
         };
         let args = build_cli_bwrap_args(
@@ -603,6 +623,7 @@ mod tests {
             Path::new("/usr/bin/true"),
             &[(PathBuf::from("/etc/hosts"), PathBuf::from("/etc/hosts"))],
             Some(19),
+            &[23],
         );
         let strs: Vec<String> = args
             .iter()
@@ -621,6 +642,9 @@ mod tests {
         );
         let sec_idx = strs.iter().position(|s| s == "--seccomp").unwrap();
         assert_eq!(strs.get(sec_idx + 1).map(String::as_str), Some("19"));
+        let file_idx = strs.iter().position(|s| s == "--ro-bind-data").unwrap();
+        assert_eq!(strs[file_idx + 1..file_idx + 3], ["23", "/tmp/schema.json"]);
+        assert!(file_idx > bind_idx);
     }
 
     #[test]
@@ -678,8 +702,8 @@ mod tests {
         std::fs::set_permissions(&auth_src, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::write(auth_src.join("token.txt"), b"ok-auth").unwrap();
 
-        let ro_file = dir.path().join("schema.json");
-        std::fs::write(&ro_file, b"ro-schema-content").unwrap();
+        let ro_file = dir.path().join("settings.json");
+        std::fs::write(&ro_file, b"ro-settings").unwrap();
 
         let script = format!(
             r#"#!/usr/bin/python3
@@ -702,11 +726,13 @@ af_unix_pair = try_call(lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_DG
 with socket.create_connection(("127.0.0.1", {port}), timeout=3) as s:
     tcp_msg = s.recv(64).decode()
 
-# Verify rw bind at src!=dst works and ro file bind refuses write.
+# Verify rw bind at src!=dst works and read-only files refuse writes.
 rw_val = open("/home/aether/.cfg/token.txt").read()
 open("/home/aether/.cfg/wrote.txt", "w").write("written")
-ro_val = open("/tmp/test-schema.json").read()
-ro_write_err = try_call(lambda: open("/tmp/test-schema.json", "w"))
+ro_val = open("/home/aether/.settings.json").read()
+ro_write_err = try_call(lambda: open("/home/aether/.settings.json", "w"))
+data_val = open("/tmp/test-schema.json").read()
+data_write_err = try_call(lambda: open("/tmp/test-schema.json", "w"))
 
 print(json.dumps({{
     "home": os.environ.get("HOME"),
@@ -720,6 +746,8 @@ print(json.dumps({{
     "rw_val": rw_val,
     "ro_val": ro_val,
     "ro_write_err": ro_write_err,
+    "data_val": data_val,
+    "data_write_err": data_write_err,
 }}))
 "#
         );
@@ -736,11 +764,12 @@ print(json.dumps({{
                 },
                 BindMount {
                     src: ro_file,
-                    dst: PathBuf::from("/tmp/test-schema.json"),
+                    dst: PathBuf::from("/home/aether/.settings.json"),
                     writable: false,
                     kind: BindKind::File,
                 },
             ],
+            files: vec![("/tmp/test-schema.json".into(), b"schema-content".into())],
             timeout: Duration::from_secs(10),
             ..CliSandboxSpec::default()
         };
@@ -767,8 +796,10 @@ print(json.dumps({{
         assert_eq!(v.get_raw("af_unix_pair"), Some(eperm.as_str()));
         assert_eq!(v.get_str("tcp_msg"), Some("tcp-pong"));
         assert_eq!(v.get_str("rw_val"), Some("ok-auth"));
-        assert_eq!(v.get_str("ro_val"), Some("ro-schema-content"));
+        assert_eq!(v.get_str("ro_val"), Some("ro-settings"));
         assert_eq!(v.get_raw("ro_write_err"), Some(erofs.as_str()));
+        assert_eq!(v.get_str("data_val"), Some("schema-content"));
+        assert_eq!(v.get_raw("data_write_err"), Some(erofs.as_str()));
         assert_eq!(
             std::fs::read_to_string(auth_src.join("wrote.txt")).unwrap(),
             "written"
