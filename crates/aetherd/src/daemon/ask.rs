@@ -1,107 +1,22 @@
-#[allow(unused_imports)]
-use std::collections::{HashMap, HashSet, VecDeque};
-#[allow(unused_imports)]
-use std::fs::{self, OpenOptions};
-#[allow(unused_imports)]
-use std::io::Write;
-#[allow(unused_imports)]
-use std::os::unix::ffi::OsStrExt;
-#[allow(unused_imports)]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-#[allow(unused_imports)]
-use std::path::{Path, PathBuf};
-#[allow(unused_imports)]
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
-#[allow(unused_imports)]
-use std::sync::{Arc, Mutex};
-#[allow(unused_imports)]
-use std::time::{Duration, Instant};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
 
-#[allow(unused_imports)]
-use aether_kernel::infer::{
-    CassetteProvider, DeterministicProvider, InferenceMessage, InferenceProvider, InferenceRequest,
-    ToolDefinition,
-};
-#[allow(unused_imports)]
-use aether_kernel::sched::TurnGate;
-#[allow(unused_imports)]
-use aether_kernel::swarm::{DEFAULT_RECENT_POSTS, DEFAULT_SWARM_READ_LIMIT, MAX_SWARM_READ_LIMIT};
-#[allow(unused_imports)]
+use aether_kernel::infer::{InferenceMessage, InferenceRequest};
 use aether_kernel::vcm::{
     truncate_to_tokens_with_milli, HistoryPageOptions, PreparedVcmAppend, PRIORITY_SEMFS_RECALL,
 };
-#[allow(unused_imports)]
-use aether_kernel::{Kernel, KernelError, KillAgentResult, SpawnAgentParams};
-#[allow(unused_imports)]
+use aether_kernel::KernelError;
 use aether_proto::{
-    read_frame, write_frame, AgentId, AgentRole, AgentState, AskOutcome, BackupFileEntry,
-    BackupManifest, CapId, CapabilityRecord, CapabilityScope, DaemonStatus, ErrorCode,
-    HealthReport, HttpMethod, MessageRole, ProtocolError, RawRequestHeader, ResponseEnvelope,
-    ResponsePayload, SandboxCapabilities, SwarmId, SwarmState, SwarmTaskSpec, SwarmWorkerResult,
-    SyscallRequest, SyscallResponse,
+    AgentId, AgentState, AskOutcome, CapabilityScope, ErrorCode, MessageRole, ProtocolError,
+    ResponsePayload,
 };
-#[allow(unused_imports)]
-use aether_sandbox::bwrap::{run_sandboxed, BwrapSpec};
-#[allow(unused_imports)]
-use aether_sandbox::openat2::{
-    open_dir_path_nosymlink, read_confined_file, write_confined_file, UDS_MAX_FILE_BYTES,
-};
-#[allow(unused_imports)]
-use aether_sandbox::{
-    probe_sandbox_capabilities, CgroupMode, ResourceLimits, SandboxError, SeccompMode,
-};
-#[allow(unused_imports)]
-use reqwest::Client;
-#[allow(unused_imports)]
 use serde_json::json;
-#[allow(unused_imports)]
-use sha2::{Digest, Sha256};
-#[allow(unused_imports)]
-use tokio::net::{UnixListener, UnixStream};
-#[allow(unused_imports)]
-use tokio::sync::Semaphore;
-#[allow(unused_imports)]
-use tokio::task::JoinHandle;
-#[allow(unused_imports)]
 use tokio_util::sync::CancellationToken;
-#[allow(unused_imports)]
 use uuid::Uuid;
 
-#[allow(unused_imports)]
-use crate::audit::{AuditActor, AuditEntry, AuditError};
-#[allow(unused_imports)]
-use crate::backup::{verify_backup_dir, RESTORE_MARKER_FILE};
-#[allow(unused_imports)]
-use crate::lock::{InstanceLock, LockError};
-#[allow(unused_imports)]
-use crate::metrics::Metrics;
-#[allow(unused_imports)]
-use crate::migrations::STATE_SCHEMA_VERSION;
-#[allow(unused_imports)]
-use crate::net::{
-    build_net_client, execute_http_fetch, normalize_url_for_cap, DEFAULT_NET_TIMEOUT_MS,
-    MAX_NET_TIMEOUT_MS, NET_OP_PERMITS,
-};
-#[allow(unused_imports)]
-use crate::openai::OpenAiCompatProvider;
-#[allow(unused_imports)]
-use crate::semfs::{SemFsError, SemFsStore};
-#[allow(unused_imports)]
-use crate::state::StateStore;
-#[allow(unused_imports)]
-use crate::{now_ms as wall_now_ms, DaemonConfig, FileCassetteStore, ProviderConfig};
-
-#[allow(unused_imports)]
-use super::backup_rpc::*;
-#[allow(unused_imports)]
-use super::delegate::*;
-#[allow(unused_imports)]
 use super::protocol::*;
-#[allow(unused_imports)]
-use super::swarm::*;
-#[allow(unused_imports)]
 use super::tools::*;
-#[allow(unused_imports)]
 use super::*;
 
 pub(crate) async fn append_and_persist_history(

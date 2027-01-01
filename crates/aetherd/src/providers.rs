@@ -264,7 +264,7 @@ impl ProviderRegistry {
 
     /// Test helper constructing a registry from arbitrary pre-built `InferenceProvider`s.
     #[cfg(test)]
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    #[allow(clippy::type_complexity)]
     pub(crate) fn from_test_profiles(
         default_provider: String,
         entries: Vec<(
