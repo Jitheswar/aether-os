@@ -2,17 +2,25 @@
 
 ## Overview
 
-`aether-sandbox` (v4.0.0 — version bump only, no behavioral changes from v3.0.0) implements fail-closed filesystem and subprocess confinement on Linux x86_64 with no workspace dependencies. File reads and writes go through Linux `openat2` (`SYS_openat2`) to block path traversal, symlink escapes, and FIFO hangs. Subprocess execution runs inside ephemeral `bubblewrap` (`bwrap`) namespaces with nested user namespaces disabled, a pure-Rust 53-instruction x86_64 cBPF seccomp denylist, optional per-sandbox cgroup v2 resource limits via `systemd-run --user --scope`, cleared environment variables, bounded output draining, and cooperative cancellation. It is also used by `aether-cli` for `aether doctor` host probing.
+`aether-sandbox` (v5.0.0) implements fail-closed filesystem and subprocess confinement on Linux x86_64 with no workspace dependencies. File reads and writes go through Linux `openat2` (`SYS_openat2`) to block path traversal, symlink escapes, and FIFO hangs. Subprocesses run inside ephemeral `bubblewrap` (`bwrap`) namespaces with nested user namespaces disabled, a pure-Rust x86_64 cBPF seccomp filter, optional per-sandbox cgroup v2 resource limits via `systemd-run --user --scope`, an empty environment, bounded output, and cooperative cancellation.
+
+There are two runners, kept apart so that an agent's `Exec` can never get a network:
+
+- `run_sandboxed` (`src/bwrap.rs`) runs what an agent executes, without a network.
+- `run_cli_sandboxed` (`src/cli_bwrap.rs`, new in v5.0) runs a vendor CLI for an inference step, with the host's network, a writable login directory and a stricter filter.
+
+`aether-cli` also uses this crate, for the host probes of `aether doctor` and the file checks of `aether provider discover`.
 
 ## File Map
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/lib.rs` | Declares `bwrap`, `cgroup`, `openat2`, `seccomp`; re-exports `probe_sandbox_capabilities`, `SandboxProbe`, `probe_cgroup_v2`, `CgroupMode`, `ResourceLimits`, `SeccompMode`; exports `SandboxError`. |
-| `src/openat2.rs` | `OpenHow` syscall wrapper, `validate_rel_path`, `open_confined_dir`, `open_dir_path_nosymlink`, `read_confined_file`, and atomic `write_confined_file`. |
-| `src/seccomp.rs` | Pure-Rust x86_64 cBPF seccomp program builder (`SockFilter`, 53 instructions / 424 bytes, 45 denied syscalls + non-x86_64/x32 ABI kill), `SeccompMode`, and `create_seccomp_pipe`. |
+| `src/lib.rs` | Declares `bwrap`, `cgroup`, `cli_bwrap`, `openat2`, `seccomp`; re-exports the probes, `CgroupMode`, `ResourceLimits`, `SeccompMode`, the `cli_bwrap` types, the CLI filter, and the `openat2` helpers that other crates use; exports `SandboxError`. |
+| `src/openat2.rs` | `OpenHow` syscall wrapper, `validate_rel_path`, `open_confined_dir`, `open_dir_path_nosymlink`, `read_confined_file`, atomic `write_confined_file`, `open_regular_file_nofollow`, `read_regular_file_nofollow`, `validate_dir_0700_owned`, and `AuthDirLock`. |
+| `src/seccomp.rs` | Pure-Rust x86_64 cBPF seccomp program builder (`SockFilter`, `SeccompMode`): `build_seccomp_filter` for agents (53 instructions / 424 bytes, 45 denied syscalls + non-x86_64/x32 ABI kill) and `build_cli_seccomp_bpf` for vendor CLIs (60 instructions / 480 bytes, which also refuses Unix sockets), each with a function that puts it in a pipe for `bwrap`. |
 | `src/cgroup.rs` | `CgroupMode`, `ResourceLimits`, `new_scope_unit_name`, `build_systemd_scope_args`, timeout-bounded `run_probe_command_sync`, `cgroup_env_plausible`, and `probe_cgroup_v2`. |
 | `src/bwrap.rs` | `BwrapSpec`, `BwrapOutput`, `SandboxProbe`, `build_bwrap_args`, composed `probe_sandbox_capabilities`, and async `run_sandboxed` with `pre_exec` rlimits/FD clearing, concurrent stdout/stderr draining, timeout, and cancellation. |
+| `src/cli_bwrap.rs` | `CliSandboxSpec`, `CliSandboxOutput`, `BindMount`, `validate_cli_executable`, and async `run_cli_sandboxed`, which returns only when every process in the sandbox is gone. |
 
 ## Confinement Architecture
 
@@ -26,6 +34,8 @@
 - `read_confined_file` opens the leaf with `O_RDONLY | O_CLOEXEC | O_NONBLOCK` and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, verifies `metadata().is_file()` (preventing FIFO hangs), and reads up to `max_bytes + 1` bytes.
 - `write_confined_file` creates missing parent dirs (`0o700`), rejects existing symlinks and non-regular files via `fstatat(..., AT_SYMLINK_NOFOLLOW)`, writes to `.aether-tmp-<uuid>` (`O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NONBLOCK`, mode `0o600`), calls `sync_data()`, atomically renames via `renameat`, and `fsync`s the parent dirfd. Errors unlink the temp file.
 - Errno mapping: `EXDEV`/`ELOOP` -> `PathEscape`, `ENOENT` -> `NotFound`, `EACCES`/`EPERM` -> `PermissionDenied`, `ENOSYS` -> `KernelUnsupported`, `EISDIR`/`ENOTDIR` -> `NonRegularFile`. Never falls back to `std::fs`.
+- `open_regular_file_nofollow` and `read_regular_file_nofollow` open a file outside a confined root with `O_NOFOLLOW | O_NONBLOCK` and refuse anything but a regular file, so that a planted symlink or FIFO can't redirect or hang the caller.
+- `validate_dir_0700_owned` accepts a directory only if no part of its path is a symlink, the given user owns it, and nobody else has access. `AuthDirLock` holds an exclusive `flock` on such a directory.
 
 ### x86_64 cBPF Seccomp (`src/seccomp.rs`)
 
@@ -35,6 +45,7 @@
   - Denies 45 high-risk Linux x86_64 syscalls (`DENIED_SYSCALLS`) with `SECCOMP_RET_ERRNO_EPERM` (`0x0005_0001`).
   - Allows remaining syscalls (including `openat2`) with `SECCOMP_RET_ALLOW` (`0x7FFF_0000`).
 - `create_seccomp_pipe()` creates an `O_CLOEXEC` pipe via `libc::pipe2`, writes all 424 little-endian bytes, closes the write end, and returns the read end `OwnedFd`. `bwrap.rs` clears `FD_CLOEXEC` on that exact kernel-assigned raw FD in `pre_exec` (never hardcoding `dup2(..., 3)`) and passes it to `bwrap --seccomp <fd>`.
+- `build_cli_seccomp_bpf()` starts with the same checks. Then it refuses `socket(AF_UNIX, …)` and `socketpair(AF_UNIX, …)` with `EPERM`, because a CLI shares the host's network namespace, and with it abstract Unix sockets such as those of D-Bus and X11. It allows `socketpair(AF_UNIX, SOCK_STREAM)`, without which `codex` can't start. Both ends of such a pair stay connected to each other for good, so neither can be pointed at a host socket. The test `stream_socket_pairs_cannot_reach_the_host` checks that against the running kernel.
 - Non-Linux or non-x86_64 builds return `SandboxError::KernelUnsupported` when `SeccompMode::Required`.
 
 ### Cgroup v2 Limits (`src/cgroup.rs`)
@@ -55,13 +66,22 @@
 - `probe_sandbox_capabilities` checks `openat2`, `bwrap`, `bwrap --version`, `bwrap --seccomp`, `systemd-run --user --scope`, and (when both succeed) the composed `systemd-run --user --scope ... -- bwrap ... --seccomp <fd>` invocation.
 - Concurrently reads and drains `stdout`/`stderr` up to `MAX_OUTPUT_BYTES` each. Timeout kills/reaps and returns `Ok(BwrapOutput { exit_code: -1, timed_out: true, .. })`; cancellation kills/reaps and returns `Err(SandboxError::Cancelled)`.
 
+### Vendor CLI Runner (`src/cli_bwrap.rs`)
+
+- Uses the same system mounts, isolation flags and environment rules as `run_sandboxed`, plus `--share-net`, the CLI seccomp filter, and read-only `/etc/resolv.conf`, `/etc/hosts`, `/etc/nsswitch.conf` and CA certificates. `HOME` is `/home/aether` and the working directory `/work`, both empty `tmpfs` directories. Caller mounts such as the login directory go on top of them. An empty `tmpfs` can cover directories inside those mounts (`masked_dirs`), which hides what the host has there and keeps nothing of what the CLI writes. The runner creates these directories itself and refuses symlinks, because an earlier run could have left one for `bwrap` to follow.
+- Checks everything again before every run: the executable (a regular file owned by root or the user, and writable by nobody else), the mounts, that neither overlaps `forbidden_roots`, and that `env` sets no variable such as `PATH`, `HOME` or `LD_*`.
+- Defaults: `DEFAULT_CLI_TIMEOUT = 120 s`, `DEFAULT_CLI_MAX_OUTPUT_BYTES = 1 MiB` of stdout, 64 KiB of stderr, `DEFAULT_CLI_MEMORY_MAX_BYTES = 2 GiB`, `DEFAULT_CLI_MAX_PIDS = 128`, `DEFAULT_CLI_RLIMIT_NOFILE = 1024`, `DEFAULT_CLI_RLIMIT_FSIZE = 64 MiB`.
+- On a timeout, a cancellation or too much output, it sends `SIGTERM` to the CLI's own processes, gives them `CLI_REAP_GRACE = 2 s` to finish writing, then kills the sandbox. It learns the sandbox's PID 1 from `bwrap --info-fd` and waits for it on a pidfd, because the kernel reports that exit only after everything else in the PID namespace is gone. If that fails, it kills the systemd scope.
+- A timeout, a cancellation and truncated output are fields of `CliSandboxOutput`, not errors. An error means that the CLI did not run or its output could not be read.
+
 ## Interface
 
 - `SandboxError` (`src/lib.rs`): `PathEscape`, `NotFound`, `PermissionDenied`, `SizeLimitExceeded`, `NonRegularFile`, `KernelUnsupported`, `Unavailable`, `BinNotAllowed`, `Cancelled`, `Io`.
-- `openat2`: `OpenHow`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `UDS_MAX_FILE_BYTES`, `SEMFS_MAX_FILE_BYTES`, `open_confined_dir`, `open_dir_path_nosymlink`, `validate_rel_path`, `read_confined_file`, `write_confined_file`.
-- `seccomp`: `SockFilter`, `SeccompMode`, `AUDIT_ARCH_X86_64`, `X32_SYSCALL_BIT`, `SECCOMP_RET_KILL_PROCESS`, `SECCOMP_RET_ERRNO_EPERM`, `SECCOMP_RET_ALLOW`, `BPF_LD_W_ABS`, `BPF_JMP_JEQ_K`, `BPF_JMP_JGE_K`, `BPF_RET_K`, `OFFSET_NR`, `OFFSET_ARCH`, `DENIED_SYSCALLS`, `build_seccomp_filter`, `encode_filter_bytes`, `create_seccomp_pipe`.
+- `openat2`: `OpenHow`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `UDS_MAX_FILE_BYTES`, `SEMFS_MAX_FILE_BYTES`, `open_confined_dir`, `open_dir_path_nosymlink`, `validate_rel_path`, `read_confined_file`, `write_confined_file`, `open_regular_file_nofollow`, `read_regular_file_nofollow`, `validate_dir_0700_owned`, `AuthDirLock`.
+- `seccomp`: `SockFilter`, `SeccompMode`, `AUDIT_ARCH_X86_64`, `X32_SYSCALL_BIT`, `SECCOMP_RET_KILL_PROCESS`, `SECCOMP_RET_ERRNO_EPERM`, `SECCOMP_RET_ALLOW`, `BPF_LD_W_ABS`, `BPF_JMP_JEQ_K`, `BPF_JMP_JGE_K`, `BPF_RET_K`, `BPF_ALU_AND_K`, `OFFSET_NR`, `OFFSET_ARCH`, `OFFSET_ARGS0_LO`, `OFFSET_ARGS1_LO`, `SYS_SOCKET`, `SYS_SOCKETPAIR`, `AF_UNIX`, `SOCK_STREAM`, `SOCK_TYPE_MASK`, `DENIED_SYSCALLS`, `build_seccomp_filter`, `build_cli_seccomp_bpf`, `encode_filter_bytes`, `create_seccomp_pipe`, `create_cli_seccomp_pipe`.
 - `cgroup`: `CgroupMode`, `ResourceLimits`, `DEFAULT_MAX_PIDS`, `MIN_MAX_PIDS`, `DEFAULT_MEMORY_MAX_BYTES`, `MIN_MEMORY_MAX_BYTES`, `DEFAULT_CPU_QUOTA_PERCENT`, `new_scope_unit_name`, `build_systemd_scope_args`, `probe_cgroup_v2`.
 - `bwrap`: `MAX_OUTPUT_BYTES`, `TMPFS_SIZE_BYTES`, `BwrapSpec`, `BwrapOutput`, `SandboxProbe`, `build_bwrap_args`, `probe_sandbox_capabilities`, `run_sandboxed`.
+- `cli_bwrap`: `CliSandboxSpec`, `CliSandboxOutput`, `BindMount`, `BindKind`, `default_cli_resource_limits`, `validate_cli_executable`, `run_cli_sandboxed`, `CLI_SYNTHETIC_HOME`, `CLI_SYNTHETIC_WORKDIR`, `CLI_REAP_GRACE`, and the `DEFAULT_CLI_*` limits.
 
 ## Dependencies
 
@@ -75,13 +95,16 @@
 - Symlinks anywhere along root, parent, leaf, bind, or workdir paths are rejected before I/O or spawn.
 - The seccomp pipe `OwnedFd` stays open strictly until after `cmd.spawn()` completes; `FD_CLOEXEC` is cleared on that dynamic FD in `pre_exec`.
 - `kill_on_drop(true)` and explicit `kill().await; wait().await;` prevent orphaned sandbox processes on timeout or cancellation.
+- `run_cli_sandboxed` returns only after every process in the sandbox has exited, so the caller can hand the login directory to the next CLI. Dropping its future kills the sandbox but can't wait for it, so a caller that needs the guarantee must cancel it and wait.
+- Only `cli_bwrap.rs` passes `--share-net`. `BwrapSpec` has no option for it.
 
 ## Side Effects
 
-- Performs Linux syscalls (`openat2`, `mkdirat`, `fstatat`, `renameat`, `unlinkat`, `fsync`, `pipe2`, `fcntl`, `setrlimit`, `access`).
+- Performs Linux syscalls (`openat2`, `mkdirat`, `fstatat`, `renameat`, `unlinkat`, `fsync`, `pipe2`, `fcntl`, `setrlimit`, `access`, `flock`, `pidfd_open`, `setpgid`, `kill`).
 - `write_confined_file` creates directories (`0o700`) and temporary/target regular files (`0o600`) strictly beneath `root`.
-- `run_sandboxed` and `probe_sandbox_capabilities` spawn isolated `bwrap` (and optional `systemd-run --user --scope`) child processes.
+- `run_sandboxed`, `run_cli_sandboxed` and `probe_sandbox_capabilities` spawn isolated `bwrap` (and optional `systemd-run --user --scope`) child processes. `run_cli_sandboxed` may also run `systemctl --user kill` on its own scope.
+- A vendor CLI uses the network, and writes to the directories that the caller mounted writable. `run_cli_sandboxed` creates missing `masked_dirs` in them (`0o700`).
 
 ## Verification
 
-- Run: `cargo test -p aether-sandbox` (30 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, `/usr/bin/python3`, and a `systemd --user` session).
+- Run: `cargo test -p aether-sandbox` (52 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, `/usr/bin/python3`, and a `systemd --user` session).

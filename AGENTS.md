@@ -18,6 +18,7 @@ This file covers what the code and the compiler won't tell you. For the rest, re
 | Turn | One run of the inference and tool loop in `daemon/ask.rs`, started by an `Ask` syscall, a trigger or a delegation |
 | Capability, scope | A revocable grant (`CapabilityRecord`) and what it permits (`CapabilityScope`) |
 | Attenuation | Deriving one capability from another. The result can only be narrower |
+| CLI profile | A model provider that runs a vendor's own CLI (`claude`, `codex`, `agy`) on the user's subscription, in a sandbox apart from the agents' |
 | HITL approval | A person's sign-off, needed each time a turn uses a capability marked `require_approval` |
 | VCM | Virtual Context Memory: an agent's prompt history, stored as pages |
 | SemFS | The search index over files and past prompt pages, in `semfs.db` |
@@ -62,6 +63,7 @@ aether daemon shutdown
 
 - Always pass `--state-dir`. The default is where the user's own daemon keeps its data.
 - Always pass `--provider deterministic`. The default, `auto`, calls a real model when `AETHER_LLM_BASE_URL` is set.
+- To try the provider profiles of a config file, pass `--config` instead: `--provider` overrides them. Never give a CLI profile a real login, because every step spends the user's subscription. Use a mock CLI, as `v5_cuj26` does.
 - Keep the path short, because a socket path can't exceed 107 bytes. Keep the workspace beside the state directory: a capability that overlaps it is refused.
 - `[[tool:NAME:{json}]]`, `[[tokens:N]]` and `[[sleep_ms:N]]` in a prompt control the deterministic provider.
 - `ask` reports `Completed` and exits 0 even when the tool call was refused. Look at the answer or `aether audit query`, not the exit code.
@@ -108,12 +110,16 @@ Apply before you audit. In the other order, a failed audit write returns early a
 
 - An agent can be paused, killed or rewound at any `.await` in its turn. Before writing its state afterwards, check that `current_turn_gen` hasn't changed, the turn isn't cancelled, and the agent is still `Inferring` or `WaitingTool`. Without that check, a killed agent comes back to life.
 - Every tool call the model makes needs a tool reply in the history, even if the call was cancelled.
+- A vendor CLI keeps its `auth_home` locked until every process in its sandbox is gone. Whatever has to happen after a run belongs in `CliInferenceProvider::supervise`, which finishes even if the turn is dropped.
 
 ### Security
 
 - Audit every refusal. Pass the error to `audit_if_sandbox_denied(…)` before you return it, including errors from path canonicalization. A bare `?` skips the audit. The function can lock the kernel, so don't call it while holding that lock.
 - A secret's value must never reach a response, the audit log, an event, a log line, an approval summary, `Debug` output, a prompt or a command line. Scrub text before truncating it, or a secret cut in half gets through.
-- A Goldfish can't hold a capability to write files, run programs, delegate, send mutating HTTP requests or use secrets (`is_goldfish_allowed_scope`). Keep it that way when you add a scope or syscall.
+- No capability may overlap the state directory or the `auth_home` of a CLI profile. Besides the grant, `verify_agent_cap` and `resolve_tool_cap_with_approval` check that on every use, so get a capability through one of them before you act on its paths.
+- The stderr and raw stdout of a vendor CLI can contain tokens, so they must not leave `cli_provider.rs`. Report a `CliFailureClass` instead.
+- All agents on a CLI profile share its `auth_home`, so the CLI must not save conversations there. Switch that off with an option, or cover the directories as `AGY_CONVERSATION_DIRS` does.
+- A Goldfish can't hold a capability to write files, run programs, delegate, send mutating HTTP requests or use secrets (`is_goldfish_allowed_scope`). Nor can it use a provider profile with `allow_unverified_tool_isolation`, even as a fallback. Keep it that way when you add a scope, a syscall or a provider.
 - Board posts are untrusted. Before one goes into a prompt, wrap it in `SWARM_MENTION_BEGIN` and `SWARM_MENTION_END`, and escape those markers inside it.
 - Validate a request completely before charging its rate limits, then charge all its capabilities in one `check_and_record_rate_limits` call.
 
@@ -172,6 +178,7 @@ In `crates/aetherd/src/migrations.rs`:
 ## Deliberate, though it looks wrong
 
 - Direct syscalls such as `FsRead`, `Exec` and `VcmCompact` ignore `require_approval`. The operator who sends them is trusted. Approval governs what an agent does inside a turn.
+- The seccomp filter for vendor CLIs refuses Unix sockets, but allows `socketpair(AF_UNIX, SOCK_STREAM)`. Codex can't start without it, and neither end can be connected to anything else. Don't widen the exception.
 - `build_outer_command` clears the environment although `bwrap` gets `--clearenv`. That flag doesn't cover the sandbox's PID 1, whose environment a sandboxed program can read.
 - `RLIMIT_NPROC` isn't set. It counts every process the user owns, so it would stop bubblewrap from starting.
 - `openat2` directory opens leave out `O_NOFOLLOW`. `RESOLVE_NO_SYMLINKS` already refuses symlinks, and adding the flag changes the error.

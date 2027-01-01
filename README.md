@@ -1,19 +1,19 @@
-# AetherOS v4.0
+# AetherOS v5.0
 
 [![CI](https://github.com/Jitheswar/aether-os/actions/workflows/ci.yml/badge.svg)](https://github.com/Jitheswar/aether-os/actions/workflows/ci.yml)
 
 ## System Overview
 
-AetherOS v4.0 is a user-space recoverable, operator-governed, event-driven multi-agent AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities with optional human-in-the-loop (HITL) approval gates and sliding-window rate quotas, daemon-brokered outbound HTTP secrets (`SecretUse`), multi-provider/multi-model routing (`ProviderRegistry` + `Infer.allowed_models`), `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, reversible Elephant checkpoints/rewinds/independent root forks, operator-only `VcmCompact` summarization with persisted `chars_per_token_milli`, budget top-up revival (`AgentTopUpBudget`), bounded autonomous triggers (`Interval`, `OneShot`, `SwarmMention`) driven by an in-daemon `TriggerScheduler`, capability-gated Swarm Board IPC (`Notify`-driven), parallel `DelegateSwarm` Goldfish fan-out (`JoinSet` inside a drop-safe supervisor), priority-weighted starvation-free `TurnGate` scheduling, bounded Elephant-to-Elephant delegation (`MAX_DELEGATION_DEPTH = 4`), SSRF-proof brokered HTTP(S) egress (with opt-in mutating methods), 3-zone Virtual Context Memory (VCM) paging, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, FD-pinned backup verification and two-phase atomic restore, read-only filtered `AuditQuery`, FK-safe `AgentPrune`, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
+AetherOS v5.0 is a user-space recoverable, operator-governed, event-driven multi-agent AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities with optional human-in-the-loop (HITL) approval gates and sliding-window rate quotas, daemon-brokered outbound HTTP secrets (`SecretUse`), multi-provider/multi-model routing (`ProviderRegistry` + `Infer.allowed_models`) to HTTP APIs or to the vendors' own sandboxed CLIs (`claude`, `codex`, `agy`), `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, reversible Elephant checkpoints/rewinds/independent root forks, operator-only `VcmCompact` summarization with persisted `chars_per_token_milli`, budget top-up revival (`AgentTopUpBudget`), bounded autonomous triggers (`Interval`, `OneShot`, `SwarmMention`) driven by an in-daemon `TriggerScheduler`, capability-gated Swarm Board IPC (`Notify`-driven), parallel `DelegateSwarm` Goldfish fan-out (`JoinSet` inside a drop-safe supervisor), priority-weighted starvation-free `TurnGate` scheduling, bounded Elephant-to-Elephant delegation (`MAX_DELEGATION_DEPTH = 4`), SSRF-proof brokered HTTP(S) egress (with opt-in mutating methods), 3-zone Virtual Context Memory (VCM) paging, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, FD-pinned backup verification and two-phase atomic restore, read-only filtered `AuditQuery`, FK-safe `AgentPrune`, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
 
-The workspace is at version `4.0.0`, keeps the hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1/v1.0/v2.0/v3.0 wire compatibility (`protocol_version = 1..=5`) and lossless SQLite migrations (`user_version = 0/1/2/3 -> 4`), keeps `BACKUP_DB_FILES = ["state.db", "audit.db", "semfs.db"]` unchanged, exposes **46 Prometheus `aether_*` series**, and introduces **zero new external Cargo dependencies**.
+The workspace is at version `5.0.0`, keeps the hardened `[profile.release]` (`lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`), preserves v0.1/v1.0/v2.0/v3.0/v4.0 wire compatibility (`protocol_version = 1..=6`) and lossless SQLite migrations (`user_version = 0/1/2/3 -> 4`), keeps `BACKUP_DB_FILES = ["state.db", "audit.db", "semfs.db"]` unchanged, exposes **50 Prometheus `aether_*` series**, and introduces **zero new external Cargo dependencies**.
 
 ### Architecture
 
 ```text
                        +-------------------------+
                        |       aether-cli        |
-                       | (table/--json/Prom 46   |
+                       | (table/--json/Prom 50   |
                        |  + secret/provider      |
                        |  + top-up/prune/audit   |
                        |  + checkpoint/compact   |
@@ -22,7 +22,7 @@ The workspace is at version `4.0.0`, keeps the hardened `[profile.release]` (`lt
                        +-----+-------------+-----+
                              |             |
            UDS 0600 + SO_PEERCRED          | host probe
-         proto v5 (v1-v4 compat), <=1MiB   |
+         proto v6 (v1-v5 compat), <=1MiB   |
                              |             v
 +----------------------------|-------------------------+
 |                            v    aetherd              |
@@ -30,8 +30,9 @@ The workspace is at version `4.0.0`, keeps the hardened `[profile.release]` (`lt
 |              swarm,backup_rpc,vcm_rpc,approval,      |
 |              trigger,secret_rpc,ops_rpc}.rs          |
 |  providers.rs (ProviderRegistry + fallback)          |
+|  cli_provider.rs (vendor CLIs) | breaker.rs          |
 |  config.rs (0600 JSON + JSON logs) | lock.rs         |
-|  metrics.rs (46 Prom series) | migrations.rs (v4)    |
+|  metrics.rs (50 Prom series) | migrations.rs (v4)    |
 |  backup.rs | net.rs (SSRF + SecretUse) | openai.rs   |
 |                                                      |
 |  +-----------------+ +----------------+ +----------+ |
@@ -40,8 +41,8 @@ The workspace is at version `4.0.0`, keeps the hardened `[profile.release]` (`lt
 |  |  cap (rpm +     | | bwrap +        | |  audit   | |
 |  |  allowed_models)| | 53-insn cBPF   | |  state   | |
 |  |  secret / vcm / | | + cgroup v2    | |   (v4)   | |
-|  |  sched (prio +  | |                | |  semfs   | |
-|  |  turn_gen) /    | |                | |          | |
+|  |  sched (prio +  | | vendor CLIs:   | |  semfs   | |
+|  |  turn_gen) /    | | + net, 60-insn | |          | |
 |  |  swarm / ipc /  | |                | |          | |
 |  |  trigger /      | |                | |          | |
 |  |  infer (pure)   | |                | |          | |
@@ -54,7 +55,7 @@ The workspace is at version `4.0.0`, keeps the hardened `[profile.release]` (`lt
    |  (no workspace  |    CheckpointId, ApprovalId,
    |   dependencies) |    TriggerId; SecretString;
    +-----------------+    10 CapabilityScopes; 13 ErrorCodes;
-                          60 req / 56 resp; proto v5)
+                          60 req / 56 resp; proto v6)
 ```
 
 Workspace dependency DAG (strictly acyclic):
@@ -65,31 +66,28 @@ Workspace dependency DAG (strictly acyclic):
 - `aetherd` -> `aether-proto`, `aether-sandbox`, `aether-kernel`
 - `aether-cli` -> `aether-proto`, `aether-sandbox` *(dev-dep only: `aetherd` for `tests/e2e_cli.rs`)*
 
-## Key v4.0 Capabilities (on top of v3.0, v2.0 & v1.0)
+## Key v5.0 Capabilities (on top of v4.0, v3.0, v2.0 & v1.0)
 
-- **Agent-Isolated Brokered Secrets (`secrets` table / `CapabilityScope::SecretUse`)**:
-  - Write-only credentials stored in `state.db` v4 (`0600` inside `0700` `state_dir`), wrapped in safe-Rust `SecretString` (`Debug` outputs `"[REDACTED]"`, no `Display`, buffer cleared on `Drop`). `SecretList` returns metadata only (`name`, `sha256_fingerprint`, `byte_len`, `created_at_ms`, `updated_at_ms`); raw secret bytes are never returned over UDS or written to `audit.db`, `KernelEvent`, `pending_approvals.action_summary`, prompts, or VCM pages.
-  - Pure validators and scrubbers in `aether-kernel/src/secret.rs` (`MAX_SECRETS = 64`, `MIN_SECRET_VALUE_BYTES = 8`, `MAX_SECRET_VALUE_BYTES = 8_192`, `DISALLOWED_SECRET_HEADERS`, `scrub_secret_text`, case-insensitive `scrub_secret_header_name`, and `max_scrub_needle_len`).
-  - Dual-cap `Net` + `SecretUse` resolution on `http_fetch` / `HttpFetch`: pins `Net` as primary cap, OR-aggregates `require_approval`, combines all `SecretUse` `CancellationToken`s, enforces HTTPS-only (unless `allow_loopback_net_for_tests && target_is_loopback`), fails closed with `SandboxDenied` on any `3xx` redirect, scrubs raw/trimmed/JSON-escaped/percent-encoded reflections with boundary-split read-ahead (`cap_max_bytes + max_scrub_needle_len - 1`), and truncates unconditionally on a UTF-8 char boundary to `<= cap_max_bytes`.
-  - Goldfish agents are barred from `SecretUse`; `CapAttenuate` treats `secret_name`, `header_name` (case-insensitive), and `scheme_prefix` as immutable and enforces `allowed_hosts` subsets.
-- **Multi-Provider / Multi-Model Routing (`providers.rs` & `Infer.allowed_models`)**:
-  - `ProviderRegistry` in `crates/aetherd/src/providers.rs` manages `1..=16` named provider profiles (`deterministic`, `openai`, `cassette`) configured via `FileConfig` (`api_key_env` references only, failing closed at startup if unset) with per-profile `CircuitBreaker` state and capability-checked single-hop outage fallback (`complete_routed`). `ProviderRegistry` intentionally does not implement `InferenceProvider` so fallback authorization cannot be bypassed.
-  - `CapabilityScope::Infer.allowed_models` (`#[serde(default)]`, deduplicated by `canonicalize_scope` preserving first-seen order) enforces monotonic subset attenuation (`[]` = unrestricted). `resolve_infer_cap_for_model` gates `Ask` (including per-step loop and HITL `"infer"` binding), `VcmCompact`, and `TriggerScheduler`.
-  - `ProviderList` exposes profile metadata without API keys; `HealthReport.provider_circuits` reports per-profile circuit state while `is_default_serving_degraded()` keeps `healthy = true` when a fallback path remains healthy.
-- **Budget Top-Up Revival & Sliding-Window Rate Quotas**:
-  - `AgentTopUpBudget` monotonically increases `agents.token_budget_total` (checked `i64` arithmetic) for quiescent root `Elephant` agents (`Ready`, `Paused`, `Interrupted`, `Preempted`), optionally reviving `Preempted -> Ready` with a refreshed `turn_token` and `trigger_wake` nudge while keeping `ResumeAgent` unable to revive `Preempted` agents.
-  - Optional `CapabilityRecord.max_calls_per_minute` (`1..=10_000`, `None` = unbounded) persisted on `capabilities` and enforced in pure `aether-kernel::cap::CapabilityTable` over a monotonic `60_000` ms sliding window (`tightest_rate_limit` on derivation/Goldfish dedup, atomic multi-cap `check_and_record_rate_limits` returning `ErrorCode::RateLimited`). Enforced across direct syscalls (incl. `DelegateGoldfish`, `DelegateSwarm`, `VcmCompact` after `TurnGate` admission), `Ask` per-step `Infer` + `recall_query` + all 10 LLM tools (`board_post`, `board_read`, `delegate_goldfish`, etc.), and `TriggerScheduler` (non-fatal skip).
-- **Filtered `AuditQuery` & FK-Safe `AgentPrune`**:
-  - Read-only `AuditQuery` (`audit.db` `BEGIN DEFERRED`, zero hash-chain mutation) filters by `agent_id`, `event_type`, `since_ms`, `until_ms`, and `after_seq` (`DEFAULT_AUDIT_QUERY_LIMIT = 100`, `MAX_AUDIT_QUERY_LIMIT = 1_000`, `MAX_AUDIT_EXPORT_BYTES = 768 KiB` with single-row stall guard).
-  - `AgentPrune` (`dry_run` + atomic commit) uses a fixed-point foreign-key exclusion pass (`swarms.coordinator_id`, `swarm_posts.agent_id`, non-pruned child agents, non-pruned child caps, non-pruned approvals) and a transaction-scoped `_prune_ids` temp table executing 9 reverse-FK statements on `state.db`, followed by complete `Kernel::prune_agents` RAM cleanup (`Scheduler`, `CapabilityTable`, `VcmManager`, `SwarmManager`) and best-effort `semfs.delete_vcm_for_agent` purge while leaving `audit.db` untouched.
-- **Protocol v5, `state.db` v4, `src/daemon/` (12 Modules) & 46 Prometheus Series**:
-  - `PROTOCOL_VERSION = 5` (`1..=5` accepted; `0` and `>= 6` rejected with `UnsupportedProtocolVersion`); 10 `CapabilityScope` variants, 13 `ErrorCode` variants, 60 `SyscallRequest` / 56 `ResponsePayload` variants.
-  - `STATE_SCHEMA_VERSION = 4` (`0/1/2/3 -> 4` inside `BEGIN IMMEDIATE ... COMMIT`, adding `agents.model`, `capabilities.max_calls_per_minute`, and `secrets`).
-  - Added `src/daemon/secret_rpc.rs` and `src/daemon/ops_rpc.rs`, bringing `src/daemon/` to 12 modules.
-  - Adds **7 new `#[serde(default)]` `MetricsSnapshot` fields / Prometheus series** (42 fields -> **46 series**): `aether_secrets_stored` (gauge, live `state.count_secrets()`), `aether_secret_injections_total`, `aether_secret_denials_total`, `aether_rate_limit_denials_total`, `aether_provider_fallbacks_total`, `aether_budget_topups_total`, and `aether_agents_pruned_total` (counters).
+- **Inference on a Subscription (`kind: "cli"`, `cli_provider.rs`)**:
+  - A provider profile can run a vendor's own CLI instead of calling an HTTP API, so agents can use a Claude, ChatGPT or Gemini subscription ([setup](#use-a-claude-chatgpt-or-gemini-subscription-instead-of-an-api-key-v50)). Presets cover `claude`, `codex` and `agy`. `custom` runs any program that speaks the `aether-cli-v1` JSON format.
+  - The CLI only answers one inference step at a time. It reads the history and the tool definitions on stdin, and replies with text or tool calls in a fixed JSON format. `aetherd` checks the reply and runs the tools itself, under the agent's capabilities, approvals and budget.
+  - A step charges at least the daemon's own token estimate, even if the CLI reports less. A run that fails after it got the prompt charges the prompt.
+  - `model_aliases`, for every kind of profile, gives an upstream model other local names, so that two accounts can offer the same model and back each other up.
+- **A Separate Sandbox for Vendor CLIs (`cli_bwrap.rs`)**:
+  - It has the network, which an agent's `Exec` still never gets. Of your files, the CLI sees only its login directory (`auth_home`). Its home and its working directory are otherwise empty. A 60-instruction seccomp filter refuses Unix sockets, which could otherwise reach D-Bus or X11 on the host. The one exception is a connected `SOCK_STREAM` pair, which `codex` needs to start.
+  - Only one CLI at a time uses a login, because two that renew it at once can lose it. The next run starts only when every process of the last one is gone, also after a turn was paused or killed.
+- **Errors and Fallback**:
+  - What a CLI prints on stderr is never shown, logged or stored. A failure is reported as one of nine classes, such as `quota_limited` or `auth_expired`. `aether provider list` shows the last one, and a `CliInference` audit entry records every run with its sizes, times and exit code.
+  - A used-up quota, an expired login and a timeout fall back to the profile's `fallback_provider`. An expired login also opens the circuit breaker at once.
+- **Goldfish Gate**: Only `claude` can be started without its built-in tools. Every other preset needs `allow_unverified_tool_isolation: true`, and Goldfish agents can't use such a profile, not even as a fallback.
+- **`aether provider discover`**: Finds installed vendor CLIs and login directories, and prints a config to start from. It opens no credentials, changes nothing and doesn't need the daemon.
+- **Protocol v6 & 50 Prometheus Series**:
+  - `PROTOCOL_VERSION = 6` (`1..=6` accepted; `0` and `>= 7` rejected with `UnsupportedProtocolVersion`). The 10 `CapabilityScope`, 13 `ErrorCode`, 60 `SyscallRequest` and 56 `ResponsePayload` variants are unchanged, and `state.db` stays at v4.
+  - Adds **4 counters** to `MetricsSnapshot` (46 fields -> **50 series**): `aether_cli_spawns_total`, `aether_cli_failures_total`, `aether_cli_output_truncations_total` and `aether_cli_auth_lock_wait_ms_total`.
 
-## Baseline v3.0, v2.0 & v1.0 Capabilities
+## Baseline v4.0, v3.0, v2.0 & v1.0 Capabilities
 
+- **Brokered Secrets, Model Routing, Quotas & Audit Queries (v4.0)**: Write-only `secrets` in `state.db` v4, used through `CapabilityScope::SecretUse` (HTTPS only, no redirects, scrubbed from responses, never returned), `ProviderRegistry` with a `CircuitBreaker` per profile and capability-checked single-hop fallback, `Infer.allowed_models`, `AgentTopUpBudget` (`Preempted -> Ready` revival), `max_calls_per_minute` sliding-window quotas (`ErrorCode::RateLimited`), read-only filtered `AuditQuery`, and FK-safe `AgentPrune` (`dry_run`).
 - **Reversible VCM, HITL & Autonomous Triggers (v3.0)**: Same-agent checkpoints (`MAX_CHECKPOINTS_PER_AGENT = 32`), linear rewind, independent root-Elephant forks, operator-only `VcmCompact` with uniform `VcmPage::order_key()` and persisted `agents.chars_per_token_milli`, monotonic `CapabilityRecord.require_approval` with suspend-release-reacquire on `TurnPermit`, and in-daemon `TriggerScheduler` (`Interval`, `OneShot`, `SwarmMention`, 3-strike auto-pause, `SWARM_MENTION_BEGIN`/`END` framing).
 - **Swarm Board IPC, Priority `TurnGate` & Backup Verify/Restore (v2.0)**: `BoardAccess`, metadata-only `SwarmManager` (`swarms`, `swarm_members`, `swarm_posts` in `state.db`), parallel `DelegateSwarm` (`JoinSet`), starvation-free `TurnGate` (`AGING_THRESHOLD = 4`), `MAX_DELEGATION_DEPTH = 4`, opt-in mutating `Net.allowed_methods`, and FD-pinned backup verify/restore.
 - **Confinement, SSRF-Proof Egress & Day-2 Ops (v1.0)**: `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`), `bwrap` (`--unshare-all --unshare-user --disable-userns --cap-drop ALL --clearenv`), 53-instruction x86_64 cBPF seccomp denylist, `systemd-run --user --scope` cgroup v2 quotas, `reqwest` + `SsrfSafeResolver`, `MonotonicClock`, `OpenAiCompatProvider` retry/circuit breaker, `VACUUM INTO` backups, RFC 2104 HMAC-SHA256 audit checkpoints, `0o600` JSON config/logging, and `aether doctor`.
@@ -147,7 +145,64 @@ chmod 0600 ~/.config/aetheros/config.json ~/.config/aetheros/audit.key
 ./target/release/aetherd --config ~/.config/aetheros/config.json --audit-hmac-key ~/.config/aetheros/audit.key
 ```
 
-### Verify Host, Providers, Health & Metrics (46 Prometheus Series)
+### Use a Claude, ChatGPT or Gemini Subscription Instead of an API Key (v5.0)
+
+A `"kind": "cli"` profile answers each inference step by running the vendor's own CLI, logged in with your subscription. Every run gets a sandbox that holds its login directory, an empty working directory and the network. It can't see the daemon's files or environment.
+
+1. See which CLIs are installed. This opens no credentials and changes nothing:
+
+   ```bash
+   ./target/release/aether provider discover
+   ```
+
+2. Give `aetherd` a login of its own. A CLI renews its login while it runs, so sharing one with your terminal can log you out of either. It can also change the settings in its login directory, and your own CLI would use them outside the sandbox. Use the binary paths that `discover` printed:
+
+   ```bash
+   # Claude
+   mkdir -p -m 700 ~/.aether-logins/claude
+   CLAUDE_CONFIG_DIR=~/.aether-logins/claude /usr/lib/claude-code/claude auth login
+
+   # ChatGPT, through Codex
+   mkdir -p -m 700 ~/.aether-logins/codex
+   CODEX_HOME=~/.aether-logins/codex /usr/lib/openai-codex/bin/codex login
+
+   # Gemini, through Antigravity. Without D-Bus, agy can't put the login in the system
+   # keyring, which its sandbox can't reach. The last command must find the login file.
+   mkdir -p -m 700 ~/.aether-logins/agy/.gemini
+   DBUS_SESSION_BUS_ADDRESS=disabled: HOME=~/.aether-logins/agy /usr/bin/agy login --no-browser
+   ls ~/.aether-logins/agy/.gemini/antigravity-cli/antigravity-oauth-token
+   ```
+
+3. Add a profile to the config file, with absolute paths. For `agy`, `auth_home` is the `.gemini` directory. `codex` and `agy` need a `default_model` that your plan offers (`/model` in the CLI lists them):
+
+   ```json
+   {
+     "default_provider": "claude-sub",
+     "providers": {
+       "claude-sub": {
+         "kind": "cli",
+         "default_model": "sonnet",
+         "cli": {
+           "preset": "claude",
+           "binary": "/usr/lib/claude-code/claude",
+           "auth_home": "/home/you/.aether-logins/claude"
+         }
+       }
+     }
+   }
+   ```
+
+4. Start `aetherd` with `--config` and without `--provider`, which would override the profiles. It refuses a config file that isn't mode `0600` and a login directory that isn't `0700`.
+
+Before you rely on it:
+
+- Every inference step counts against your plan. When the plan's limit is reached, the daemon uses the profile's `fallback_provider`, if it has one and the agent's `Infer` capability allows its model.
+- The sandbox shares the host's network. The CLI can reach `localhost` and your LAN, and the daemon's SSRF checks don't cover it.
+- `claude` runs with its built-in tools off. `agy`, `codex` and `custom` offer no such guarantee, so their profiles need `"allow_unverified_tool_isolation": true` under `cli`, and Goldfish agents can't use them. Whatever such a CLI leaves in its login directory is there for the next run, which can be another agent's. The exception is the conversations that `agy` saves: each run gets empty directories for them, which are thrown away afterwards.
+- Agents can't reach a login directory. A capability for it, for anything in it or for a directory around it is refused, even if you granted it before you added the profile.
+- If a profile fails, look at `LAST_ERR` in `aether provider list` and at `aether audit query --event-type CliInference`.
+
+### Verify Host, Providers, Health & Metrics (50 Prometheus Series)
 
 ```bash
 export AETHER_STATE_DIR=/tmp/aether-state
@@ -161,7 +216,7 @@ export AETHER_STATE_DIR=/tmp/aether-state
 
 ```bash
 mkdir -p /tmp/aether-ws
-echo "AetherOS v4.0 notes" > /tmp/aether-ws/notes.txt
+echo "AetherOS v5.0 notes" > /tmp/aether-ws/notes.txt
 
 # 1. Store a write-only secret via stdin or env var (never argv)
 printf '%s\n' 'sk_live_0123456789abcdef' | ./target/release/aether secret set api_tok --stdin
@@ -226,33 +281,45 @@ systemctl --user enable --now aetherd.service
 
 ## Subdirectories & System Boundaries
 
-- [`crates/aether-proto`](./crates/aether-proto/README.md) - Leaf wire-protocol crate: IDs, safe-Rust `SecretString`, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), protocol v5 `RawRequestHeader` (`1..=5`), 60 `SyscallRequest` / 56 `ResponsePayload` variants, 13 `ErrorCode`s (incl. `RateLimited`), 42 `MetricsSnapshot` fields (46 Prometheus series), and 4-byte length-prefixed JSON codec (`MAX_FRAME_BYTES = 1_048_576`).
-- [`crates/aether-sandbox`](./crates/aether-sandbox/README.md) - Leaf Linux confinement crate (version bump `4.0.0`, no behavioral change from v3.0): `openat2` file I/O, 53-instruction x86_64 cBPF seccomp denylist, `systemd-run --user --scope` cgroup v2 quotas, `bwrap` runner, and `probe_sandbox_capabilities`.
+- [`crates/aether-proto`](./crates/aether-proto/README.md) - Leaf wire-protocol crate: IDs, safe-Rust `SecretString`, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), protocol v6 `RawRequestHeader` (`1..=6`), 60 `SyscallRequest` / 56 `ResponsePayload` variants, 13 `ErrorCode`s (incl. `RateLimited`), 46 `MetricsSnapshot` fields (50 Prometheus series), and 4-byte length-prefixed JSON codec (`MAX_FRAME_BYTES = 1_048_576`).
+- [`crates/aether-sandbox`](./crates/aether-sandbox/README.md) - Leaf Linux confinement crate: `openat2` file I/O, `systemd-run --user --scope` cgroup v2 quotas, `probe_sandbox_capabilities`, and two `bwrap` runners. `bwrap.rs` runs what agents `Exec`, without a network and behind a 53-instruction x86_64 cBPF seccomp denylist. `cli_bwrap.rs` runs vendor CLIs, with the host's network and a 60-instruction filter that also refuses Unix sockets.
 - [`crates/aether-kernel`](./crates/aether-kernel/README.md) - Pure in-process `Kernel` facade: `secret.rs` validators/multi-form scrubbers, `Infer.allowed_models` + `SecretUse` + sliding-window `max_calls_per_minute` rate quotas in `cap.rs`, `top_up_budget` + `prune_agents` across `sched`/`cap`/`vcm`/`swarm`, 3-zone VCM, `TurnGate`, `SwarmManager`, `trigger.rs`, `KernelEventBus`, and `InferenceProvider`.
-- [`crates/aetherd`](./crates/aetherd/README.md) - Daemon binary and library adapter (`src/daemon/` 12 modules, `providers.rs`): `state.db` v4 (`secrets`, `agents.model`, `capabilities.max_calls_per_minute`), `Secret*` CRUD, dual-cap HTTPS-only no-redirect scrubbed `net.rs`, `ProviderRegistry` with capability-checked single-hop fallback, `AgentTopUpBudget`, read-only `AuditQuery`, FK-safe `AgentPrune`, `TriggerScheduler`, HITL `ApprovalWaiters`, and backup verify/restore.
-- [`crates/aether-cli`](./crates/aether-cli/README.md) - Thin `aether` CLI binary reusing `aether-sandbox` for `doctor`; adds `secret`, `provider`, `agent top-up`, `agent prune`, `audit query`, `--model`, `--infer-model`, `--secret-*`, `--max-calls-per-minute`, `--auth-secret`, tables, `--json`, **46 Prometheus metrics**, streaming `events --follow` / `swarm read --follow`, and exit codes (`0`/`1`/`2`/`3`/`4`).
+- [`crates/aetherd`](./crates/aetherd/README.md) - Daemon binary and library adapter (`src/daemon/` 12 modules, `providers.rs`, `cli_provider.rs`): `state.db` v4 (`secrets`, `agents.model`, `capabilities.max_calls_per_minute`), `Secret*` CRUD, dual-cap HTTPS-only no-redirect scrubbed `net.rs`, `ProviderRegistry` with capability-checked single-hop fallback, `cli` profiles that run a vendor CLI on the user's subscription, `AgentTopUpBudget`, read-only `AuditQuery`, FK-safe `AgentPrune`, `TriggerScheduler`, HITL `ApprovalWaiters`, and backup verify/restore.
+- [`crates/aether-cli`](./crates/aether-cli/README.md) - Thin `aether` CLI binary reusing `aether-sandbox` for `doctor` and `provider discover`; adds `secret`, `provider`, `agent top-up`, `agent prune`, `audit query`, `--model`, `--infer-model`, `--secret-*`, `--max-calls-per-minute`, `--auth-secret`, tables, `--json`, **50 Prometheus metrics**, streaming `events --follow` / `swarm read --follow`, and exit codes (`0`/`1`/`2`/`3`/`4`).
 
 ## Global Invariants
 
 - Control plane is UDS-only (`0600` socket inside `0700` directory) authenticated via `SO_PEERCRED` EUID equality; no TCP control listener exists.
-- Paths overlapping `state_dir`, `socket_path`, or a separate socket parent directory (equal, descendant, or ancestor) are denied with `SandboxDenied`.
+- Paths overlapping `state_dir`, `socket_path`, a separate socket parent directory, or the login directory of a `cli` profile (equal, descendant, or ancestor) are denied with `SandboxDenied`, both when a capability is granted and each time it is used.
 - Lock hierarchy: `ctx.mutation_lock` (async) -> short `std::sync::Mutex<Kernel>` -> `spawn_blocking` SQLite / `AuditActor` -> short `std::sync::Mutex<Kernel>` commit. `std::sync::Mutex<Kernel>` is never held across `.await` or `spawn_blocking`; `ctx.mutation_lock` is never held across inference, `bwrap`, HTTP egress, `TurnGate` waits, HITL approval waits, or post-prune `semfs.db` cleanup.
 - Raw brokered secret values never cross UDS responses, `audit.db`, `KernelEvent`, `tracing`, `pending_approvals.action_summary`, `Debug` output, prompts, or VCM pages; secret-authenticated `HttpFetch` requires HTTPS (outside loopback test flag) and rejects `3xx` redirects.
-- Goldfish agents remain barred from `FsWrite`, `Exec`, `SemFsWrite`, `Delegate`, mutating `Net`, checkpoint/rewind/fork, `VcmCompact`, autonomous triggers, `AgentTopUpBudget`, and `SecretUse`.
+- Goldfish agents remain barred from `FsWrite`, `Exec`, `SemFsWrite`, `Delegate`, mutating `Net`, checkpoint/rewind/fork, `VcmCompact`, autonomous triggers, `AgentTopUpBudget`, `SecretUse`, and vendor CLI profiles with `allow_unverified_tool_isolation: true`.
+- An agent's `Exec` never has a network. Only vendor CLIs run with `--share-net`, through a runner of their own that no syscall or tool can reach directly.
+- No sandboxed program can read the environment that `aetherd` was started with, apart from the two variables that `systemd-run --user` needs.
+- The stderr and raw stdout of a vendor CLI never reach an error, `audit.db`, a `KernelEvent`, a log line, `ProviderList` or VCM pages.
 - `audit.db` and `state.db` (`user_version = 4`) run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL`. `AgentPrune` never modifies `audit.db`.
 - `BACKUP_DB_FILES = ["state.db", "audit.db", "semfs.db"]` is unchanged.
 - `allow_loopback_net_for_tests` defaults to `false`, is hardcoded `false` in `aetherd`, and is never exposed via CLI flags, env vars, or `--config`.
-- Zero new external Cargo dependencies beyond `Cargo.lock`; `[workspace.package] version = "4.0.0"`; zero `unsafe` in `aether-proto` and `aether-kernel`.
+- Zero new external Cargo dependencies beyond `Cargo.lock`; `[workspace.package] version = "5.0.0"`; zero `unsafe` in `aether-proto` and `aether-kernel`.
 
 ## Global Side Effects
 
 - Sets `umask(0o077)` in `aetherd`, creating `0700` state/socket/backup directories and `0600` lock files (never unlinked), UDS socket, SQLite WAL files/sidecars (`fchmod` after `O_NOFOLLOW` open), backup DBs, and `manifest.json`.
-- Spawns `aetherd-audit` OS thread, in-daemon `TriggerScheduler` Tokio task, drop-safe supervisor tasks for `DelegateGoldfish`/`DelegateSwarm`, and isolated `bwrap` / `systemd-run --user --scope` subprocesses.
+- Spawns `aetherd-audit` OS thread, in-daemon `TriggerScheduler` Tokio task, drop-safe supervisor tasks for `DelegateGoldfish`/`DelegateSwarm` and for vendor CLI runs, and isolated `bwrap` / `systemd-run --user --scope` subprocesses.
 - Makes outbound HTTP(S) requests only via configured `ProviderRegistry` `openai`/`cassette` profiles or capability-authorized brokered `HttpFetch`.
+- With a `cli` profile, runs a vendor CLI that makes its own connections, which the SSRF checks don't cover, and that writes to its `auth_home`. For `codex`, it also puts the reply's JSON schema in a `0700` directory under the temp directory while the CLI runs.
 
 ## Specifications & Reviews
 
 - Design sitemap: [`docs/designs/SITEMAP.md`](./docs/designs/SITEMAP.md)
+- AetherOS v5.0 specification: [`docs/designs/aether-os-v5.md`](./docs/designs/aether-os-v5.md)
+- AetherOS v5.0 concepts brief: [`docs/designs/aether-os-v5-brief.md`](./docs/designs/aether-os-v5-brief.md)
+- AetherOS v5.0 review logs:
+  - [`docs/designs/reviews/v5_01_zoom_out.md`](./docs/designs/reviews/v5_01_zoom_out.md)
+  - [`docs/designs/reviews/v5_02_critic_comprehension.md`](./docs/designs/reviews/v5_02_critic_comprehension.md)
+  - [`docs/designs/reviews/v5_03_readiness.md`](./docs/designs/reviews/v5_03_readiness.md)
+  - [`docs/designs/reviews/v5_04_resolution.md`](./docs/designs/reviews/v5_04_resolution.md)
+  - [`docs/designs/reviews/v5_05_drift_report.md`](./docs/designs/reviews/v5_05_drift_report.md)
 - AetherOS v4.0 specification: [`docs/designs/aether-os-v4.md`](./docs/designs/aether-os-v4.md)
 - AetherOS v4.0 concepts brief: [`docs/designs/aether-os-v4-brief.md`](./docs/designs/aether-os-v4-brief.md)
 - AetherOS v4.0 review logs:
@@ -303,10 +370,10 @@ Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
 - `cargo fmt --all -- --check` — passed
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings)
-- `cargo test --workspace` — **234 passed, 0 failed, 0 ignored**
+- `cargo test --workspace` — **282 passed, 0 failed, 0 ignored**
   - `aether-proto`: 16 passed
-  - `aether-sandbox`: 30 passed
-  - `aether-kernel`: 58 passed
-  - `aetherd`: 108 passed (77 lib + 31 `e2e_os`)
-  - `aether-cli`: 22 passed (17 bin + 5 `e2e_cli`)
-- `Cargo.lock` contains only the 5 workspace crate version bumps (`3.0.0 -> 4.0.0`); zero external dependency changes.
+  - `aether-sandbox`: 52 passed
+  - `aether-kernel`: 59 passed
+  - `aetherd`: 128 passed (88 lib + 40 `e2e_os`)
+  - `aether-cli`: 27 passed (21 bin + 6 `e2e_cli`)
+- `Cargo.lock` contains only the 5 workspace crate version bumps (`4.0.0 -> 5.0.0`); zero external dependency changes.

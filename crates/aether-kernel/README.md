@@ -2,13 +2,13 @@
 
 ## Overview
 
-`aether-kernel` (v4.0.0) contains the pure in-process kernel logic for AetherOS v4.0, depending only on `aether-proto` within the workspace and containing zero `unsafe` blocks. It performs no direct filesystem, SQLite, or HTTP I/O; persistence and live inference are abstracted behind `ContextSwapStore`, `CassetteStore`, and `InferenceProvider`. All in-memory kernel state is owned by the `Kernel` facade. `state.db` remains the single source of truth for secrets, checkpoints, pending approvals, triggers, and swarm posts.
+`aether-kernel` (v5.0.0) contains the pure in-process kernel logic for AetherOS v5.0, depending only on `aether-proto` within the workspace and containing zero `unsafe` blocks. It performs no direct filesystem, SQLite, or HTTP I/O; persistence and live inference are abstracted behind `ContextSwapStore`, `CassetteStore`, and `InferenceProvider`. All in-memory kernel state is owned by the `Kernel` facade. `state.db` remains the single source of truth for secrets, checkpoints, pending approvals, triggers, and swarm posts.
 
 ## File Map
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/lib.rs` | `Kernel` facade, `KernelError` (+ `to_error_code()` incl. `SecretNotFound`, `MaxSecretsReached`, `RateLimited`, `InferenceUnavailable`), `SpawnAgentParams` (`require_approval`, `model`, `max_calls_per_minute`), `PreparedSpawn`, `KillAgentResult`, protected-path overlap checks, two-phase `prepare_*`/`commit_*` methods, `resolve_secret_use_caps`, `resolve_infer_cap_for_model`, `check_and_record_rate_limits`, `top_up_budget`, `prune_agents`, `start_turn` / `current_turn_gen`, VCM checkpoint/rewind/fork/compaction facade methods, `restore_state`, and `event_notify`. |
+| `src/lib.rs` | `Kernel` facade, `KernelError` (+ `to_error_code()` incl. `SecretNotFound`, `MaxSecretsReached`, `RateLimited`, `InferenceUnavailable`), `SpawnAgentParams` (`require_approval`, `model`, `max_calls_per_minute`), `PreparedSpawn`, `KillAgentResult`, protected-path overlap checks, `protect_login_dirs`, two-phase `prepare_*`/`commit_*` methods, `resolve_secret_use_caps`, `resolve_infer_cap_for_model`, `check_and_record_rate_limits`, `top_up_budget`, `prune_agents`, `start_turn` / `current_turn_gen`, VCM checkpoint/rewind/fork/compaction facade methods, `restore_state`, and `event_notify`. |
 | `src/secret.rs` | Pure brokered-secret validation and scrubbing: `MAX_SECRETS = 64`, `MIN_SECRET_VALUE_BYTES = 8`, `MAX_SECRET_VALUE_BYTES = 8_192`, `MAX_SECRET_NAME_LEN = 64`, `MAX_SECRET_HEADER_NAME_LEN = 64`, `MAX_SECRET_SCHEME_PREFIX_LEN = 32`, `REDACTED_SECRET_PLACEHOLDER = "[REDACTED_SECRET]"`, `DISALLOWED_SECRET_HEADERS`, `validate_secret_name`, `validate_secret_value`, `validate_secret_header_name`, `validate_secret_scheme_prefix`, `max_scrub_needle_len`, `scrub_secret_text`, and ASCII case-insensitive `scrub_secret_header_name`. |
 | `src/cap.rs` | `CapabilityTable`, `DerivedCapability`, `ResolvedToolCap`, `ResolvedSecretUse`, `validate_net_host`, `MAX_ALLOWED_MODELS = 32`, `MAX_MODEL_NAME_LEN = 128`, `validate_model_name`, `RATE_LIMIT_WINDOW_MS = 60_000`, `MAX_CALLS_PER_MINUTE = 10_000`, `validate_rate_limit`, `tightest_rate_limit`, `rate_limit_is_subset`, `SecretUse` + `Infer.allowed_models` monotonic `scope_is_subset`, Goldfish isolation (`attenuate_goldfish_readonly`), `resolve_secret_use_caps`, `resolve_infer_cap_for_model`, `resolve_tool_cap_with_approval` (dual `Net` + `SecretUse` for `http_fetch` with `_auth_secret`, dual `FsRead` + `SemFsQuery` for `semfs_query`/`recall_query`), in-memory `rate_windows` + atomic `check_and_record_rate_limits`, cascading BFS `revoke_cascade` (clearing `rate_windows`), and `remove_caps_for_agents`. |
 | `src/vcm.rs` | 3-zone `VcmManager`, `VcmPage` (`summary_covers_until_seq`, `order_key() -> (u64, u64)`), adaptive persisted `chars_per_token_milli` EMA calibration (`[1000, 8000]`), atomic tool-group eviction, `verify_tool_groups_complete`, `missing_tool_call_ids_for_open_group`, checkpoint/rewind/fork/compaction snapshots, and `remove_agents` (for `AgentPrune`). |
@@ -18,7 +18,7 @@
 | `src/ipc.rs` | Bounded `KernelEventBus` ring buffer (`DEFAULT_EVENT_CAPACITY = 256`) with `dropped_before_seq` tracking and `Arc<tokio::sync::Notify>`. |
 | `src/infer.rs` | `InferenceProvider` / `CassetteStore` traits, `COMPACTION_SYSTEM_PROMPT`, `SWARM_MENTION_BEGIN` / `SWARM_MENTION_END`, `strip_untrusted_swarm_blocks`, `DeterministicProvider`, `CassetteProvider`, and `InMemoryCassetteStore`. |
 
-## Key v4.0 Semantics
+## Key v5.0 & v4.0 Semantics
 
 - **Secret Validation & Multi-Form Scrubbing (`src/secret.rs`)**:
   - `validate_secret_value` requires `8..=8_192` printable ASCII bytes (`0x20..=0x7E`) and `value.trim().len() >= 8`.
@@ -27,6 +27,7 @@
   - `SecretUse` keeps `secret_name`, `header_name` (case-insensitive), and `scheme_prefix` immutable across `CapAttenuate`, restricts `allowed_hosts` to subsets, and is denied to `Goldfish`.
   - `resolve_tool_cap_with_approval("http_fetch")` pins `Net` as primary cap; when internal `"_auth_secret"` is present, it also resolves `SecretUse`, OR-aggregates `require_approval`, and puts both `Net` and `SecretUse` `CapId`s into `watched_cap_ids`.
   - `Infer.allowed_models`: empty means unrestricted; non-empty restricts `resolve_infer_cap_for_model` and enforces monotonic subset attenuation.
+  - `validate_model_name` also refuses a leading `-` since v5.0, because a vendor CLI gets the name as an argument.
 - **Sliding-Window Rate Quotas (`src/cap.rs`)**:
   - `tightest_rate_limit(a, b)` treats `None` as unbounded (`+∞`). `CapAttenuate` rejects weakening; `SpawnAgent` inherits `tightest_rate_limit` when `None`.
   - `check_and_record_rate_limits` deduplicates `cap_ids`, prunes timestamps `<= now_ms - 60_000`, validates all caps before recording any timestamp (atomic multi-cap check), and fails with `KernelError::RateLimited`.
@@ -38,6 +39,7 @@
 
 - Pure crate: zero filesystem, SQLite, or network I/O; zero `unsafe` blocks.
 - Goldfish agents remain barred from `FsWrite`, `Exec`, `SemFsWrite`, `Delegate`, mutating `Net`, checkpoint/rewind/fork, `VcmCompact`, autonomous triggers, `AgentTopUpBudget`, and `SecretUse`.
+- No capability may overlap a protected path or the login directory of a CLI profile (v5.0). `validate_scope` checks that on every grant, and `verify_agent_cap` and the `resolve_tool_cap*` methods on every use, because a capability can be older than the profile.
 - `require_approval`, `Infer.allowed_models`, `SecretUse`, and `max_calls_per_minute` are strictly monotonic across attenuation and lineage.
 - `turn_gen` strictly increases per `Ready -> Inferring` start; `order_key()` preserves chronological Zone 1 ordering across repeated compactions.
 
@@ -52,4 +54,4 @@
 
 ## Verification
 
-- Run: `cargo test -p aether-kernel` (58 passed)
+- Run: `cargo test -p aether-kernel` (59 passed)

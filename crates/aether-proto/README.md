@@ -2,24 +2,27 @@
 
 ## Overview
 
-`aether-proto` (v4.0.0) is the leaf wire-protocol crate shared by `aether-kernel`, `aetherd`, and `aether-cli`. It has no workspace dependencies, contains zero `unsafe` blocks, and defines all identifier types, safe-Rust `SecretString`, 10 `CapabilityScope` variants, protocol v5 RPC envelopes, syscall request/response enums (60 requests / 56 responses), 13 error codes, telemetry DTOs, and the length-prefixed JSON framing codec used over the Unix Domain Socket (UDS).
+`aether-proto` (v5.0.0) is the leaf wire-protocol crate shared by `aether-kernel`, `aetherd`, and `aether-cli`. It has no workspace dependencies, contains zero `unsafe` blocks, and defines all identifier types, safe-Rust `SecretString`, 10 `CapabilityScope` variants, protocol v6 RPC envelopes, syscall request/response enums (60 requests / 56 responses), 13 error codes, telemetry DTOs, and the length-prefixed JSON framing codec used over the Unix Domain Socket (UDS).
 
 ## File Map
 
 | File | Responsibility |
 | :--- | :--- |
 | `src/lib.rs` | Re-exports `codec`, `syscall`, and `types` items at the crate root. |
-| `src/types.rs` | Protocol version constants (`PROTOCOL_VERSION = 5`), core newtypes (`AgentId`, `CapId`, `PageId`, `SwarmId`, `CheckpointId`, `ApprovalId`, `TriggerId`), safe-Rust `SecretString`, lifecycle/role/zone/HTTP/swarm/approval/trigger enums, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), 13 `ErrorCode`s (incl. `RateLimited`), and DTO structs (incl. `SecretMetadata`, `ProviderProfileInfo`, `ProviderHealth`, `PruneSkippedAgent`, `AgentPruneResult`, `CheckpointInfo`, `VcmCompactResult`, `PendingApprovalRecord`, `TriggerInfo`, `SwarmInfo`, `SwarmMemberInfo`, `SwarmPostView`, `SwarmTaskSpec`, `SwarmWorkerResult`, `BackupVerifyResult`, `MetricsSnapshot`, `HealthReport`, `SandboxCapabilities`, `BackupManifest`, `AuditCheckpointRecord`, `AgentInfo`, `CapabilityRecord`, `VcmPageInfo`, `VcmInspectInfo`, `SemFsHit`, `KernelEvent`, `AuditEntryView`, `AuditVerifyResult`, `DaemonStatus`). |
+| `src/types.rs` | Protocol version constants (`PROTOCOL_VERSION = 6`), core newtypes (`AgentId`, `CapId`, `PageId`, `SwarmId`, `CheckpointId`, `ApprovalId`, `TriggerId`), safe-Rust `SecretString`, lifecycle/role/zone/HTTP/swarm/approval/trigger enums, 10 `CapabilityScope` variants (incl. `SecretUse`, `Infer.allowed_models`), 13 `ErrorCode`s (incl. `RateLimited`), and DTO structs (incl. `SecretMetadata`, `ProviderProfileInfo`, `ProviderHealth`, `PruneSkippedAgent`, `AgentPruneResult`, `CheckpointInfo`, `VcmCompactResult`, `PendingApprovalRecord`, `TriggerInfo`, `SwarmInfo`, `SwarmMemberInfo`, `SwarmPostView`, `SwarmTaskSpec`, `SwarmWorkerResult`, `BackupVerifyResult`, `MetricsSnapshot`, `HealthReport`, `SandboxCapabilities`, `BackupManifest`, `AuditCheckpointRecord`, `AgentInfo`, `CapabilityRecord`, `VcmPageInfo`, `VcmInspectInfo`, `SemFsHit`, `KernelEvent`, `AuditEntryView`, `AuditVerifyResult`, `DaemonStatus`). |
 | `src/syscall.rs` | RPC envelopes (`RequestEnvelope`, `ResponseEnvelope`, `RawRequestHeader`, `ProtocolError`, `SyscallResponse`) and the `SyscallRequest` (60 variants) / `ResponsePayload` (56 variants) enums. |
 | `src/codec.rs` | Sync `encode_frame` / `decode_frame` and async Tokio `read_frame` / `write_frame` enforcing `MAX_FRAME_BYTES`. |
 
-## Wire Framing & Protocol v5 Compatibility
+## Wire Framing & Protocol v6 Compatibility
 
 Frames use a 4-byte big-endian `u32` payload length prefix followed by UTF-8 JSON bytes:
 
 - `MAX_FRAME_BYTES: usize = 1_048_576` (1 MiB).
-- `PROTOCOL_VERSION: u16 = 5` (`v0.1 = 1`, `v1.0 = 2`, `v2.0 = 3`, `v3.0 = 4`, `v4.0 = 5`). `RequestEnvelope` and `ResponseEnvelope` default missing `protocol_version` to `1` (`default_legacy_protocol_version()`).
-- `RawRequestHeader` performs two-phase decoding: `is_supported_protocol_version` / `check_version()` validates `1..=PROTOCOL_VERSION` (`1..=5`) before deserializing `syscall: serde_json::Value`, returning `ErrorCode::UnsupportedProtocolVersion` on `0` or `>= 6`. Server responses carry `protocol_version = 5`.
+- `PROTOCOL_VERSION: u16 = 6` (`v0.1 = 1`, `v1.0 = 2`, `v2.0 = 3`, `v3.0 = 4`, `v4.0 = 5`, `v5.0 = 6`). `RequestEnvelope` and `ResponseEnvelope` default missing `protocol_version` to `1` (`default_legacy_protocol_version()`).
+- `RawRequestHeader` performs two-phase decoding: `is_supported_protocol_version` / `check_version()` validates `1..=PROTOCOL_VERSION` (`1..=6`) before deserializing `syscall: serde_json::Value`, returning `ErrorCode::UnsupportedProtocolVersion` on `0` or `>= 7`. Server responses carry `protocol_version = 6`.
+- Backward-compatible `#[serde(default)]` v5.0 additions:
+  - `ProviderProfileInfo.unverified_tool_isolation: bool` defaults to `false`, and `ProviderProfileInfo.last_error_class: Option<String>` to `None`.
+  - `MetricsSnapshot` v5.0 fields (`cli_spawns_total`, `cli_failures_total`, `cli_output_truncations_total`, `cli_auth_lock_wait_ms_total`) default to `0`.
 - Backward-compatible `#[serde(default)]` v4.0 additions:
   - `CapabilityScope::Infer.allowed_models: Vec<String>` defaults to empty (unrestricted).
   - `AgentInfo.model: Option<String>` and `SwarmTaskSpec.model: Option<String>` default to `None`.
@@ -30,23 +33,29 @@ Frames use a 4-byte big-endian `u32` payload length prefix followed by UTF-8 JSO
   - `MetricsSnapshot` v4.0 fields (`secrets_stored`, `secret_injections_total`, `secret_denials_total`, `rate_limit_denials_total`, `provider_fallbacks_total`, `budget_topups_total`, `agents_pruned_total`) plus all v2.0/v3.0 counter/gauge fields default to `0`.
 - Inherited v2.0/v3.0 defaults remain intact (`require_approval = false`, `summary_covers_until_seq = None`, `Net.allowed_methods = [Get, Head]`, `chars_per_token_milli = 4000`).
 
+## Key v5.0 Additions
+
+- **`ProviderProfileInfo`**: `unverified_tool_isolation` marks a vendor CLI profile whose built-in tools can't be switched off, and `last_error_class` names the last way its CLI failed. Paths of the binary and the login directory are never part of it.
+- **MetricsSnapshot (46 fields -> 50 Prometheus series)**: 44 scalar `u64` fields + 2 `LatencyStats` structs (`inference_latency`, `exec_latency`, each expanding to `_count`, `_sum_ms`, `_max_ms`). v5.0 adds 4 counters.
+- No new syscall, response, scope or error code.
+
 ## Key v4.0 Additions
 
 - **`SecretString`**: `#[serde(transparent)]` wrapper around `String` exposing `new`, `as_str`, `len`, `is_empty`; manual `Debug` formats `"[REDACTED]"`; `Display` intentionally unimplemented; `Drop` calls `self.0.clear()`. Used only in `SyscallRequest::SecretSet.value` and daemon-internal secret loading.
 - **`ErrorCode::RateLimited`** (13 total `ErrorCode` variants).
 - **`CapabilityScope::SecretUse { secret_name, allowed_hosts, header_name, scheme_prefix }`** (10 total `CapabilityScope` variants) and **`Infer.allowed_models`**.
 - **5 New DTOs**: `SecretMetadata`, `ProviderProfileInfo`, `ProviderHealth`, `PruneSkippedAgent`, `AgentPruneResult`.
-- **MetricsSnapshot (42 fields -> 46 Prometheus series)**: 40 scalar `u64` fields + 2 `LatencyStats` structs (`inference_latency`, `exec_latency`, each expanding to `_count`, `_sum_ms`, `_max_ms`). v4.0 adds 7 `#[serde(default)]` scalar fields (6 counters + 1 gauge: `secrets_stored`).
+- **MetricsSnapshot**: 7 `#[serde(default)]` scalar fields (6 counters + 1 gauge: `secrets_stored`).
 - **7 New Syscalls (`SyscallRequest`, 53 -> 60)**: `SecretSet`, `SecretList`, `SecretDelete`, `ProviderList`, `AgentTopUpBudget`, `AuditQuery`, `AgentPrune`.
 - **7 New Responses (`ResponsePayload`, 49 -> 56)**: `SecretStored`, `SecretList`, `SecretDeleted`, `ProviderList`, `AgentBudgetToppedUp`, `AuditQueryResult`, `AgentsPruned`.
 
 ## Invariants
 
 - Strictly leaf crate with zero workspace dependencies, zero `unsafe` blocks, and zero I/O beyond Tokio `io-util` framing.
-- `is_supported_protocol_version` accepts `1..=5` and rejects `0` and `>= 6`.
+- `is_supported_protocol_version` accepts `1..=6` and rejects `0` and `>= 7`.
 - `SecretString` never appears in response, `KernelEvent`, or `AuditEntry` DTOs.
 - Frames exceeding `MAX_FRAME_BYTES` (`1_048_576`) are rejected before JSON decoding.
-- All v2.0–v4.0 additive fields carry `#[serde(default)]` so v1–v5 clients remain wire-compatible.
+- All v2.0–v5.0 additive fields carry `#[serde(default)]` so v1–v6 clients remain wire-compatible.
 
 ## Side Effects
 
