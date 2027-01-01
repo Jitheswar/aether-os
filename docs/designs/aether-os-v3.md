@@ -1,7 +1,7 @@
 # AetherOS v3.0 Specification: Recoverable, Governed, Event-Driven AI-OS
 
 *   **Author:** Jitheswar
-*   **Status:** Approved (Frozen for v3.0 Implementation — see [v3_04_resolution.md](./reviews/v3_04_resolution.md))
+*   **Status:** Implemented (v3.0 — see [v3_04_resolution.md](./reviews/v3_04_resolution.md) & [v3_05_drift_report.md](./reviews/v3_05_drift_report.md))
 *   **Date:** 2026-12-31
 *   **Predecessor:** [AetherOS v2.0](./aether-os-v2.md) (workspace `2.0.0`, 132 passing tests, 0 warnings)
 *   **Concepts Brief:** [AetherOS v3.0 Concepts Brief](./aether-os-v3-brief.md)

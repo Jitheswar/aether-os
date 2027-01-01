@@ -1,6 +1,6 @@
 # AetherOS v0.1 — Design Critic Review (`egm-design`)
 
-*   **Target Document**: `/home/jitheswar/Projects/OS/docs/designs/aether-os.md`
+*   **Target Document**: [aether-os.md](../aether-os.md)
 *   **Standard Evaluated**: `feature-spec-standard.md` + Adversarial Systems/Security Audit (`egm-design`, `Mode: REVIEW`)
 *   **Review Verdict**: **FAIL — Revisions Required** (7 Blockers, 10 Majors, 5 Nits)
 

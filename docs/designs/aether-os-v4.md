@@ -1,7 +1,7 @@
 # AetherOS v4.0 Specification: Agent-Isolated Brokered Secrets, Multi-Model Routing, Rate Quotas & Operational Lifecycle
 
 *   **Author:** Jitheswar
-*   **Status:** Approved (Frozen for v4.0 Implementation — see [v4_04_resolution.md](./reviews/v4_04_resolution.md))
+*   **Status:** Implemented (v4.0 — see [v4_04_resolution.md](./reviews/v4_04_resolution.md) & [v4_05_drift_report.md](./reviews/v4_05_drift_report.md))
 *   **Date:** 2026-12-31
 *   **Predecessor:** [AetherOS v3.0](./aether-os-v3.md) (workspace `3.0.0`, commit `529053e`, 171 passing tests, 0 warnings)
 *   **Concepts Brief:** [AetherOS v4.0 Concepts Brief](./aether-os-v4-brief.md)

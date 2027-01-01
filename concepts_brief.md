@@ -2,7 +2,7 @@
 
 *   **Author:** Jitheswar
 *   **Date:** 2026-12-31
-*   **Status:** Approved (Aligned with Goldfish Review Resolutions)
+*   **Status:** Finalized (Frozen into [docs/designs/aether-os.md](./docs/designs/aether-os.md) — see [05_resolution.md](./docs/designs/reviews/05_resolution.md))
 
 --------------------------------------------------------------------------------
 

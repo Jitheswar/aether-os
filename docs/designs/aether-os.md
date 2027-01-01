@@ -1,7 +1,7 @@
 # AetherOS v0.1
 
 *   **Author:** Jitheswar
-*   **Status:** Approved
+*   **Status:** Implemented (v0.1 — see [05_resolution.md](./reviews/05_resolution.md) & [06_drift_report.md](./reviews/06_drift_report.md))
 *   **Date:** 2026-12-31
 
 --------------------------------------------------------------------------------

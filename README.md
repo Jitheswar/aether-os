@@ -158,7 +158,7 @@ printf '%s\n' 'sk_live_0123456789abcdef' | ./target/release/aether secret set ap
 ./target/release/aether secret list
 
 # 2. Spawn an Elephant pinned to a model, with Infer.allowed_models, rate quota, and SecretUse
-ELE_ID=$(./target/release/aether --json agent spawn \
+SPAWN_JSON=$(./target/release/aether --json agent spawn \
   --name ele \
   --role elephant \
   --token-budget 4096 \
@@ -172,11 +172,12 @@ ELE_ID=$(./target/release/aether --json agent spawn \
   --secret-name api_tok \
   --secret-host api.example.com \
   --secret-header Authorization \
-  --secret-scheme Bearer \
-  | jq -r '.AgentSpawned.agent.agent_id')
+  --secret-scheme Bearer)
+ELE_ID=$(printf '%s' "$SPAWN_JSON" | jq -r '.AgentSpawned.agent.agent_id')
+NET_CAP=$(printf '%s' "$SPAWN_JSON" | jq -r '.AgentSpawned.capabilities[] | select(.scope.Net != null) | .cap_id')
 
 # 3. Call an authenticated HTTPS endpoint via daemon-brokered header injection
-./target/release/aether net fetch "$ELE_ID" https://api.example.com/v1/status --auth-secret api_tok
+./target/release/aether net fetch "$ELE_ID" https://api.example.com/v1/status --cap "$NET_CAP" --auth-secret api_tok
 
 # 4. Top up budget (optionally reviving a Preempted root Elephant)
 ./target/release/aether agent top-up "$ELE_ID" --add-tokens 2048 --resume-if-preempted

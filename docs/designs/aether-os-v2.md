@@ -1,7 +1,7 @@
 # AetherOS v2.0 Specification: Cooperative Multi-Agent Swarm OS
 
 *   **Author:** Jitheswar
-*   **Status:** Approved (Frozen for v2.0 Implementation — see [v2_04_resolution.md](./reviews/v2_04_resolution.md))
+*   **Status:** Implemented (v2.0 — see [v2_04_resolution.md](./reviews/v2_04_resolution.md) & [v2_05_drift_report.md](./reviews/v2_05_drift_report.md))
 *   **Date:** 2026-12-31
 *   **Predecessor:** [AetherOS v1.0](./aether-os-v1.md) (workspace `1.0.0`, 129 passing tests, 0 warnings)
 *   **Concepts Brief:** [AetherOS v2.0 Concepts Brief](./aether-os-v2-brief.md)

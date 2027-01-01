@@ -2,7 +2,7 @@
 
 *   **Author:** Jitheswar (`elephant-architect`)
 *   **Date:** 2026-12-31
-*   **Status:** Approved (Frozen for v1.0 Implementation — see [v1_04_resolution.md](./reviews/v1_04_resolution.md))
+*   **Status:** Finalized (Frozen into [aether-os-v1.md](./aether-os-v1.md) — see [v1_04_resolution.md](./reviews/v1_04_resolution.md))
 *   **Target Spec:** [aether-os-v1.md](./aether-os-v1.md)
 
 --------------------------------------------------------------------------------

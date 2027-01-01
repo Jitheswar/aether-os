@@ -27,10 +27,11 @@
 - **`--auth-secret <NAME>`** on `net fetch`
 - **`daemon metrics [--prometheus]`**: emits **46 `aether_*` series** (v4.0 adds `aether_secrets_stored` (`gauge`), `aether_secret_injections_total`, `aether_secret_denials_total`, `aether_rate_limit_denials_total`, `aether_provider_fallbacks_total`, `aether_budget_topups_total`, and `aether_agents_pruned_total` (`counter`)).
 
-## Existing v3.0 & v2.0 Subcommands
+## Existing v3.0, v2.0, v1.0 & v0.1 Subcommands
 
 - **v3.0**: `agent checkpoint` / `checkpoints` / `checkpoint-delete` / `rewind` / `fork`, `vcm compact`, `approval list` / `approve` / `deny`, `trigger create` / `list` / `pause` / `resume` / `delete`, `--require-approval`.
 - **v2.0**: `swarm create` / `join` / `leave` / `list` / `inspect` / `post` / `read [--wait-ms <MS>] [--follow]` / `close`, `agent delegate-swarm`, `--board`, `--net-methods`, `--delegate-roles`, `net fetch --method/--body`, `daemon verify-backup <DIR>`.
+- **v1.0 & v0.1**: `ping`, `doctor`, `agent spawn` / `list` / `inspect` / `pause` / `resume` / `kill` / `delegate`, `ask`, `cap grant` / `attenuate` / `list` / `revoke`, `fs read` / `write`, `net fetch`, `exec`, `semfs index` / `query`, `vcm inspect` / `fault-in`, `events [--follow]`, `audit verify` / `checkpoint` / `export`, `daemon health` / `metrics` / `backup` / `shutdown`.
 
 ## Exit Codes
 

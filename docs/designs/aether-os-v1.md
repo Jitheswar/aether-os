@@ -1,7 +1,7 @@
 # AetherOS v1.0 Production Specification
 
 *   **Author:** Jitheswar (`elephant-architect`)
-*   **Status:** Approved (Frozen for v1.0 Implementation)
+*   **Status:** Implemented (v1.0 — see [v1_04_resolution.md](./reviews/v1_04_resolution.md) & [v1_05_drift_report.md](./reviews/v1_05_drift_report.md))
 *   **Date:** 2026-12-31
 *   **Predecessor:** [AetherOS v0.1](./aether-os.md) (87 passing tests, 0 warnings)
 *   **Concepts Brief:** [AetherOS v1.0 Concepts Brief](./aether-os-v1-brief.md)
