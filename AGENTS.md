@@ -45,7 +45,7 @@ cargo test -p aetherd --test e2e_os v4_cuj21     # one end-to-end test of the da
 cargo test -p aether-cli --test e2e_cli v4_cli   # the same, through the real `aether` binary
 ```
 
-The tests start real sandboxes. They need `/usr/bin/bwrap` 0.8 or newer, unprivileged user namespaces, `/usr/bin/python3` and a systemd user session, and they fail rather than skip without them. `cargo run -p aether-cli -- doctor` checks the host and needs no daemon.
+The tests start real sandboxes. They need `/usr/bin/bwrap` 0.8 or newer, unprivileged user namespaces, `/usr/bin/python3` and a systemd user session, and they fail rather than skip without them. `cargo run -p aether-cli -- doctor` checks the host and needs no daemon. Don't pipe a test run into a command that can exit early, such as `grep -q` or `head`: that kills it halfway and leaves sandboxes behind.
 
 ### Trying things on a real daemon
 
@@ -176,6 +176,7 @@ In `crates/aetherd/src/migrations.rs`:
 - Shorten waits with `approval_timeout_ms`, `min_trigger_interval_ms` and `min_trigger_cooldown_ms` in `DaemonConfig`.
 - `allow_loopback_net_for_tests` switches off SSRF protection for loopback so tests can use `spawn_http_mock`. Never expose it through a flag, the environment or the config file.
 - When you wait for an event with `SubscribeEvents`, move `after_seq` past the events you've seen. Otherwise each call returns at once and the loop gives up early.
+- To check what the daemon logs, install a process-wide `tracing` subscriber as `v5_cuj32` does, and make sure that it also catches a line which must be there. With a thread-local one, other threads can switch a log statement off, and the test passes because it sees nothing.
 - CI has fewer cores than most desktops. If a test depends on timing, run it many times on two: `cargo test -p aetherd --test e2e_os --no-run` prints the binary to run under `taskset -c 0,1`.
 
 ## Deliberate, though it looks wrong

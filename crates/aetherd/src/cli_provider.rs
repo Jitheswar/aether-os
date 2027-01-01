@@ -1459,6 +1459,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use aether_kernel::infer::ToolDefinition;
+    use aether_proto::AgentId;
     use aether_sandbox::CgroupMode;
 
     use super::*;
@@ -2034,27 +2035,21 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn invocation_per_preset() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let root = fs::canonicalize(dir.path()).unwrap();
+    /// A runtime with its state and the user's home directory in `root`.
+    async fn runtime_in(root: &Path) -> SandboxRuntime {
         let state_dir = root.join("state");
         let home = root.join("home");
-        for d in [&state_dir, &home, &home.join(".claude"), &home.join("acct")] {
-            mkdir_0700(d);
-        }
-        let claude_json = home.join(".claude.json");
-        fs::write(&claude_json, "{}").unwrap();
-        fs::set_permissions(&claude_json, fs::Permissions::from_mode(0o600)).unwrap();
+        mkdir_0700(&state_dir);
+        mkdir_0700(&home);
         let audit_db = state_dir.join("audit.db");
         let audit = tokio::task::spawn_blocking(move || AuditActor::open(audit_db))
             .await
             .unwrap()
             .unwrap();
-        let runtime = SandboxRuntime {
+        SandboxRuntime {
             socket_path: state_dir.join("aetherd.sock"),
             state_dir,
-            real_home: Some(home.clone()),
+            real_home: Some(home),
             bwrap_bin: "/usr/bin/bwrap".into(),
             systemd_run_bin: "/usr/bin/systemd-run".into(),
             seccomp_mode: SeccompMode::Required,
@@ -2063,7 +2058,20 @@ mod tests {
             clock: Arc::new(MonotonicClock::new(0, None)),
             audit,
             active_supervisors: Arc::default(),
-        };
+        }
+    }
+
+    #[tokio::test]
+    async fn invocation_per_preset() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let runtime = runtime_in(&root).await;
+        let home = root.join("home");
+        mkdir_0700(&home.join(".claude"));
+        mkdir_0700(&home.join("acct"));
+        let claude_json = home.join(".claude.json");
+        fs::write(&claude_json, "{}").unwrap();
+        fs::set_permissions(&claude_json, fs::Permissions::from_mode(0o600)).unwrap();
         let invoke = |preset, auth_home: Option<&str>, args: &[&str]| {
             let config = CliProviderConfig {
                 preset,
@@ -2144,6 +2152,47 @@ mod tests {
             env(&custom, "AETHER_CLI_AUTH_HOME").as_deref(),
             Some("/home/aether/.auth")
         );
+    }
+
+    /// A turn that is aborted has no chance to cancel its token.
+    #[tokio::test]
+    async fn dropping_a_request_stops_its_cli() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let login = root.join("login");
+        mkdir_0700(&login);
+        let binary = root.join("cli");
+        let script = "#!/bin/sh\n: > \"$AETHER_CLI_AUTH_HOME/started\"\nexec sleep 60\n";
+        fs::write(&binary, script).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = CliProviderConfig {
+            binary,
+            auth_home: Some(login.clone()),
+            ..custom_config()
+        };
+        let runtime = runtime_in(&root).await;
+        let provider = CliInferenceProvider::new("p".into(), config, runtime.clone()).unwrap();
+        let provider = Arc::new(provider);
+        let cancel = CancellationToken::new();
+        let caller = InferenceCaller {
+            agent_id: AgentId::new(),
+            actor_uid: 0,
+            is_goldfish: false,
+        };
+
+        let started = async {
+            while !login.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            res = provider.complete(text_req(), &cancel, caller) => panic!("{:?}", res.err()),
+            () = started => {}
+        }
+        assert!(!cancel.is_cancelled());
+        tokio::time::timeout(Duration::from_secs(30), runtime.active_supervisors.drain())
+            .await
+            .expect("the CLI has been stopped");
     }
 
     #[tokio::test]

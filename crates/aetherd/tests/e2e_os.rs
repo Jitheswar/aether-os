@@ -23,7 +23,6 @@ use sha2::{Digest, Sha256};
 use tempfile::{Builder, TempDir};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, UnixStream};
-use tracing_subscriber::util::SubscriberInitExt;
 
 fn short_tempdir() -> TempDir {
     Builder::new()
@@ -9322,6 +9321,42 @@ reply("ok")
 }
 
 #[tokio::test]
+async fn v5_audit_answer_of_a_run_that_cannot_be_audited_is_withheld() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let login = mk_dir_0700(&tmp.path().join("login"));
+    let mock = tmp.path().join("claude.py");
+    write_mock_claude(&mock, r#"reply("the answer")"#);
+    let cli = cli_profile(claude_cli(&mock, &login), "m");
+    let handle = start_with_profiles(&state_dir, [("cli", cli)])
+        .await
+        .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+    let (agent_id, _) = spawn_on(&sock, None, &["m"], vec![]).await;
+    let (_, vcm) = inspect(&sock, agent_id).await;
+
+    let audit_db = Connection::open(state_dir.join("audit.db")).unwrap();
+    audit_db
+        .execute_batch(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_events
+             WHEN NEW.event_type = 'CliInference'
+             BEGIN SELECT RAISE(ABORT, 'simulated audit failure'); END;",
+        )
+        .unwrap();
+    let err = call_err(&sock, ask(agent_id, "HELLO")).await;
+    assert!(err.message.contains("could not be audited"), "{err:?}");
+    assert!(!err.message.contains("the answer"), "{err:?}");
+    let (agent, vcm_after) = inspect(&sock, agent_id).await;
+    assert!(agent.token_budget_used > 0, "the vendor did answer");
+    assert_eq!(vcm_after, vcm, "the answer is not in the history");
+
+    audit_db.execute_batch("DROP TRIGGER fail_audit;").unwrap();
+    assert_eq!(ask_ok(&sock, agent_id, "HELLO").await.0, "the answer");
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
 async fn v5_cuj31_goldfish_refused_unverified_cli_direct_and_fallback() {
     let tmp = short_tempdir();
     let state_dir = tmp.path().join("st");
@@ -9396,13 +9431,14 @@ async fn v5_cuj32_zero_leakage_budget_floor_failed_spawn_charge_and_calibration_
     let state_dir = tmp.path().join("st");
     let auth_home = mk_dir_0700(&tmp.path().join("login"));
     let daemon_log = tmp.path().join("daemon.log");
-    let writer = std::sync::Mutex::new(fs::File::create(&daemon_log).unwrap());
-    let _logging = tracing_subscriber::fmt()
+    // For the whole process: with a subscriber for this thread only, `tracing` switches a log
+    // statement off for good if another test's thread gets to it first.
+    tracing_subscriber::fmt()
         .with_max_level(tracing::Level::TRACE)
-        .with_writer(writer)
-        .finish()
-        .set_default();
-    tracing::info!("log capture works");
+        .with_writer(std::sync::Mutex::new(
+            fs::File::create(&daemon_log).unwrap(),
+        ))
+        .init();
 
     let mock = tmp.path().join("claude.py");
     let body = format!(
@@ -9421,8 +9457,11 @@ else:
 "#
     );
     write_mock_claude(&mock, &body);
-    let cli = cli_profile(claude_cli(&mock, &auth_home), "m");
-    let handle = start_with_profiles(&state_dir, [("cli", cli)])
+    let cli = CliProviderConfig {
+        allow_unverified_tool_isolation: true,
+        ..claude_cli(&mock, &auth_home)
+    };
+    let handle = start_with_profiles(&state_dir, [("leaky", cli_profile(cli, "m"))])
         .await
         .unwrap();
     let sock = handle.socket_path().to_path_buf();
@@ -9471,7 +9510,10 @@ else:
 
     let read = |path: PathBuf| String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
     let log = read(daemon_log);
-    assert!(log.contains("log capture works"));
+    assert!(
+        log.contains("leaky"),
+        "no warning about this profile: {log}"
+    );
     shown.extend([
         log,
         read(state_dir.join("audit.db")),
