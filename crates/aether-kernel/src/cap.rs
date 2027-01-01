@@ -14,11 +14,17 @@ pub const MAX_MODEL_NAME_LEN: usize = 128;
 pub const RATE_LIMIT_WINDOW_MS: i64 = 60_000;
 pub const MAX_CALLS_PER_MINUTE: u32 = 10_000;
 
-/// Validates an inference model identifier: `1..=128` ASCII bytes matching `[A-Za-z0-9._:/-]`.
+/// Validates an inference model identifier: `1..=128` ASCII bytes matching `[A-Za-z0-9._:/-]`. The
+/// first one can't be `-`, because a vendor CLI gets the name as an argument.
 pub fn validate_model_name(model: &str) -> Result<(), KernelError> {
     if model.is_empty() || model.len() > MAX_MODEL_NAME_LEN {
         return Err(KernelError::InvalidInput(format!(
             "model name must be 1..={MAX_MODEL_NAME_LEN} bytes"
+        )));
+    }
+    if model.starts_with('-') {
+        return Err(KernelError::InvalidInput(format!(
+            "model name must not start with '-': '{model}'"
         )));
     }
     if !model.bytes().all(|b| {
@@ -2928,6 +2934,10 @@ mod tests {
     fn infer_allowed_models_validation_attenuation_and_resolution() {
         assert!(validate_model_name("gpt-4o:2024/11._v1").is_ok());
         assert!(validate_model_name("").is_err());
+        assert!(validate_model_name("-m").is_err());
+        assert!(validate_model_name("--output-format").is_err());
+        // Local servers often name a model after its path.
+        assert!(validate_model_name("/models/llama-3.gguf").is_ok());
         assert!(validate_model_name("bad model").is_err());
         assert!(validate_model_name(&"m".repeat(MAX_MODEL_NAME_LEN + 1)).is_err());
 

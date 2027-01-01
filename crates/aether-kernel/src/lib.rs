@@ -201,6 +201,8 @@ pub struct Kernel {
     ipc: KernelEventBus,
     swarm: SwarmManager,
     protected_paths: Vec<PathBuf>,
+    /// Login directories of the CLI profiles.
+    login_dirs: Vec<PathBuf>,
 }
 
 impl Kernel {
@@ -212,6 +214,7 @@ impl Kernel {
             ipc: KernelEventBus::default(),
             swarm: SwarmManager::new(),
             protected_paths,
+            login_dirs: Vec::new(),
         }
     }
 
@@ -219,11 +222,25 @@ impl Kernel {
         &self.protected_paths
     }
 
+    /// Puts the login directories of the CLI profiles out of reach of every capability. They hold
+    /// the credentials of the user's subscriptions.
+    pub fn protect_login_dirs(&mut self, login_dirs: Vec<PathBuf>) {
+        self.login_dirs = login_dirs;
+    }
+
     /// Rejects any path that equals, descends from, or is an ancestor of a protected path.
     pub fn validate_protected_path(&self, path: &Path) -> Result<(), KernelError> {
         validate_abs_path(path, "path")?;
+        let overlaps = |dir: &PathBuf| path.starts_with(dir) || dir.starts_with(path);
+        // Without the directory's path, because this can end up in a model's prompt.
+        if self.login_dirs.iter().any(overlaps) {
+            return Err(KernelError::SandboxDenied(format!(
+                "path {} overlaps the login directory of a CLI profile",
+                path.display()
+            )));
+        }
         for prot in &self.protected_paths {
-            if path.starts_with(prot) || prot.starts_with(path) {
+            if overlaps(prot) {
                 return Err(KernelError::SandboxDenied(format!(
                     "path {} overlaps protected daemon path {}",
                     path.display(),
@@ -237,6 +254,12 @@ impl Kernel {
     /// Validates structural invariants and protected-path denylist for a capability scope.
     pub fn validate_scope(&self, scope: &CapabilityScope) -> Result<(), KernelError> {
         validate_scope_structure(scope)?;
+        self.validate_scope_paths(scope)
+    }
+
+    /// Checks the paths of a scope against the protected paths. Every use of a capability does so
+    /// again, because it can be older than the CLI profile whose login directory it covers.
+    fn validate_scope_paths(&self, scope: &CapabilityScope) -> Result<(), KernelError> {
         for path in scope_dir_paths(scope) {
             self.validate_protected_path(path)?;
         }
@@ -729,6 +752,7 @@ impl Kernel {
                 "capability {cap_id} is not owned by agent {agent_id}"
             )));
         }
+        self.validate_scope_paths(&record.scope)?;
         let token = self
             .cap
             .token_for(cap_id)
@@ -750,6 +774,7 @@ impl Kernel {
             .cap
             .resolve_tool_cap(agent_id, tool_name, args, now_ms)?;
         let record = self.cap.get_active(cap_id, now_ms)?.clone();
+        self.validate_scope_paths(&record.scope)?;
         let token = self
             .cap
             .token_for(cap_id)
@@ -771,6 +796,7 @@ impl Kernel {
             .cap
             .resolve_tool_cap_with_approval(agent_id, tool_name, args, now_ms)?;
         let record = self.cap.get_active(resolved.cap_id, now_ms)?.clone();
+        self.validate_scope_paths(&record.scope)?;
         let mut tokens = Vec::with_capacity(resolved.watched_cap_ids.len());
         for &cid in &resolved.watched_cap_ids {
             let tok = self
@@ -1559,6 +1585,60 @@ mod tests {
             .is_ok());
         // Normal workspace ok
         assert!(kernel.validate_protected_path(Path::new("/tmp/ws")).is_ok());
+    }
+
+    #[test]
+    fn capabilities_cannot_reach_a_login_directory() {
+        let mut kernel = Kernel::new(vec![PathBuf::from("/var/lib/aetherd")]);
+        let now = 1_000;
+        let read = |root: &str| CapabilityScope::FsRead { root: root.into() };
+        let mut spawn = |root: &str| {
+            let scopes = vec![read(root)];
+            let params = mk_spawn("a", AgentRole::Elephant, None, 500, scopes, None);
+            let (agent, caps) = kernel.spawn_agent(params, now).unwrap();
+            (agent.agent_id, caps[0].cap_id)
+        };
+        // All were granted before the profile was added.
+        let around = spawn("/home/u");
+        let inside = spawn("/home/u/.logins/claude/sub");
+        let beside = spawn("/home/u/.logins/claude-notes");
+        kernel.protect_login_dirs(vec!["/home/u/.logins/claude".into()]);
+
+        let args = serde_json::json!({ "rel_path": "x" });
+        for (agent, cap) in [around, inside] {
+            for result in [
+                kernel.verify_agent_cap(agent, cap, now).map(|_| ()),
+                kernel
+                    .resolve_tool_cap(agent, "fs_read", &args, now)
+                    .map(|_| ()),
+                kernel
+                    .resolve_tool_cap_with_approval(agent, "fs_read", &args, now)
+                    .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(result, Err(KernelError::SandboxDenied(_))),
+                    "{result:?}"
+                );
+            }
+        }
+        let (agent, cap) = beside;
+        kernel.verify_agent_cap(agent, cap, now).unwrap();
+        kernel
+            .resolve_tool_cap_with_approval(agent, "fs_read", &args, now)
+            .unwrap();
+
+        let exec = CapabilityScope::Exec {
+            allowed_bins: vec!["/usr/bin/python3".into()],
+            workdir: "/srv/ws".into(),
+            ro_binds: vec!["/home/u/.logins".into()],
+            rw_binds: vec!["/srv/ws".into()],
+        };
+        for scope in [read("/home"), read("/home/u/.logins/claude"), exec] {
+            assert!(matches!(
+                kernel.validate_scope(&scope),
+                Err(KernelError::SandboxDenied(_))
+            ));
+        }
     }
 
     #[test]
