@@ -4204,19 +4204,22 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
         .await
     });
 
-    // Wait for ApprovalRequested event via SubscribeEvents.
+    // Wait for ApprovalRequested event via SubscribeEvents. Advance `after_seq` past the events
+    // already seen, or the long poll returns them at once instead of waiting.
     let mut approval_id = None;
+    let mut after_seq = 0;
     for _ in 0..20 {
         if let ResponsePayload::Events { events, .. } = call_ok(
             &sock,
             SyscallRequest::SubscribeEvents {
-                after_seq: 0,
+                after_seq,
                 limit: Some(50),
                 wait_ms: Some(250),
             },
         )
         .await
         {
+            after_seq = events.last().map_or(after_seq, |ev| ev.seq);
             if let Some(ev) = events.iter().find(|e| e.kind == "ApprovalRequested") {
                 let id_s = ev.detail["approval_id"].as_str().unwrap();
                 approval_id = Some(aether_proto::ApprovalId(
