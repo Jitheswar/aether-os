@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod cap;
 pub mod infer;
 pub mod ipc;

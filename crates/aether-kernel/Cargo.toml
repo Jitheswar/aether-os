@@ -1,7 +1,10 @@
 [package]
 name = "aether-kernel"
+description = "In-process kernel logic for AetherOS: capabilities, context memory, scheduling, and swarms"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 aether-proto.workspace = true

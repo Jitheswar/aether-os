@@ -1,7 +1,10 @@
 [package]
 name = "aether-proto"
+description = "Wire types and length-prefixed JSON codec for the AetherOS Unix-socket protocol"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 serde.workspace = true

@@ -1,7 +1,10 @@
 [package]
 name = "aetherd"
+description = "AetherOS daemon: Unix-socket server, SQLite stores, provider routing, and brokered HTTP"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 aether-proto.workspace = true

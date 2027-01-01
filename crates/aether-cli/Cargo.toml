@@ -1,7 +1,10 @@
 [package]
 name = "aether-cli"
+description = "Command-line client for the AetherOS daemon"
 version.workspace = true
 edition.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [[bin]]
 name = "aether"
