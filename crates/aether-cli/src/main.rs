@@ -258,7 +258,8 @@ enum AgentCommand {
     },
 }
 
-/// The model and effort for an agent or for one request.
+// The model and effort for an agent or for one request. With a doc comment, `clap` would describe
+// commands like `agent spawn` that way.
 #[derive(Debug, Args)]
 struct ModelArgs {
     /// Model to use. `aether provider list` shows the known ones
