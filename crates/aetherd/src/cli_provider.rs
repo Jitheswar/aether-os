@@ -527,6 +527,10 @@ fn primary_claude_json_bind(canon_auth: &Path) -> Option<BindMount> {
 }
 
 /// Builds what the CLI reads on stdin: one `aether-cli-v1` request.
+///
+/// It contains no `@`. A vendor CLI may replace `@path` in its prompt with what is in that file,
+/// even with all its tools switched off, and the files it can read include its own login. The
+/// prompt is JSON, where an `@` is always part of a string and can be written as an escape.
 fn encode_stdin(preset: CliPreset, req: &InferenceRequest) -> Vec<u8> {
     let mode = if req.tools.is_empty() {
         "text_only"
@@ -542,7 +546,8 @@ fn encode_stdin(preset: CliPreset, req: &InferenceRequest) -> Vec<u8> {
         "messages": messages,
         "tools": req.tools,
     })
-    .to_string();
+    .to_string()
+    .replace('@', "\\u0040");
     if preset != CliPreset::Agy {
         return payload.into_bytes();
     }
@@ -1333,6 +1338,8 @@ impl CliInferenceProvider {
             CliPreset::Claude => {
                 env.push(("DISABLE_UPDATES", "1"));
                 env.push(("DISABLE_INSTALLATION_CHECKS", "1"));
+                // See `encode_stdin`. This is for a mention it might find in another way.
+                env.push(("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1"));
                 // It would otherwise retry for minutes while it holds the lock. Falling back to
                 // another profile is the daemon's decision.
                 env.push(("CLAUDE_CODE_MAX_RETRIES", "2"));
@@ -1983,6 +1990,44 @@ mod tests {
         assert_eq!(compact["tools"], json!([]));
     }
 
+    #[test]
+    fn prompts_cannot_mention_files() {
+        let text = r"see @/home/aether/.claude-cfg/.credentials.json, \@x and a\\@b";
+        let mut req = tools_req();
+        req.tools[0].description = text.into();
+        req.messages[0].content = text.into();
+        req.messages.push(InferenceMessage {
+            role: MessageRole::Assistant,
+            content: text.into(),
+            tool_calls: Some(vec![ToolCallRequest {
+                call_id: "@c1".into(),
+                name: "fs_read".into(),
+                arguments: json!({ "@key": text }),
+            }]),
+            tool_call_id: None,
+        });
+        for preset in [
+            CliPreset::Claude,
+            CliPreset::Codex,
+            CliPreset::Agy,
+            CliPreset::Custom,
+        ] {
+            let stdin = String::from_utf8(encode_stdin(preset, &req)).unwrap();
+            assert!(!stdin.contains('@'), "{preset:?}");
+            let mut payload: Value = serde_json::from_str(&stdin).unwrap();
+            if preset == CliPreset::Agy {
+                let text = payload["message"]["content"][0]["text"].clone();
+                let text = text.as_str().unwrap();
+                assert!(!text.contains('@'), "what the CLI takes for the prompt");
+                payload = serde_json::from_str(text).unwrap();
+            }
+            assert_eq!(payload["tools"][0]["description"], text);
+            assert_eq!(payload["messages"][0]["content"], text);
+            let call = &payload["messages"][1]["tool_calls"][0];
+            assert_eq!(call["arguments"]["@key"], text);
+        }
+    }
+
     #[tokio::test]
     async fn invocation_per_preset() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -2039,6 +2084,10 @@ mod tests {
         assert_eq!(
             env(&claude, "CLAUDE_CONFIG_DIR").as_deref(),
             Some("/home/aether/.claude-cfg")
+        );
+        assert_eq!(
+            env(&claude, "CLAUDE_CODE_DISABLE_FILE_MENTIONS").as_deref(),
+            Some("1")
         );
         assert_eq!(claude.args[..3], ["-p", "--tools", ""]);
         assert_eq!(claude.args.last().unwrap(), "--model=some-model");

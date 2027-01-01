@@ -8299,6 +8299,7 @@ reply(json.dumps({{
             "protocol": "aether-cli-v1",
             "prompt": "PROBE_PROMPT_987",
             "env": [
+                "CLAUDE_CODE_DISABLE_FILE_MENTIONS",
                 "CLAUDE_CODE_MAX_RETRIES",
                 "CLAUDE_CONFIG_DIR",
                 "DISABLE_INSTALLATION_CHECKS",
