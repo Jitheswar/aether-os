@@ -71,7 +71,7 @@ Workspace dependency DAG (strictly acyclic):
 - **Inference on a Subscription (`kind: "cli"`, `cli_provider.rs`)**:
   - A provider profile can run a vendor's own CLI instead of calling an HTTP API, so agents can use a Claude, ChatGPT or Gemini subscription ([setup](#use-a-claude-chatgpt-or-gemini-subscription-instead-of-an-api-key-v50)). Presets cover `claude`, `codex` and `agy`. `custom` runs any program that speaks the `aether-cli-v1` JSON format.
   - The CLI only answers one inference step at a time. It reads the history and the tool definitions on stdin, and replies with text or tool calls in a fixed JSON format. `aetherd` checks the reply and runs the tools itself, under the agent's capabilities, approvals and budget.
-  - A step charges at least the daemon's own token estimate, even if the CLI reports less. A run that fails after it got the prompt charges the prompt.
+  - A step charges at least the daemon's own token estimate, even if the CLI reports less. Cached prompt tokens count too, and a run that fails after it got the prompt charges the prompt.
   - `model_aliases`, for every kind of profile, gives an upstream model other local names, so that two accounts can offer the same model and back each other up.
 - **A Separate Sandbox for Vendor CLIs (`cli_bwrap.rs`)**:
   - It has the network, which an agent's `Exec` still never gets. Of your files, the CLI sees only its login directory (`auth_home`). Its home and its working directory are otherwise empty. A 60-instruction seccomp filter refuses Unix sockets, which could otherwise reach D-Bus or X11 on the host. The one exception is a connected `SOCK_STREAM` pair, which `codex` needs to start.
@@ -192,14 +192,15 @@ A `"kind": "cli"` profile answers each inference step by running the vendor's ow
    }
    ```
 
-4. Start `aetherd` with `--config` and without `--provider`, which would override the profiles. It refuses a config file that isn't mode `0600` and a login directory that isn't `0700`.
+4. Start `aetherd` with `--config` and without `--provider`, which would override the profiles. It refuses a config file that isn't mode `0600`, a login directory that isn't `0700`, and a CLI that is installed inside a login directory, as older versions of Claude are in `~/.claude/local`.
 
 Before you rely on it:
 
 - Every inference step counts against your plan. When the plan's limit is reached, the daemon uses the profile's `fallback_provider`, if it has one and the agent's `Infer` capability allows its model.
 - The sandbox shares the host's network. The CLI can reach `localhost` and your LAN, and the daemon's SSRF checks don't cover it.
 - `claude` runs with its built-in tools off. `agy`, `codex` and `custom` offer no such guarantee, so their profiles need `"allow_unverified_tool_isolation": true` under `cli`, and Goldfish agents can't use them. Whatever such a CLI leaves in its login directory is there for the next run, which can be another agent's. The exception is the conversations that `agy` saves: each run gets empty directories for them, which are thrown away afterwards.
-- Agents can't reach a login directory. A capability for it, for anything in it or for a directory around it is refused, even if you granted it before you added the profile.
+- Agents can't reach a login directory. A capability for it, for anything in it or for a directory around it is refused, even if you granted it before you added the profile. This also holds while `--provider` overrides the profiles in the config file.
+- Agents can't replace what the daemon runs. Write access to a directory is refused if the CLI of a profile, `bwrap`, `systemd-run` or the config file is anywhere in it. So keep a CLI that isn't installed system-wide out of the directories that agents work in.
 - If a profile fails, look at `LAST_ERR` in `aether provider list` and at `aether audit query --event-type CliInference`.
 
 ### Verify Host, Providers, Health & Metrics (50 Prometheus Series)
@@ -290,11 +291,12 @@ systemctl --user enable --now aetherd.service
 ## Global Invariants
 
 - Control plane is UDS-only (`0600` socket inside `0700` directory) authenticated via `SO_PEERCRED` EUID equality; no TCP control listener exists.
-- Paths overlapping `state_dir`, `socket_path`, a separate socket parent directory, or the login directory of a `cli` profile (equal, descendant, or ancestor) are denied with `SandboxDenied`, both when a capability is granted and each time it is used.
+- Paths overlapping `state_dir`, `socket_path`, a separate socket parent directory, or the login directory of a `cli` profile (equal, descendant, or ancestor) are denied with `SandboxDenied`, both when a capability is granted and each time it is used. So is write access to a directory that contains the config file or a program that `aetherd` runs outside the agents' sandbox. The targets of `SemFsIndex` and `DaemonBackup` are checked against the same paths.
 - Lock hierarchy: `ctx.mutation_lock` (async) -> short `std::sync::Mutex<Kernel>` -> `spawn_blocking` SQLite / `AuditActor` -> short `std::sync::Mutex<Kernel>` commit. `std::sync::Mutex<Kernel>` is never held across `.await` or `spawn_blocking`; `ctx.mutation_lock` is never held across inference, `bwrap`, HTTP egress, `TurnGate` waits, HITL approval waits, or post-prune `semfs.db` cleanup.
 - Raw brokered secret values never cross UDS responses, `audit.db`, `KernelEvent`, `tracing`, `pending_approvals.action_summary`, `Debug` output, prompts, or VCM pages; secret-authenticated `HttpFetch` requires HTTPS (outside loopback test flag) and rejects `3xx` redirects.
 - Goldfish agents remain barred from `FsWrite`, `Exec`, `SemFsWrite`, `Delegate`, mutating `Net`, checkpoint/rewind/fork, `VcmCompact`, autonomous triggers, `AgentTopUpBudget`, `SecretUse`, and vendor CLI profiles with `allow_unverified_tool_isolation: true`.
 - An agent's `Exec` never has a network. Only vendor CLIs run with `--share-net`, through a runner of their own that no syscall or tool can reach directly.
+- A sandboxed run ends only when none of its processes is left, also after a timeout or a cancellation.
 - No sandboxed program can read the environment that `aetherd` was started with, apart from the two variables that `systemd-run --user` needs.
 - The stderr and raw stdout of a vendor CLI never reach an error, `audit.db`, a `KernelEvent`, a log line, `ProviderList` or VCM pages.
 - `audit.db` and `state.db` (`user_version = 4`) run SQLite WAL with `synchronous = FULL`; `semfs.db` runs WAL with `synchronous = NORMAL`. `AgentPrune` never modifies `audit.db`.
@@ -307,7 +309,8 @@ systemctl --user enable --now aetherd.service
 - Sets `umask(0o077)` in `aetherd`, creating `0700` state/socket/backup directories and `0600` lock files (never unlinked), UDS socket, SQLite WAL files/sidecars (`fchmod` after `O_NOFOLLOW` open), backup DBs, and `manifest.json`.
 - Spawns `aetherd-audit` OS thread, in-daemon `TriggerScheduler` Tokio task, drop-safe supervisor tasks for `DelegateGoldfish`/`DelegateSwarm` and for vendor CLI runs, and isolated `bwrap` / `systemd-run --user --scope` subprocesses.
 - Makes outbound HTTP(S) requests only via configured `ProviderRegistry` `openai`/`cassette` profiles or capability-authorized brokered `HttpFetch`.
-- With a `cli` profile, runs a vendor CLI that makes its own connections, which the SSRF checks don't cover, and that writes to its `auth_home`. For `codex`, it also puts the reply's JSON schema in a `0700` directory under the temp directory while the CLI runs.
+- With a `cli` profile, runs a vendor CLI that makes its own connections, which the SSRF checks don't cover, and that writes to its `auth_home`.
+- At startup, deletes from `semfs.db` what it holds of the login directories.
 
 ## Specifications & Reviews
 
@@ -370,10 +373,10 @@ Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
 - `cargo fmt --all -- --check` — passed
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings)
-- `cargo test --workspace` — **282 passed, 0 failed, 0 ignored**
+- `cargo test --workspace` — **298 passed, 0 failed, 0 ignored**
   - `aether-proto`: 16 passed
-  - `aether-sandbox`: 52 passed
-  - `aether-kernel`: 59 passed
-  - `aetherd`: 128 passed (88 lib + 40 `e2e_os`)
-  - `aether-cli`: 27 passed (21 bin + 6 `e2e_cli`)
+  - `aether-sandbox`: 58 passed
+  - `aether-kernel`: 60 passed
+  - `aetherd`: 136 passed (92 lib + 44 `e2e_os`)
+  - `aether-cli`: 28 passed (22 bin + 6 `e2e_cli`)
 - `Cargo.lock` contains only the 5 workspace crate version bumps (`4.0.0 -> 5.0.0`); zero external dependency changes.

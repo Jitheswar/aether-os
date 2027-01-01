@@ -15,7 +15,7 @@
 
 ## Key v5.0 & v4.0 Subcommands & Flags
 
-- **`provider discover`** (v5.0): list the installed `claude`, `codex` and `agy` binaries and the accounts that Omarchy knows, and print a `config.json` to start from, with warnings about what still needs doing. It runs without the daemon, changes nothing and opens no credentials. What only the user can decide stays a placeholder that `aetherd` refuses to start with, and `allow_unverified_tool_isolation` stays `false`.
+- **`provider discover`** (v5.0): list the installed `claude`, `codex` and `agy` binaries and the accounts that Omarchy knows, and print a `config.json` to start from, with a profile for each account and warnings about what still needs doing. It runs without the daemon, changes nothing and opens no credentials. What only the user can decide stays a placeholder that `aetherd` refuses to start with, and `allow_unverified_tool_isolation` stays `false`.
 
 - **`secret set <NAME> (--stdin | --value-env <ENV_VAR>)`** — store or rotate a write-only secret (mutually exclusive required `ArgGroup`; no raw `--value` argv flag; `--stdin` strips a single trailing `\r\n`/`\n`; unset `--value-env` fails locally with exit code `1`)
 - **`secret list`** / **`secret delete <NAME>`**
@@ -59,4 +59,4 @@
 
 ## Verification
 
-- Run: `cargo test -p aether-cli` (27 passed: 21 bin + 6 `e2e_cli`)
+- Run: `cargo test -p aether-cli` (28 passed: 22 bin + 6 `e2e_cli`)
