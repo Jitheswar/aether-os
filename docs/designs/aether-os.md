@@ -577,7 +577,7 @@ pub trait CassetteStore: Send + Sync {
 ### Additional Resources
 
 *   Project root overview (greenfield status & project mission): [../../README.md](../../README.md)
-*   Brainstorm concepts brief (aligned predecessor summary; this design doc is authoritative): [../../concepts_brief.md](../../concepts_brief.md)
+*   Brainstorm concepts brief (aligned predecessor summary; this design doc is authoritative): [./aether-os-brief.md](./aether-os-brief.md)
 *   Goldfish review resolution ledger: [./reviews/05_resolution.md](./reviews/05_resolution.md)
 
 ### Future Improvements

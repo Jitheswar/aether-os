@@ -13,7 +13,7 @@
 
 ## Resolution Summary
 
-Every Blocker and Major across all four fresh-context Goldfish reviews is classified below as **FIX** or **CONTEST** with concrete technical rationale. All accepted `FIX` items (plus high-value Nits) have been applied directly to [aether-os.md](../aether-os.md) and aligned in [concepts_brief.md](../../../concepts_brief.md).
+Every Blocker and Major across all four fresh-context Goldfish reviews is classified below as **FIX** or **CONTEST** with concrete technical rationale. All accepted `FIX` items (plus high-value Nits) have been applied directly to [aether-os.md](../aether-os.md) and aligned in [aether-os-brief.md](../aether-os-brief.md).
 
 --------------------------------------------------------------------------------
 

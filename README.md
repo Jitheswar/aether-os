@@ -276,7 +276,7 @@ systemctl --user enable --now aetherd.service
   - [`docs/designs/reviews/v1_04_resolution.md`](./docs/designs/reviews/v1_04_resolution.md)
   - [`docs/designs/reviews/v1_05_drift_report.md`](./docs/designs/reviews/v1_05_drift_report.md)
 - AetherOS v0.1 specification: [`docs/designs/aether-os.md`](./docs/designs/aether-os.md)
-- AetherOS v0.1 concepts brief: [`concepts_brief.md`](./concepts_brief.md)
+- AetherOS v0.1 concepts brief: [`docs/designs/aether-os-brief.md`](./docs/designs/aether-os-brief.md)
 - AetherOS v0.1 review logs:
   - [`docs/designs/reviews/01_zoom_out.md`](./docs/designs/reviews/01_zoom_out.md)
   - [`docs/designs/reviews/02_comprehension.md`](./docs/designs/reviews/02_comprehension.md)
