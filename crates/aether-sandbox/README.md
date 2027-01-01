@@ -51,7 +51,7 @@
 - Validates `spec.bwrap_bin` is executable (`Unavailable`), `spec.bin` is in `spec.allowed_bins` (`BinNotAllowed`), `spec.resource_limits.validate()`, and every `ro_binds`, `rw_binds`, and `workdir` path via `open_dir_path_nosymlink` (holding fds across spawn).
 - Mounts `--ro-bind /usr /usr` plus existing `/bin`, `/lib`, `/lib64`, then `--proc /proc --dev /dev --size 67108864 --tmpfs /tmp --unshare-all --unshare-user --disable-userns --cap-drop ALL --die-with-parent --new-session --clearenv --setenv PATH /usr/bin:/bin --setenv HOME /tmp --setenv LC_ALL C.UTF-8`, optional `--seccomp <fd>`, workspace binds, and `--chdir`.
 - `RLIMIT_NPROC` is intentionally omitted because Linux counts all processes/threads per real UID across namespaces; per-sandbox PID limits come from cgroup v2 `TasksMax`.
-- Keeps the parent environment intact when invoking outer `systemd-run --user` (so it inherits `DBUS_SESSION_BUS_ADDRESS` / `XDG_RUNTIME_DIR`); `bwrap --clearenv` clears the sandbox environment.
+- Starts `bwrap` with an empty environment, and `systemd-run --user` with only `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`. `bwrap --clearenv` is not enough: PID 1 in the sandbox is `bwrap` itself, and a sandboxed program can read the environment that `bwrap` was started with in `/proc/1/environ`.
 - `probe_sandbox_capabilities` checks `openat2`, `bwrap`, `bwrap --version`, `bwrap --seccomp`, `systemd-run --user --scope`, and (when both succeed) the composed `systemd-run --user --scope ... -- bwrap ... --seccomp <fd>` invocation.
 - Concurrently reads and drains `stdout`/`stderr` up to `MAX_OUTPUT_BYTES` each. Timeout kills/reaps and returns `Ok(BwrapOutput { exit_code: -1, timed_out: true, .. })`; cancellation kills/reaps and returns `Err(SandboxError::Cancelled)`.
 
@@ -84,4 +84,4 @@
 
 ## Verification
 
-- Run: `cargo test -p aether-sandbox` (29 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, `/usr/bin/python3`, and a `systemd --user` session).
+- Run: `cargo test -p aether-sandbox` (30 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, `/usr/bin/python3`, and a `systemd --user` session).

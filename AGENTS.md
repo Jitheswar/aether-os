@@ -172,6 +172,7 @@ In `crates/aetherd/src/migrations.rs`:
 ## Deliberate, though it looks wrong
 
 - Direct syscalls such as `FsRead`, `Exec` and `VcmCompact` ignore `require_approval`. The operator who sends them is trusted. Approval governs what an agent does inside a turn.
+- `build_outer_command` clears the environment although `bwrap` gets `--clearenv`. That flag doesn't cover the sandbox's PID 1, whose environment a sandboxed program can read.
 - `RLIMIT_NPROC` isn't set. It counts every process the user owns, so it would stop bubblewrap from starting.
 - `openat2` directory opens leave out `O_NOFOLLOW`. `RESOLVE_NO_SYMLINKS` already refuses symlinks, and adding the flag changes the error.
 - `ProviderRegistry` doesn't implement `InferenceProvider`, so nothing can bypass the fallback check in `complete_routed`.

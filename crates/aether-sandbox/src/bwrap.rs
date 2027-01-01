@@ -23,6 +23,8 @@ pub const MAX_OUTPUT_BYTES: usize = 262_144;
 pub const TMPFS_SIZE_BYTES: u64 = 67_108_864;
 const RLIMIT_FSIZE_VAL: u64 = 67_108_864;
 const RLIMIT_NOFILE_VAL: u64 = 256;
+/// What `systemd-run --user` needs to reach the user's service manager.
+const SYSTEMD_RUN_ENV: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
 #[derive(Debug, Clone)]
 pub struct BwrapSpec {
@@ -302,6 +304,33 @@ async fn read_capped<R: AsyncRead + Unpin>(
     Ok(())
 }
 
+/// Builds the outer `Command`: `systemd-run --user --scope` when cgroup limiting is
+/// active, otherwise `bwrap` directly.
+///
+/// It starts with an empty environment, apart from [`SYSTEMD_RUN_ENV`] for `systemd-run`.
+/// `bwrap --clearenv` is not enough: it clears the environment of the sandboxed program, but
+/// PID 1 of the sandbox is `bwrap` itself, and the program can read what `bwrap` was started
+/// with in `/proc/1/environ`. That would hand it the daemon's environment, API keys included.
+fn build_outer_command(use_cgroup: bool, spec: &BwrapSpec, bwrap_args: &[OsString]) -> Command {
+    if use_cgroup {
+        let unit = new_scope_unit_name();
+        let scope_args =
+            build_systemd_scope_args(&unit, &spec.resource_limits, &spec.bwrap_bin, bwrap_args);
+        let mut c = Command::new(&spec.systemd_run_bin);
+        c.args(&scope_args).env_clear();
+        for key in SYSTEMD_RUN_ENV {
+            if let Some(value) = std::env::var_os(key) {
+                c.env(key, value);
+            }
+        }
+        c
+    } else {
+        let mut c = Command::new(&spec.bwrap_bin);
+        c.args(bwrap_args).env_clear();
+        c
+    }
+}
+
 /// Runs a subprocess inside an ephemeral `bubblewrap` sandbox with strict bind
 /// validation, optional x86_64 cBPF seccomp, optional cgroup v2 limits via
 /// `systemd-run --user --scope`, resource limits, concurrent stdout/stderr
@@ -360,20 +389,7 @@ pub async fn run_sandboxed(
         CgroupMode::Auto => cgroup_env_plausible(&spec.systemd_run_bin),
     };
 
-    // Keep the parent environment intact so outer `systemd-run --user` inherits
-    // DBUS_SESSION_BUS_ADDRESS / XDG_RUNTIME_DIR; `bwrap --clearenv` clears the sandbox env.
-    let mut cmd = if use_cgroup {
-        let unit = new_scope_unit_name();
-        let scope_args =
-            build_systemd_scope_args(&unit, &spec.resource_limits, &spec.bwrap_bin, &bwrap_args);
-        let mut c = Command::new(&spec.systemd_run_bin);
-        c.args(&scope_args);
-        c
-    } else {
-        let mut c = Command::new(&spec.bwrap_bin);
-        c.args(&bwrap_args);
-        c
-    };
+    let mut cmd = build_outer_command(use_cgroup, spec, &bwrap_args);
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -582,6 +598,60 @@ mod tests {
         assert_eq!(out.stdout, "inside-ok");
         assert!(!out.timed_out);
         assert!(!out.stdout_truncated);
+    }
+
+    /// Asserts that `environ`, the contents of `/proc/1/environ` and `/proc/self/environ` read
+    /// in a sandbox, hold nothing from this process beyond what `systemd-run` needs.
+    fn assert_only_sandbox_env(environ: &str, cgroup_mode: CgroupMode) {
+        assert!(
+            std::env::var_os("PATH").is_some(),
+            "the test needs a parent environment that could leak"
+        );
+        let allowed: &[&str] = match cgroup_mode {
+            // `systemd-run` adds INVOCATION_ID itself.
+            CgroupMode::Required => &[
+                "XDG_RUNTIME_DIR",
+                "DBUS_SESSION_BUS_ADDRESS",
+                "INVOCATION_ID",
+            ],
+            _ => &[],
+        };
+        for entry in environ.split('\0').filter(|e| !e.is_empty()) {
+            let (key, value) = entry.split_once('=').unwrap_or((entry, ""));
+            let set_by_bwrap = match key {
+                "PATH" => value == "/usr/bin:/bin",
+                "HOME" => value == "/tmp",
+                "LC_ALL" => value == "C.UTF-8",
+                "PWD" => true,
+                _ => false,
+            };
+            assert!(
+                set_by_bwrap || allowed.contains(&key),
+                "the sandbox can read {key} from the daemon's environment"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_environment_is_not_readable_from_the_sandbox() {
+        let dir = TempDir::new().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir(&ws).unwrap();
+
+        for cgroup_mode in [CgroupMode::Disabled, CgroupMode::Required] {
+            let mut spec = base_spec(
+                &ws,
+                "/usr/bin/cat",
+                vec!["/proc/1/environ", "/proc/self/environ"],
+                Duration::from_secs(5),
+            );
+            spec.cgroup_mode = cgroup_mode;
+            let out = run_sandboxed(&spec, CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, 0, "stderr: {}", out.stderr);
+            assert_only_sandbox_env(&out.stdout, cgroup_mode);
+        }
     }
 
     #[tokio::test]

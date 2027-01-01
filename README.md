@@ -303,9 +303,9 @@ Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
 - `cargo fmt --all -- --check` — passed
 - `cargo clippy --workspace --all-targets -- -D warnings` — passed (0 warnings)
-- `cargo test --workspace` — **233 passed, 0 failed, 0 ignored**
+- `cargo test --workspace` — **234 passed, 0 failed, 0 ignored**
   - `aether-proto`: 16 passed
-  - `aether-sandbox`: 29 passed
+  - `aether-sandbox`: 30 passed
   - `aether-kernel`: 58 passed
   - `aetherd`: 108 passed (77 lib + 31 `e2e_os`)
   - `aether-cli`: 22 passed (17 bin + 5 `e2e_cli`)
