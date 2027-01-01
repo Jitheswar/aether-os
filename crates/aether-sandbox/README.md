@@ -84,4 +84,4 @@
 
 ## Verification
 
-- Run: `cargo test -p aether-sandbox` (29 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, and optionally `systemd --user` for cgroup v2 tests).
+- Run: `cargo test -p aether-sandbox` (29 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, `/usr/bin/python3`, and a `systemd --user` session).

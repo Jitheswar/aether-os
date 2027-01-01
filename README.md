@@ -1,5 +1,7 @@
 # AetherOS v4.0
 
+[![CI](https://github.com/Jitheswar/aether-os/actions/workflows/ci.yml/badge.svg)](https://github.com/Jitheswar/aether-os/actions/workflows/ci.yml)
+
 ## System Overview
 
 AetherOS v4.0 is a user-space recoverable, operator-governed, event-driven multi-agent AI operating system layer written in Rust on Linux x86_64. A single local daemon (`aetherd`) mediates agent lifecycles, kernel-held capabilities with optional human-in-the-loop (HITL) approval gates and sliding-window rate quotas, daemon-brokered outbound HTTP secrets (`SecretUse`), multi-provider/multi-model routing (`ProviderRegistry` + `Infer.allowed_models`), `openat2` + `bubblewrap` + x86_64 cBPF seccomp + cgroup v2 confinement, reversible Elephant checkpoints/rewinds/independent root forks, operator-only `VcmCompact` summarization with persisted `chars_per_token_milli`, budget top-up revival (`AgentTopUpBudget`), bounded autonomous triggers (`Interval`, `OneShot`, `SwarmMention`) driven by an in-daemon `TriggerScheduler`, capability-gated Swarm Board IPC (`Notify`-driven), parallel `DelegateSwarm` Goldfish fan-out (`JoinSet` inside a drop-safe supervisor), priority-weighted starvation-free `TurnGate` scheduling, bounded Elephant-to-Elephant delegation (`MAX_DELEGATION_DEPTH = 4`), SSRF-proof brokered HTTP(S) egress (with opt-in mutating methods), 3-zone Virtual Context Memory (VCM) paging, capability-gated semantic search (`semfs.db`), `Notify`-driven event streaming, FD-pinned backup verification and two-phase atomic restore, read-only filtered `AuditQuery`, FK-safe `AgentPrune`, and tamper-evident auditing over a `0600` Unix Domain Socket (UDS). Operators and scripts interact with `aetherd` through the `aether` CLI.
@@ -93,6 +95,14 @@ Workspace dependency DAG (strictly acyclic):
 - **Confinement, SSRF-Proof Egress & Day-2 Ops (v1.0)**: `openat2` (`RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`), `bwrap` (`--unshare-all --unshare-user --disable-userns --cap-drop ALL --clearenv`), 53-instruction x86_64 cBPF seccomp denylist, `systemd-run --user --scope` cgroup v2 quotas, `reqwest` + `SsrfSafeResolver`, `MonotonicClock`, `OpenAiCompatProvider` retry/circuit breaker, `VACUUM INTO` backups, RFC 2104 HMAC-SHA256 audit checkpoints, `0o600` JSON config/logging, and `aether doctor`.
 
 ## Quickstart
+
+### Prerequisites
+
+- Linux x86_64, stable Rust, and a C compiler (for the bundled SQLite and `aws-lc` sources)
+- `bubblewrap` 0.8 or newer at `/usr/bin/bwrap`, with unprivileged user namespaces enabled. Ubuntu restricts them through AppArmor; [`ci.yml`](./.github/workflows/ci.yml) shows the setup.
+- A systemd user session for cgroup v2 limits. `aetherd` runs without one in its default `auto` mode, but the tests need it.
+
+`aether doctor` reports what the host supports. `cargo test` also needs `/usr/bin/python3`, and fails rather than skips when one of these is missing.
 
 ### Build
 
@@ -286,6 +296,8 @@ systemctl --user enable --now aetherd.service
   - [`docs/designs/reviews/06_drift_report.md`](./docs/designs/reviews/06_drift_report.md)
 
 ## System Verification
+
+[CI](./.github/workflows/ci.yml) runs the format, lint, rustdoc, and test checks on every push.
 
 Verified offline on Linux x86_64 (`7.3.11-2-omarchy`, Rust `1.100.1`):
 
