@@ -677,6 +677,7 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         .await?;
 
     let mut trigger_task = tokio::spawn(run_trigger_scheduler(ctx.clone()));
+    tokio::spawn(retry_failed_writes(ctx.clone()));
 
     let task_socket = socket_path.clone();
     let task_ctx = ctx.clone();
@@ -753,7 +754,12 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
 
         let shutdown_ms = read_now_ms(&task_ctx, task_ctx.daemon_uid);
         let st_shut = task_ctx.state.clone();
-        let _ = tokio::task::spawn_blocking(move || st_shut.save_last_seen_ms(shutdown_ms)).await;
+        // The last chance to save a revoke or kill that could not be saved before.
+        if let Ok(Err(e)) =
+            tokio::task::spawn_blocking(move || st_shut.save_last_seen_ms(shutdown_ms)).await
+        {
+            tracing::error!(error = %e, "state.db not writable at shutdown; any unsaved revoke or kill is undone at the next start");
+        }
 
         let _ = task_ctx
             .audit
@@ -783,6 +789,20 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         shutdown,
         task: Some(task),
     })
+}
+
+/// Keeps retrying revokes, kills and their audit entries that could not be written, for example
+/// because the disk was full. Any other write saves them too, but an idle daemon makes none.
+async fn retry_failed_writes(ctx: Arc<DaemonCtx>) {
+    let interval = Duration::from_secs(5);
+    while tokio::time::timeout(interval, ctx.shutdown.cancelled())
+        .await
+        .is_err()
+    {
+        let st = ctx.state.clone();
+        let _ = tokio::task::spawn_blocking(move || st.retry_unsaved()).await;
+        let _ = ctx.audit.flush().await;
+    }
 }
 
 pub(crate) fn cancel_all_agents(kernel: &Arc<Mutex<Kernel>>) {

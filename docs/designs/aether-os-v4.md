@@ -49,6 +49,7 @@ AetherOS v4.0 adds four capabilities across the existing five acyclic Rust crate
     *   `ctx.mutation_lock` (async `tokio::sync::Mutex`) -> short `std::sync::Mutex<Kernel>` -> `spawn_blocking` SQLite / `AuditActor` -> short `std::sync::Mutex<Kernel>` commit.
     *   `std::sync::Mutex<Kernel>` is never held across `.await` or `spawn_blocking`.
     *   `ctx.mutation_lock` is never held across inference, `bwrap` execution, HTTP egress, `TurnGate` waits, HITL approval waits, or post-prune `semfs.db` cleanup.
+    *   Exception: `CapRevoke` and `KillAgent` commit in `Kernel` before they persist, so that a failed write can't keep authority alive ([Write-Ahead Persistence Order](./aether-os.md#write-ahead-persistence-order)).
     *   All SQLite upserts use `ON CONFLICT(...) DO UPDATE` (never `INSERT OR REPLACE`); file opens preserve `O_NOFOLLOW` + `fchmod` `0o600` discipline.
 5.  **Agent-isolated secret boundary**:
     *   Raw secret values are never returned over UDS (`SecretList` returns metadata only) and never written into `audit.db`, `KernelEvent`, `tracing`, `pending_approvals.action_summary`, `Debug` output, prompts, or VCM pages.

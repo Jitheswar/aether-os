@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::thread;
 
@@ -145,6 +145,7 @@ enum AuditCommand {
     Append {
         entry: AuditEntry,
         ack: Option<oneshot::Sender<Result<i64, AuditError>>>,
+        retry_later: bool,
     },
     Checkpoint {
         created_at_ms: i64,
@@ -194,9 +195,27 @@ fn run_writer_loop(
         }
     };
 
+    // Entries that could not be written but must not be lost, oldest first.
+    let mut unwritten: VecDeque<AuditEntry> = VecDeque::new();
+
     while let Some(cmd) = rx.blocking_recv() {
+        while let Some(entry) = unwritten.front() {
+            let Ok((seq, hash)) = append_single(&conn, last_seq, &last_hash, entry) else {
+                break;
+            };
+            last_seq = seq;
+            last_hash = hash;
+            enforce_sqlite_sidecar_0600(&db_path);
+            tracing::info!(event_type = %entry.event_type, "wrote an audit entry that failed before");
+            unwritten.pop_front();
+        }
+
         match cmd {
-            AuditCommand::Append { entry, ack } => {
+            AuditCommand::Append {
+                entry,
+                ack,
+                retry_later,
+            } => {
                 let res = append_single(&conn, last_seq, &last_hash, &entry);
                 match res {
                     Ok((new_seq, new_hash)) => {
@@ -211,6 +230,9 @@ fn run_writer_loop(
                         tracing::error!(error = %err, event_type = %entry.event_type, "audit append failed");
                         if let Some(tx) = ack {
                             let _ = tx.send(Err(err));
+                        }
+                        if retry_later {
+                            unwritten.push_back(entry);
                         }
                     }
                 }
@@ -380,11 +402,22 @@ impl AuditActor {
     }
 
     pub async fn log_critical(&self, entry: AuditEntry) -> Result<i64, AuditError> {
+        self.append(entry, false).await
+    }
+
+    /// Like `log_critical`, for a revoke or kill. Those are already in force, so if the entry can't
+    /// be written now, it is kept and written before the next one.
+    pub async fn log_critical_or_retry_later(&self, entry: AuditEntry) -> Result<i64, AuditError> {
+        self.append(entry, true).await
+    }
+
+    async fn append(&self, entry: AuditEntry, retry_later: bool) -> Result<i64, AuditError> {
         let (ack_tx, ack_rx) = oneshot::channel();
         self.tx
             .send(AuditCommand::Append {
                 entry,
                 ack: Some(ack_tx),
+                retry_later,
             })
             .await
             .map_err(|_| AuditError::Closed)?;
@@ -393,7 +426,11 @@ impl AuditActor {
 
     pub async fn log_normal(&self, entry: AuditEntry) -> Result<(), AuditError> {
         self.tx
-            .send(AuditCommand::Append { entry, ack: None })
+            .send(AuditCommand::Append {
+                entry,
+                ack: None,
+                retry_later: false,
+            })
             .await
             .map_err(|_| AuditError::Closed)
     }
@@ -422,6 +459,7 @@ impl AuditActor {
         ack_rx.await.map_err(|_| AuditError::Closed)?
     }
 
+    /// Waits until the entries sent so far have been handled, and retries those that are kept.
     pub async fn flush(&self) -> Result<(), AuditError> {
         let (tx, rx) = oneshot::channel();
         self.tx
@@ -1220,6 +1258,56 @@ mod tests {
         assert!(v2.valid);
         assert_eq!(v2.checked_entries, 4);
         actor2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn kept_entries_are_written_before_the_next_one() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("audit.db");
+        let actor = tokio::task::spawn_blocking({
+            let db = db.clone();
+            move || AuditActor::open(&db)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let entry = |event_type: &str, ts| mk_entry(event_type, serde_json::json!({}), ts);
+
+        let other = Connection::open(&db).unwrap();
+        other
+            .execute_batch(
+                "CREATE TRIGGER full_disk BEFORE INSERT ON audit_events
+                 BEGIN SELECT RAISE(ABORT, 'simulated full disk'); END;",
+            )
+            .unwrap();
+        for (kind, ts) in [("AgentRevoked", 10), ("CapRevoked", 20)] {
+            let res = actor.log_critical_or_retry_later(entry(kind, ts)).await;
+            assert!(res.is_err());
+        }
+        // Other entries are not kept: their caller refuses the operation instead.
+        assert!(actor.log_critical(entry("FsRead", 30)).await.is_err());
+        actor.flush().await.unwrap();
+
+        other.execute_batch("DROP TRIGGER full_disk;").unwrap();
+        let seq = actor.log_critical(entry("ToolExec", 40)).await.unwrap();
+        assert_eq!(seq, 3);
+        let written: Vec<_> = actor
+            .tail(10)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.event_type, e.timestamp_ms))
+            .collect();
+        assert_eq!(
+            written,
+            [
+                ("AgentRevoked".to_string(), 10),
+                ("CapRevoked".to_string(), 20),
+                ("ToolExec".to_string(), 40),
+            ]
+        );
+        assert!(actor.verify_chain().await.unwrap().valid);
+        actor.shutdown().await.unwrap();
     }
 
     #[tokio::test]

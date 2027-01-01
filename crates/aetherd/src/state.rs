@@ -329,10 +329,18 @@ fn row_to_page(row: &rusqlite::Row<'_>) -> Result<VcmPage, KernelError> {
     })
 }
 
+/// A change that could not be saved: its time, and the statements to run again.
+type UnsavedChange = (
+    i64,
+    Box<dyn Fn(&Connection) -> Result<(), KernelError> + Send>,
+);
+
 /// Durable SQLite WAL store (`synchronous = FULL`) for agents, capabilities, and Zone 0/1 VCM pages.
 #[derive(Clone)]
 pub struct StateStore {
     conn: Arc<Mutex<Connection>>,
+    /// Revokes and kills that are in force but could not be saved, oldest first.
+    unsaved: Arc<Mutex<Vec<UnsavedChange>>>,
     db_path: PathBuf,
 }
 
@@ -349,6 +357,7 @@ impl StateStore {
         enforce_sqlite_sidecar_0600(&db_path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
+            unsaved: Arc::default(),
             db_path,
         })
     }
@@ -383,10 +392,8 @@ impl StateStore {
 
     /// Advances `daemon_meta['last_seen_ms']` monotonically.
     pub fn save_last_seen_ms(&self, now_ms: i64) -> Result<(), KernelError> {
-        let conn = self.lock_conn()?;
-        Self::upsert_last_seen_ms(&conn, now_ms)?;
-        enforce_sqlite_sidecar_0600(&self.db_path);
-        Ok(())
+        // Every transaction does this.
+        self.with_tx(now_ms, |_| Ok(()))
     }
 
     fn upsert_last_seen_ms(conn: &Connection, ts_ms: i64) -> Result<(), KernelError> {
@@ -418,6 +425,10 @@ impl StateStore {
             .to_str()
             .ok_or_else(|| KernelError::InvalidInput("backup path is not valid UTF-8".into()))?;
         let conn = self.lock_conn()?;
+        // Restoring a backup must not bring back a revoked capability or a killed agent.
+        self.save_unsaved(&conn).map_err(|e| {
+            KernelError::Storage(format!("no backup while a revoke or kill is unsaved: {e}"))
+        })?;
         conn.execute("VACUUM INTO ?1", params![dest_str])
             .map_err(db_err)?;
         Ok(())
@@ -429,14 +440,70 @@ impl StateStore {
             .map_err(|_| KernelError::Storage("state.db mutex poisoned".to_string()))
     }
 
+    /// Runs `f` in a transaction. Revokes and kills that could not be saved go first, and if they
+    /// still can't be, `f` doesn't run: nothing may be saved on top of rows that still show a
+    /// revoked capability or a killed agent as live.
     fn with_tx<T, F>(&self, now_ms: i64, f: F) -> Result<T, KernelError>
     where
         F: FnOnce(&Connection) -> Result<T, KernelError>,
     {
         let conn = self.lock_conn()?;
+        self.save_unsaved(&conn)?;
+        self.run_tx(&conn, now_ms, f)
+    }
+
+    /// Like `with_tx`, for a revoke or kill. Those are already in force in the kernel, so if `f`
+    /// can't be saved now, for example because the disk is full, it is kept and saved later.
+    fn with_tx_or_retry_later<T, F>(&self, now_ms: i64, f: F) -> Result<T, KernelError>
+    where
+        F: Fn(&Connection) -> Result<T, KernelError> + Send + 'static,
+    {
+        let conn = self.lock_conn()?;
+        let res = self
+            .save_unsaved(&conn)
+            .and_then(|()| self.run_tx(&conn, now_ms, &f));
+        if res.is_err() {
+            let retry = Box::new(move |conn: &Connection| f(conn).map(drop));
+            self.lock_unsaved()?.push((now_ms, retry));
+        }
+        res
+    }
+
+    /// Saves the revokes and kills that could not be saved before, if there are any.
+    pub fn retry_unsaved(&self) -> Result<(), KernelError> {
+        let conn = self.lock_conn()?;
+        self.save_unsaved(&conn)
+    }
+
+    fn save_unsaved(&self, conn: &Connection) -> Result<(), KernelError> {
+        let mut unsaved = self.lock_unsaved()?;
+        let Some(&(last_ms, _)) = unsaved.last() else {
+            return Ok(());
+        };
+        self.run_tx(conn, last_ms, |conn| {
+            unsaved.iter().try_for_each(|(_, retry)| retry(conn))
+        })?;
+        tracing::info!(
+            count = unsaved.len(),
+            "saved revokes and kills that failed to save before"
+        );
+        unsaved.clear();
+        Ok(())
+    }
+
+    fn lock_unsaved(&self) -> Result<std::sync::MutexGuard<'_, Vec<UnsavedChange>>, KernelError> {
+        self.unsaved
+            .lock()
+            .map_err(|_| KernelError::Storage("unsaved changes mutex poisoned".to_string()))
+    }
+
+    fn run_tx<T, F>(&self, conn: &Connection, now_ms: i64, f: F) -> Result<T, KernelError>
+    where
+        F: FnOnce(&Connection) -> Result<T, KernelError>,
+    {
         conn.execute_batch("BEGIN IMMEDIATE").map_err(db_err)?;
-        let res = f(&conn).and_then(|val| {
-            Self::upsert_last_seen_ms(&conn, now_ms)?;
+        let res = f(conn).and_then(|val| {
+            Self::upsert_last_seen_ms(conn, now_ms)?;
             Ok(val)
         });
         match res {
@@ -718,15 +785,19 @@ impl StateStore {
         self.with_tx(now_ms, |conn| insert_cap_row(conn, cap))
     }
 
+    /// Saves a cascading revoke that the kernel has already made, and cancels the pending approvals
+    /// for those capabilities. If this fails, it is retried later. An empty `cap_ids`, as when a
+    /// revoke is repeated, retries the earlier ones.
     pub fn mark_caps_revoked(
         &self,
         cap_ids: &[CapId],
         now_ms: i64,
     ) -> Result<Vec<ApprovalId>, KernelError> {
         if cap_ids.is_empty() {
-            return Ok(Vec::new());
+            return self.retry_unsaved().map(|()| Vec::new());
         }
-        self.with_tx(now_ms, |conn| {
+        let cap_ids = cap_ids.to_vec();
+        self.with_tx_or_retry_later(now_ms, move |conn| {
             let mut stmt = conn
                 .prepare("UPDATE capabilities SET revoked = 1 WHERE cap_id = ?1")
                 .map_err(db_err)?;
@@ -741,7 +812,7 @@ impl StateStore {
                 )
                 .map_err(db_err)?;
             let mut cancelled = Vec::new();
-            for cid in cap_ids {
+            for cid in &cap_ids {
                 let cid_s = cid.to_string();
                 stmt.execute(params![cid_s]).map_err(db_err)?;
                 let rows: Vec<String> = sel_stmt
@@ -759,13 +830,18 @@ impl StateStore {
     }
 
     /// Atomically persists a cascading kill (terminated agents, parent refunds, revoked caps,
-    /// cancelled pending approvals, and disabled triggers).
+    /// cancelled pending approvals, and disabled triggers). If this fails, it is retried later. An
+    /// empty `kill`, as when a kill is repeated, retries the earlier ones.
     pub fn persist_kill_cascade(
         &self,
         kill: &KillAgentResult,
         now_ms: i64,
     ) -> Result<Vec<ApprovalId>, KernelError> {
-        self.with_tx(now_ms, |conn| {
+        if kill.terminated_agents.is_empty() {
+            return self.retry_unsaved().map(|()| Vec::new());
+        }
+        let kill = kill.clone();
+        self.with_tx_or_retry_later(now_ms, move |conn| {
             for aid in &kill.terminated_agents {
                 conn.execute(
                     "UPDATE agents
@@ -3348,6 +3424,97 @@ mod tests {
             created_at_ms: 100,
             require_approval: false,
             max_calls_per_minute: mcpm,
+        }
+    }
+
+    #[test]
+    fn unsaved_revoke_and_kill_go_before_any_later_write() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::open(dir.path().join("state.db")).unwrap();
+        let sql = |sql: &str| store.lock_conn().unwrap().execute_batch(sql).unwrap();
+        // Returns whether the child is dead, whether the capability is revoked, and the parent.
+        let loaded = |store: &StateStore| {
+            let state = store.load_all().unwrap();
+            let by_name = |n: &str| state.agents.iter().find(|a| a.name == n).unwrap().clone();
+            let dead = by_name("child").state == AgentState::Terminated;
+            (dead, state.caps[0].revoked, by_name("parent"))
+        };
+
+        let mut parent = mk_test_agent("parent", AgentState::Ready, None, 10);
+        let child = mk_test_agent("child", AgentState::Ready, Some(parent.agent_id), 10);
+        let cap = mk_test_cap(parent.agent_id, None, None);
+        store.save_agent(&parent).unwrap();
+        store.save_agent(&child).unwrap();
+        store.save_cap(&cap, 11).unwrap();
+
+        // Only the kill can't be saved, so the revoke and the other writes have to wait for it.
+        sql(
+            "CREATE TRIGGER no_kill BEFORE UPDATE ON agents WHEN NEW.state = 'Terminated'
+             BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END;",
+        );
+        let kill = KillAgentResult {
+            terminated_agents: vec![child.agent_id],
+            revoked_caps: vec![],
+            parent_refunds: vec![(parent.agent_id, 1000)],
+        };
+        assert!(store.persist_kill_cascade(&kill, 20).is_err());
+        assert!(store.mark_caps_revoked(&[cap.cap_id], 21).is_err());
+        assert!(store
+            .update_agent_state(parent.agent_id, AgentState::Paused, 22)
+            .is_err());
+        assert!(store.backup_to(&dir.path().join("early.db")).is_err());
+        // Repeating either call finds nothing new to save, but must still report the failure.
+        assert!(store.mark_caps_revoked(&[], 23).is_err());
+        assert!(store
+            .persist_kill_cascade(&KillAgentResult::default(), 24)
+            .is_err());
+        assert_eq!(loaded(&store), (false, false, parent.clone()));
+
+        // The next write saves them first. It holds the parent's total with the refund included,
+        // as the kernel has it, so adding the refund again afterwards would count it twice.
+        sql("DROP TRIGGER no_kill;");
+        parent.token_budget_total = 2000;
+        parent.updated_at_ms = 30;
+        store.save_agent(&parent).unwrap();
+        assert_eq!(loaded(&store), (true, true, parent.clone()));
+        store.retry_unsaved().unwrap();
+        assert_eq!(loaded(&store), (true, true, parent));
+    }
+
+    #[test]
+    fn unsaved_revoke_is_saved_by_a_retry_a_backup_or_the_shutdown() {
+        type Save = fn(&StateStore, &Path) -> Result<(), KernelError>;
+        let saves: [(&str, Save); 4] = [
+            ("retry", |s, _| s.retry_unsaved()),
+            ("repeated revoke", |s, _| {
+                s.mark_caps_revoked(&[], 30).map(drop)
+            }),
+            ("shutdown", |s, _| s.save_last_seen_ms(30)),
+            ("backup", |s, backup| s.backup_to(backup)),
+        ];
+        for (name, save) in saves {
+            let dir = TempDir::new().unwrap();
+            let store = StateStore::open(dir.path().join("state.db")).unwrap();
+            let backup = dir.path().join("backup.db");
+            let agent = mk_test_agent("a", AgentState::Ready, None, 10);
+            let cap = mk_test_cap(agent.agent_id, None, None);
+            store.save_agent(&agent).unwrap();
+            store.save_cap(&cap, 11).unwrap();
+
+            let sql = |sql: &str| store.lock_conn().unwrap().execute_batch(sql).unwrap();
+            sql("CREATE TRIGGER full_disk BEFORE UPDATE ON daemon_meta
+                 BEGIN SELECT RAISE(ABORT, 'simulated full disk'); END;");
+            assert!(store.mark_caps_revoked(&[cap.cap_id], 20).is_err());
+            assert!(save(&store, &backup).is_err(), "{name}");
+            assert!(!store.load_all().unwrap().caps[0].revoked, "{name}");
+
+            sql("DROP TRIGGER full_disk;");
+            save(&store, &backup).unwrap();
+            assert!(store.load_all().unwrap().caps[0].revoked, "{name}");
+            if name == "backup" {
+                let restored = StateStore::open(&backup).unwrap();
+                assert!(restored.load_all().unwrap().caps[0].revoked);
+            }
         }
     }
 

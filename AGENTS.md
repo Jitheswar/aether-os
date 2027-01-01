@@ -96,6 +96,8 @@ A syscall that changes state takes these steps, in this order. Copy `handle_agen
 
 Apply before you audit. In the other order, a failed audit write returns early and leaves the change in SQLite but not in the running daemon. Some older handlers, such as `SpawnAgent` and `CapGrant`, still audit first. Don't copy them.
 
+`CapRevoke` and `KillAgent` are the exception: they apply first, then write, because a full disk must not keep a capability or an agent alive. `with_tx_or_retry_later` and `audit_critical_or_retry_later` keep what they can't write and retry it. `StateStore::with_tx` saves those changes before its own, so make every new write to `state.db` through it.
+
 ### Locks
 
 - Never hold the kernel mutex (`lock_kernel`) across I/O. The compiler rejects holding it across an `.await`, but not around a blocking call.

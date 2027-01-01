@@ -356,7 +356,7 @@ For every security-relevant state mutation that grants authority (`SpawnAgent`, 
 3.  Flush critical audit entry to `audit.db` (`log_critical().await`).
 4.  Commit mutation to in-memory `Kernel` and publish `KernelEvent` to `KernelEventBus` (short lock, drop lock). If step 2 or 3 fails, the syscall fails closed without mutating `Kernel`.
 
-`CapRevoke` and `KillAgent` run step 4 before step 3. They take authority away, so stopping at a failed audit write would leave the capability or agent live. The syscall still returns the audit error.
+`CapRevoke` and `KillAgent` take authority away, so no failed write may leave the capability or agent live. They run step 4 first, then steps 2 and 3. If one of those writes fails, for example because the disk is full, the syscall returns the error but the change stays in force. The daemon keeps the failed write and retries it before any later write to the same database, every 5 s, and at shutdown. If the daemon stops before a retry succeeds, the next start undoes the change.
 
 #### Database 1: `audit.db` (`aetherd/src/audit.rs`)
 

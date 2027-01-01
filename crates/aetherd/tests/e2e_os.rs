@@ -2052,6 +2052,163 @@ async fn regression_failed_audit_write_does_not_stop_revoke_or_kill() {
 
     handle.shutdown();
     handle.wait().await.unwrap();
+
+    // Both entries were kept, and went in ahead of the next one.
+    let last_three: String = audit_db
+        .query_row(
+            "SELECT group_concat(event_type) FROM
+                 (SELECT event_type FROM audit_events ORDER BY seq DESC LIMIT 3)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(last_three, "DaemonShutdown,AgentRevoked,CapRevoked");
+}
+
+/// With nowhere to write, as on a full disk, a revoke and a kill must still take effect. They must
+/// be saved and audited once that works again, or a restart would undo them.
+#[tokio::test]
+async fn regression_full_disk_does_not_stop_revoke_or_kill() {
+    let tmp = short_tempdir();
+    let state_dir = tmp.path().join("st");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("doc.txt"), "readable").unwrap();
+
+    let handle = boot_daemon(state_dir.clone()).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    let mut spawned = Vec::new();
+    for (name, token_budget) in [("parent", 1000), ("child", 400)] {
+        match call_ok(
+            &sock,
+            SyscallRequest::SpawnAgent {
+                name: name.into(),
+                role: AgentRole::Elephant,
+                parent_id: spawned.first().map(|&(agent_id, _)| agent_id),
+                system_prompt: "sys".into(),
+                token_budget,
+                max_context_tokens: None,
+                priority: None,
+                initial_scopes: vec![CapabilityScope::FsRead { root: ws.clone() }],
+                path_bounds: None,
+                ttl_secs: Some(600),
+                require_approval: false,
+                model: None,
+                max_calls_per_minute: None,
+            },
+        )
+        .await
+        {
+            ResponsePayload::AgentSpawned {
+                agent,
+                capabilities,
+            } => spawned.push((agent.agent_id, capabilities[0].cap_id)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+    let [(parent, parent_cap), (child, child_cap)] = spawned[..] else {
+        panic!("expected two agents");
+    };
+    let read = |agent_id, cap_id| SyscallRequest::FsRead {
+        agent_id,
+        cap_id,
+        rel_path: "doc.txt".into(),
+    };
+    call_ok(&sock, read(parent, parent_cap)).await;
+    call_ok(&sock, read(child, child_cap)).await;
+
+    // Every transaction writes to one of these tables, so now the daemon can't save anything.
+    let [state_db, audit_db] = [
+        ("state.db", "UPDATE ON daemon_meta"),
+        ("audit.db", "INSERT ON audit_events"),
+    ]
+    .map(|(file, write)| {
+        let db = Connection::open(state_dir.join(file)).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER full_disk BEFORE {write}
+             BEGIN SELECT RAISE(ABORT, 'simulated full disk'); END;"
+        ))
+        .unwrap();
+        db
+    });
+
+    let stop_both = [
+        SyscallRequest::KillAgent { agent_id: child },
+        SyscallRequest::CapRevoke { cap_id: parent_cap },
+    ];
+    // The second round is a retry. It must not report success while nothing has been saved.
+    for _ in 0..2 {
+        for call in &stop_both {
+            let err = call_err(&sock, call.clone()).await;
+            assert!(err.message.contains("simulated full disk"), "{err:?}");
+        }
+        for (agent_id, cap_id) in [(child, child_cap), (parent, parent_cap)] {
+            let err = call_err(&sock, read(agent_id, cap_id)).await;
+            assert_eq!(err.code, ErrorCode::CapabilityRevoked, "{err:?}");
+        }
+    }
+
+    // Once there is room again, the daemon saves and audits both without being asked.
+    for db in [&state_db, &audit_db] {
+        db.execute_batch("DROP TRIGGER full_disk;").unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let saved: bool = state_db
+            .query_row(
+                "SELECT (SELECT state = 'Terminated' FROM agents WHERE agent_id = ?1)
+                    AND (SELECT revoked FROM capabilities WHERE cap_id = ?2)",
+                [child.to_string(), parent_cap.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let audited: i64 = audit_db
+            .query_row(
+                "SELECT COUNT(*) FROM audit_events
+                 WHERE event_type IN ('AgentRevoked', 'CapRevoked')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        if saved && audited == 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "saved: {saved}, audit entries: {audited}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for call in stop_both {
+        call_ok(&sock, call).await;
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+    let handle = boot_daemon(state_dir).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    for (agent_id, cap_id) in [(child, child_cap), (parent, parent_cap)] {
+        let err = call_err(&sock, read(agent_id, cap_id)).await;
+        assert_eq!(err.code, ErrorCode::CapabilityRevoked, "{err:?}");
+    }
+    match call_ok(&sock, SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(agents) => {
+            let by_id = |id| agents.iter().find(|a| a.agent_id == id).unwrap();
+            assert_eq!(by_id(child).state, AgentState::Terminated);
+            // The child's unused 400 tokens went back to the parent exactly once.
+            assert_eq!(by_id(parent).token_budget_total, 1000);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match call_ok(&sock, SyscallRequest::AuditVerify).await {
+        ResponsePayload::AuditVerified(v) => assert!(v.valid, "{v:?}"),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
 }
 
 #[tokio::test]

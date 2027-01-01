@@ -9,7 +9,7 @@ use aether_kernel::swarm::{DEFAULT_RECENT_POSTS, DEFAULT_SWARM_READ_LIMIT};
 use aether_kernel::vcm::HistoryPageOptions;
 use aether_kernel::{Kernel, KernelError, KillAgentResult, SpawnAgentParams};
 use aether_proto::{
-    read_frame, write_frame, AgentId, AgentState, CapId, CapabilityScope, DaemonStatus, ErrorCode,
+    read_frame, write_frame, AgentId, AgentState, CapabilityScope, DaemonStatus, ErrorCode,
     HealthReport, MessageRole, ProtocolError, RawRequestHeader, ResponseEnvelope, ResponsePayload,
     SyscallRequest, SyscallResponse,
 };
@@ -205,6 +205,49 @@ pub(crate) async fn audit_critical(
         .await
         .map(|_| ())
         .map_err(|e| proto_err(ErrorCode::Internal, format!("audit failure: {e}")))
+}
+
+/// Like `audit_critical`, for a revoke or kill, which takes effect even if this fails. The audit
+/// writer then keeps the entry and retries it.
+pub(crate) async fn audit_critical_or_retry_later(
+    ctx: &DaemonCtx,
+    actor_uid: u32,
+    agent_id: Option<AgentId>,
+    event_type: &str,
+    payload: serde_json::Value,
+) -> Result<(), ProtocolError> {
+    let ts = read_now_ms(ctx, actor_uid);
+    ctx.audit
+        .log_critical_or_retry_later(AuditEntry {
+            timestamp_ms: ts,
+            agent_id,
+            actor_uid,
+            event_type: event_type.to_string(),
+            payload,
+        })
+        .await
+        .map(|_| ())
+        .map_err(|e| {
+            proto_err(
+                ErrorCode::Internal,
+                format!(
+                    "this took effect, but its audit entry could not be written; \
+                     the daemon keeps retrying (audit failure: {e})"
+                ),
+            )
+        })
+}
+
+/// Logs and returns the error for a revoke or kill that is in force but not in `state.db`.
+fn not_saved_err(done: String, err: KernelError) -> ProtocolError {
+    tracing::error!(error = %err, "{done}, but this could not be saved; will retry");
+    proto_err(
+        err.to_error_code(),
+        format!(
+            "{done}, but this could not be saved, so a restart could undo it; \
+             the daemon keeps retrying ({err})"
+        ),
+    )
 }
 
 pub(crate) async fn audit_normal(
@@ -977,49 +1020,40 @@ pub(crate) async fn dispatch_syscall(
         SyscallRequest::KillAgent { agent_id } => {
             let _mutation = ctx.mutation_lock.lock().await;
             let now = read_now_ms(ctx, actor_uid);
-            let preview = {
-                let k = lock_kernel(&ctx.kernel)?;
-                preview_kill_cascade(&k, agent_id)?
-            };
 
-            let mut cancelled_approvals = Vec::new();
-            if !preview.terminated_agents.is_empty() {
-                let st = ctx.state.clone();
-                let prev_clone = preview.clone();
-                cancelled_approvals =
-                    tokio::task::spawn_blocking(move || st.persist_kill_cascade(&prev_clone, now))
-                        .await
-                        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
-                        .map_err(map_kernel_err)?;
-            }
-
-            let committed = lock_kernel(&ctx.kernel)?
+            // Stop the agents before writing anything, so that no failed write, such as on a full
+            // disk, can keep them running.
+            let killed = lock_kernel(&ctx.kernel)?
                 .kill_agent(agent_id, now)
                 .map_err(map_kernel_err)?;
-            drop_approval_waiters(ctx, &cancelled_approvals);
 
-            // Audit after the kill: a failed audit write must not leave the agents running, nor
-            // skip the cleanup below.
-            let audited = if preview.terminated_agents.is_empty() {
-                Ok(())
-            } else {
-                audit_critical(
+            let st = ctx.state.clone();
+            let kill_db = killed.clone();
+            let saved = tokio::task::spawn_blocking(move || st.persist_kill_cascade(&kill_db, now))
+                .await
+                .map_err(|e| KernelError::Storage(e.to_string()))
+                .and_then(|r| r);
+            let cancelled_approvals = saved.as_deref().unwrap_or_default();
+            drop_approval_waiters(ctx, cancelled_approvals);
+
+            let mut audited = Ok(());
+            if !killed.terminated_agents.is_empty() {
+                audited = audit_critical_or_retry_later(
                     ctx,
                     actor_uid,
                     Some(agent_id),
                     "AgentRevoked",
                     json!({
-                        "terminated_agents": preview.terminated_agents.len(),
-                        "revoked_caps": preview.revoked_caps.len(),
+                        "terminated_agents": killed.terminated_agents.len(),
+                        "revoked_caps": killed.revoked_caps.len(),
                         "cancelled_approvals": cancelled_approvals.len(),
+                        "saved": saved.is_ok(),
                     }),
                 )
-                .await
-            };
+                .await;
 
-            if !committed.terminated_agents.is_empty() {
                 let semfs = ctx.semfs.clone();
-                let term_ids = committed.terminated_agents.clone();
+                let term_ids = killed.terminated_agents.clone();
                 let _ = tokio::task::spawn_blocking(move || {
                     for aid in term_ids {
                         let _ = semfs.delete_vcm_for_agent(aid);
@@ -1027,11 +1061,12 @@ pub(crate) async fn dispatch_syscall(
                 })
                 .await;
             }
+            saved.map_err(|e| not_saved_err(format!("agent {agent_id} is killed"), e))?;
             audited?;
 
             Ok(ResponsePayload::AgentsKilled {
-                terminated_agents: committed.terminated_agents,
-                revoked_caps: committed.revoked_caps,
+                terminated_agents: killed.terminated_agents,
+                revoked_caps: killed.revoked_caps,
             })
         }
 
@@ -1233,43 +1268,48 @@ pub(crate) async fn dispatch_syscall(
         SyscallRequest::CapRevoke { cap_id } => {
             let _mutation = ctx.mutation_lock.lock().await;
             let now = read_now_ms(ctx, actor_uid);
-            let (owner, to_revoke) = {
-                let k = lock_kernel(&ctx.kernel)?;
-                preview_revoke_cascade(&k, cap_id)?
+
+            // Revoke before writing anything, so that no failed write, such as on a full disk, can
+            // leave the capability usable.
+            let (owner, revoked_ids) = {
+                let mut k = lock_kernel(&ctx.kernel)?;
+                let revoked_ids = k.revoke_cap(cap_id, now).map_err(map_kernel_err)?;
+                let owner = k
+                    .list_caps(None)
+                    .iter()
+                    .find(|c| c.cap_id == cap_id)
+                    .map(|c| c.owner_agent_id);
+                (owner, revoked_ids)
             };
-
-            let mut cancelled_approvals = Vec::new();
-            if !to_revoke.is_empty() {
-                let st = ctx.state.clone();
-                let ids_db = to_revoke.clone();
-                cancelled_approvals =
-                    tokio::task::spawn_blocking(move || st.mark_caps_revoked(&ids_db, now))
-                        .await
-                        .map_err(|e| proto_err(ErrorCode::Internal, e.to_string()))?
-                        .map_err(map_kernel_err)?;
-            }
-
-            let revoked_ids = lock_kernel(&ctx.kernel)?
-                .revoke_cap(cap_id, now)
-                .map_err(map_kernel_err)?;
-            drop_approval_waiters(ctx, &cancelled_approvals);
             drop_approval_waiters_for_caps(ctx, &revoked_ids);
 
-            // Audit last: a failed audit write must not leave the capability usable.
-            if !to_revoke.is_empty() {
-                audit_critical(
+            let st = ctx.state.clone();
+            let ids_db = revoked_ids.clone();
+            let saved = tokio::task::spawn_blocking(move || st.mark_caps_revoked(&ids_db, now))
+                .await
+                .map_err(|e| KernelError::Storage(e.to_string()))
+                .and_then(|r| r);
+            let cancelled_approvals = saved.as_deref().unwrap_or_default();
+            drop_approval_waiters(ctx, cancelled_approvals);
+
+            let mut audited = Ok(());
+            if !revoked_ids.is_empty() {
+                audited = audit_critical_or_retry_later(
                     ctx,
                     actor_uid,
                     owner,
                     "CapRevoked",
                     json!({
                         "cap_id": cap_id,
-                        "revoked_count": to_revoke.len(),
+                        "revoked_count": revoked_ids.len(),
                         "cancelled_approvals": cancelled_approvals.len(),
+                        "saved": saved.is_ok(),
                     }),
                 )
-                .await?;
+                .await;
             }
+            saved.map_err(|e| not_saved_err(format!("capability {cap_id} is revoked"), e))?;
+            audited?;
 
             Ok(ResponsePayload::CapRevoked { revoked_ids })
         }
@@ -2280,36 +2320,6 @@ pub(crate) async fn dispatch_syscall(
             dry_run,
         } => handle_agent_prune(ctx, actor_uid, older_than_ms, dry_run).await,
     }
-}
-
-pub(crate) fn preview_revoke_cascade(
-    kernel: &Kernel,
-    root_cap_id: CapId,
-) -> Result<(Option<AgentId>, Vec<CapId>), ProtocolError> {
-    let all = kernel.list_caps(None);
-    let Some(root) = all.iter().find(|c| c.cap_id == root_cap_id) else {
-        return Err(map_kernel_err(KernelError::CapNotFound(root_cap_id)));
-    };
-    let owner = Some(root.owner_agent_id);
-    let mut queue = VecDeque::new();
-    let mut visited = HashSet::new();
-    let mut newly_revoked = Vec::new();
-    queue.push_back(root_cap_id);
-    visited.insert(root_cap_id);
-
-    while let Some(cur) = queue.pop_front() {
-        if let Some(rec) = all.iter().find(|c| c.cap_id == cur) {
-            if !rec.revoked {
-                newly_revoked.push(cur);
-            }
-        }
-        for c in &all {
-            if c.parent_cap_id == Some(cur) && visited.insert(c.cap_id) {
-                queue.push_back(c.cap_id);
-            }
-        }
-    }
-    Ok((owner, newly_revoked))
 }
 
 /// N4: Mirrors `Scheduler::kill_cascade` surviving-ancestor refund walk,

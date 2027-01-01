@@ -379,7 +379,7 @@ pub(crate) async fn cleanup_spawned_child_locked(
         {
             tracing::error!(error = %e, child = %child_id, "persist_kill_cascade failed during delegate cleanup");
         }
-        let _ = audit_critical(
+        let _ = audit_critical_or_retry_later(
             ctx,
             actor_uid,
             Some(child_id),
