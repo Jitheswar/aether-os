@@ -1,5 +1,6 @@
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::OwnedFd;
 
+use crate::process::create_filled_pipe;
 use crate::SandboxError;
 
 /// Linux `AUDIT_ARCH_X86_64` (`EM_X86_64 | __AUDIT_ARCH_64BIT | __AUDIT_ARCH_LE`).
@@ -240,44 +241,6 @@ pub fn encode_filter_bytes(filters: &[SockFilter]) -> Vec<u8> {
     bytes
 }
 
-fn write_all_fd(fd: RawFd, data: &[u8]) -> Result<(), SandboxError> {
-    let mut offset = 0usize;
-    while offset < data.len() {
-        let n = unsafe {
-            libc::write(
-                fd,
-                data[offset..].as_ptr() as *const libc::c_void,
-                data.len() - offset,
-            )
-        };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(SandboxError::Io(format!("write seccomp pipe: {err}")));
-        }
-        offset += n as usize;
-    }
-    Ok(())
-}
-
-fn create_seccomp_pipe_from(filters: &[SockFilter]) -> Result<OwnedFd, SandboxError> {
-    let bytes = encode_filter_bytes(filters);
-
-    let mut fds = [0 as RawFd; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(SandboxError::Io(format!("pipe2 for seccomp: {err}")));
-    }
-    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-
-    write_all_fd(write_fd.as_raw_fd(), &bytes)?;
-    drop(write_fd);
-    Ok(read_fd)
-}
-
 /// Creates an `O_CLOEXEC` pipe pre-populated with the 424-byte x86_64 cBPF filter,
 /// closes the write end, and returns the read end as an `OwnedFd`.
 ///
@@ -285,7 +248,7 @@ fn create_seccomp_pipe_from(filters: &[SockFilter]) -> Result<OwnedFd, SandboxEr
 /// `dup2(fd, 3)`) and pass its numeric value to `bwrap --seccomp <fd>`.
 pub fn create_seccomp_pipe() -> Result<OwnedFd, SandboxError> {
     let filters = build_seccomp_filter()?;
-    create_seccomp_pipe_from(&filters)
+    create_filled_pipe(&encode_filter_bytes(&filters))
 }
 
 /// Creates an `O_CLOEXEC` pipe pre-populated with the 480-byte CLI x86_64 cBPF
@@ -296,12 +259,13 @@ pub fn create_seccomp_pipe() -> Result<OwnedFd, SandboxError> {
 /// numeric value to `bwrap --seccomp <fd>`.
 pub fn create_cli_seccomp_pipe() -> Result<OwnedFd, SandboxError> {
     let filters = build_cli_seccomp_bpf()?;
-    create_seccomp_pipe_from(&filters)
+    create_filled_pipe(&encode_filter_bytes(&filters))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::fd::AsRawFd;
 
     /// Pure-Rust interpreter for the subset of cBPF emitted by `build_seccomp_filter`
     /// and `build_cli_seccomp_bpf`.

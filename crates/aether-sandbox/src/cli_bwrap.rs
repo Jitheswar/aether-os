@@ -1,23 +1,19 @@
 use std::ffi::{CString, OsString};
-use std::fs::File;
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
 use crate::bwrap::{
-    apply_pre_exec, build_outer_command, is_executable_file, push_isolation_flags,
-    push_system_ro_binds_and_mounts, read_capped, should_use_cgroup,
+    is_executable_file, push_isolation_flags, push_system_ro_binds_and_mounts, should_use_cgroup,
 };
 use crate::cgroup::{CgroupMode, ResourceLimits};
 use crate::openat2::{create_dirs_beneath, open_confined_dir, open_regular_file_nofollow};
+use crate::process::{Ended, Launch, RunLimits, SandboxProcess};
 use crate::seccomp::{create_cli_seccomp_pipe, SeccompMode};
 use crate::SandboxError;
 
@@ -43,10 +39,6 @@ pub const CLI_SYNTHETIC_HOME: &str = "/home/aether";
 pub const CLI_SYNTHETIC_WORKDIR: &str = "/work";
 /// Grace period between `SIGTERM` and `SIGKILL` when terminating a CLI sandbox.
 pub const CLI_REAP_GRACE: Duration = Duration::from_secs(2);
-/// Bound on waiting for a killed sandbox to be gone, and on `systemctl --user kill`.
-const CLI_GONE_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often to check whether the sandbox is gone. It normally is within a millisecond.
-const CLI_GONE_POLL_INTERVAL: Duration = Duration::from_millis(1);
 
 const SYSTEM_BIN_ROOTS: &[&str] = &["/usr", "/bin", "/lib", "/lib64"];
 const ETC_RO_FILES: &[&str] = &["/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf"];
@@ -140,8 +132,7 @@ impl Default for CliSandboxSpec {
     }
 }
 
-/// Raw outcome returned by `run_cli_sandboxed` after the child and scope (or
-/// process group) have been reaped.
+/// Raw outcome returned by `run_cli_sandboxed` once nothing is left of the sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliSandboxOutput {
     pub exit_code: i32,
@@ -152,200 +143,6 @@ pub struct CliSandboxOutput {
     pub cancelled: bool,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
-    pub scope_unit: Option<String>,
-}
-
-/// PID 1 of a running sandbox, as seen from the host.
-///
-/// When it exits, the kernel kills everything else in its PID namespace and waits for it
-/// before reporting the exit. So once it is gone, so is the whole sandbox.
-struct SandboxInit {
-    pid: i32,
-    /// `None` if the process had already exited.
-    pidfd: Option<OwnedFd>,
-}
-
-impl SandboxInit {
-    fn open(pid: i32) -> Option<Self> {
-        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-        if fd >= 0 {
-            let pidfd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
-            return Some(Self {
-                pid,
-                pidfd: Some(pidfd),
-            });
-        }
-        let exited = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
-        exited.then_some(Self { pid, pidfd: None })
-    }
-
-    /// Sends `SIGTERM` to every process the CLI runs as. Returns `false` if there are none.
-    fn request_exit(&self) -> bool {
-        if self.pidfd.is_none() {
-            return false;
-        }
-        let pids = descendants(self.pid);
-        for pid in &pids {
-            unsafe {
-                libc::kill(*pid, libc::SIGTERM);
-            }
-        }
-        !pids.is_empty()
-    }
-
-    fn has_exited(&self) -> bool {
-        let Some(pidfd) = &self.pidfd else {
-            return true;
-        };
-        let mut poll_fd = libc::pollfd {
-            fd: pidfd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        unsafe { libc::poll(&mut poll_fd, 1, 0) == 1 }
-    }
-
-    /// Returns `false` if it is still running after [`CLI_GONE_TIMEOUT`].
-    async fn wait_for_exit(&self) -> bool {
-        let deadline = Instant::now() + CLI_GONE_TIMEOUT;
-        while !self.has_exited() {
-            if Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(CLI_GONE_POLL_INTERVAL).await;
-        }
-        true
-    }
-}
-
-/// Lists every process below `root`, without `root` itself.
-fn descendants(root: i32) -> Vec<i32> {
-    let mut found = Vec::new();
-    let mut unvisited = vec![root];
-    while let Some(pid) = unvisited.pop() {
-        let Ok(threads) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
-            continue;
-        };
-        for thread in threads.flatten() {
-            let children =
-                std::fs::read_to_string(thread.path().join("children")).unwrap_or_default();
-            for child in children.split_whitespace().filter_map(|c| c.parse().ok()) {
-                found.push(child);
-                unvisited.push(child);
-            }
-        }
-    }
-    found
-}
-
-/// Reads the pid out of the JSON that `bwrap --info-fd` writes: `{ "child-pid": 1234, … }`.
-fn parse_child_pid(info: &str) -> Option<i32> {
-    let value = info.split_once("\"child-pid\":")?.1.trim_start();
-    let end = value.find(|c: char| !c.is_ascii_digit())?;
-    value[..end].parse().ok().filter(|pid| *pid > 1)
-}
-
-/// Reaps one CLI sandbox: the outer `bwrap`, and the systemd scope or process group it is in.
-///
-/// [`Self::terminate_and_reap`] and [`Self::wait_until_gone`] return only when no process is
-/// left in the sandbox, because the caller then lets the next CLI use the same `auth_home`.
-/// Dropping the guard before that kills the sandbox but can't wait for it: blocking in `drop`
-/// would block a Tokio worker thread.
-struct ChildScopeGuard {
-    child: Child,
-    /// Read end of the non-blocking `--info-fd` pipe.
-    info_pipe: File,
-    scope_unit: Option<String>,
-    pgid: Option<i32>,
-    systemctl_bin: PathBuf,
-}
-
-impl ChildScopeGuard {
-    /// Finds the sandbox's PID 1. `None` if `bwrap` never got as far as creating it.
-    fn sandbox_init(&mut self) -> Option<SandboxInit> {
-        // `bwrap` writes the whole report before it starts the CLI, and reading past it fails
-        // with `WouldBlock`, which leaves what was read in `info`.
-        let mut info = Vec::new();
-        let _ = self.info_pipe.read_to_end(&mut info);
-        parse_child_pid(&String::from_utf8_lossy(&info)).and_then(SandboxInit::open)
-    }
-
-    /// Ends the run early: asks the CLI to exit, gives it [`CLI_REAP_GRACE`] to finish writing
-    /// to `auth_home`, then kills it. Returns once the sandbox is gone.
-    async fn terminate_and_reap(&mut self) -> Option<ExitStatus> {
-        let init = self.sandbox_init();
-        let mut status = None;
-        // A signal to `bwrap` would skip the grace period: it exits at once, and
-        // `--die-with-parent` then kills the CLI.
-        if init.as_ref().is_some_and(SandboxInit::request_exit) {
-            if let Ok(Ok(st)) = tokio::time::timeout(CLI_REAP_GRACE, self.child.wait()).await {
-                status = Some(st);
-            }
-        }
-        if status.is_none() {
-            self.kill_now();
-            status = self.child.wait().await.ok();
-        }
-        self.wait_until_gone(init).await;
-        status
-    }
-
-    /// Waits until the rest of the sandbox is gone, after the outer `bwrap` was reaped.
-    async fn wait_until_gone(&mut self, init: Option<SandboxInit>) {
-        let gone = match init {
-            Some(init) => init.wait_for_exit().await,
-            None => false,
-        };
-        if !gone {
-            self.kill_scope().await;
-        }
-    }
-
-    /// Kills whatever is left in the systemd scope. Not `stop`, whose `SIGTERM` has no effect
-    /// on the PID 1 of a sandbox that `bwrap` had not finished setting up.
-    async fn kill_scope(&mut self) {
-        let Some(unit) = self.scope_unit.take() else {
-            return;
-        };
-        // Without the suffix, `systemctl` would look for a `.service`.
-        let scope = format!("{unit}.scope");
-        let mut cmd = Command::new(&self.systemctl_bin);
-        cmd.args(["--user", "kill", "--signal=SIGKILL", &scope])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        let _ = tokio::time::timeout(CLI_GONE_TIMEOUT, cmd.status()).await;
-    }
-
-    fn kill_now(&mut self) {
-        // No id means the child was reaped, and its process group id may belong to others now.
-        if self.child.id().is_none() {
-            return;
-        }
-        if let Some(pgid) = self.pgid {
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
-        }
-        let _ = self.child.start_kill();
-    }
-}
-
-impl Drop for ChildScopeGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
-fn resolve_systemctl_bin(systemd_run_bin: &Path) -> PathBuf {
-    if let Some(parent) = systemd_run_bin.parent() {
-        let sibling = parent.join("systemctl");
-        if is_executable_file(&sibling) {
-            return sibling;
-        }
-    }
-    PathBuf::from("/usr/bin/systemctl")
 }
 
 fn paths_overlap(a: &Path, b: &Path) -> bool {
@@ -596,7 +393,6 @@ fn build_cli_bwrap_args(
     canon_bin: &Path,
     etc_binds: &[(PathBuf, PathBuf)],
     seccomp_fd: Option<RawFd>,
-    info_fd: RawFd,
 ) -> Vec<OsString> {
     let mut args = Vec::new();
     push_system_ro_binds_and_mounts(&mut args, spec.tmpfs_size_bytes);
@@ -610,8 +406,6 @@ fn build_cli_bwrap_args(
     push_tmpfs_mounts(&mut args, &spec.tmpfs_dirs, spec.tmpfs_size_bytes);
 
     push_isolation_flags(&mut args, true, CLI_SYNTHETIC_HOME, seccomp_fd);
-    args.push(OsString::from("--info-fd"));
-    args.push(OsString::from(info_fd.to_string()));
 
     for (k, v) in &spec.env {
         args.push(OsString::from("--setenv"));
@@ -649,33 +443,14 @@ fn build_cli_bwrap_args(
     args
 }
 
-/// Creates the pipe for `bwrap --info-fd`. Both ends are non-blocking.
-fn create_info_pipe() -> Result<(File, OwnedFd), SandboxError> {
-    let mut fds = [0 as RawFd; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
-        let err = std::io::Error::last_os_error();
-        return Err(SandboxError::Io(format!("pipe2 for bwrap info: {err}")));
-    }
-    let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    Ok((File::from(read_end), write_end))
-}
-
-/// Why [`run_cli_sandboxed`] stopped waiting for the CLI.
-enum Ended {
-    Exited(ExitStatus),
-    TimedOut,
-    Cancelled,
-    StdoutTruncated,
-    Failed(std::io::Error),
-}
-
 /// Runs a vendor CLI executable inside the dedicated `--share-net` +
 /// `AF_UNIX`-blocking bubblewrap sandbox with full validation, concurrent stdin
 /// piping, and capped output draining.
 ///
 /// Once the CLI was started, this returns only after every process in the sandbox has exited,
-/// whether the run succeeded, failed, timed out or was cancelled.
+/// whether the run succeeded, failed, timed out or was cancelled. The caller can then let the
+/// next CLI use the same `auth_home`. Dropping the future cancels the run, but tells nobody
+/// when it is over.
 pub async fn run_cli_sandboxed(
     spec: &CliSandboxSpec,
     cancel: CancellationToken,
@@ -721,169 +496,47 @@ pub async fn run_cli_sandboxed(
         SeccompMode::Required => Some(create_cli_seccomp_pipe()?),
         SeccompMode::Disabled => None,
     };
-    let raw_seccomp_fd = seccomp_fd.as_ref().map(|fd| fd.as_raw_fd());
-    let (info_pipe, info_write_end) = create_info_pipe()?;
-
     let bwrap_args = build_cli_bwrap_args(
         spec,
         &canon_bin,
         &etc_binds,
-        raw_seccomp_fd,
-        info_write_end.as_raw_fd(),
+        seccomp_fd.as_ref().map(AsRawFd::as_raw_fd),
     );
 
     let use_cgroup = should_use_cgroup(spec.cgroup_mode, &spec.systemd_run_bin)?;
     create_masked_dirs(spec)?;
-    let (mut cmd, scope_unit) = build_outer_command(
+    let sandbox = SandboxProcess::spawn(Launch {
+        bwrap_bin: &spec.bwrap_bin,
+        bwrap_args: &bwrap_args,
+        fds: seccomp_fd.into_iter().collect(),
+        stdin: match spec.stdin {
+            Some(_) => Stdio::piped(),
+            None => Stdio::null(),
+        },
         use_cgroup,
-        &spec.systemd_run_bin,
-        &spec.bwrap_bin,
-        &spec.resource_limits,
-        &bwrap_args,
-    );
-
-    cmd.stdin(if spec.stdin.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    })
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-
-    // When cgroup v2 is inactive, create a dedicated process group so that killing it also
-    // covers a `bwrap` that is still setting up the sandbox.
-    apply_pre_exec(
-        &mut cmd,
-        raw_seccomp_fd
-            .into_iter()
-            .chain([info_write_end.as_raw_fd()])
-            .collect(),
-        spec.rlimit_nofile,
-        spec.rlimit_fsize,
-        !use_cgroup,
-    );
-
-    let spawn_res = cmd.spawn();
-    drop(seccomp_fd);
-    drop(info_write_end);
-    let child = spawn_res.map_err(|e| SandboxError::Io(format!("spawn cli bwrap: {e}")))?;
-    let pgid = child
-        .id()
-        .and_then(|pid| i32::try_from(pid).ok())
-        .filter(|_| !use_cgroup);
-    let mut guard = ChildScopeGuard {
-        child,
-        info_pipe,
-        scope_unit: scope_unit.clone(),
-        pgid,
-        systemctl_bin: resolve_systemctl_bin(&spec.systemd_run_bin),
+        systemd_run_bin: &spec.systemd_run_bin,
+        resource_limits: &spec.resource_limits,
+        rlimit_nofile: spec.rlimit_nofile,
+        rlimit_fsize: spec.rlimit_fsize,
+    })?;
+    let limits = RunLimits {
+        timeout: spec.timeout,
+        max_stdout_bytes: spec.max_output_bytes,
+        max_stderr_bytes: DEFAULT_CLI_STDERR_BYTES,
+        end_on_excess_stdout: true,
+        grace: CLI_REAP_GRACE,
     };
+    let run = sandbox.run(spec.stdin.clone(), limits, &cancel).await?;
 
-    let stdin = guard.child.stdin.take();
-    let stdout = guard
-        .child
-        .stdout
-        .take()
-        .ok_or_else(|| SandboxError::Io("cli bwrap stdout pipe missing".to_string()))?;
-    let stderr = guard
-        .child
-        .stderr
-        .take()
-        .ok_or_else(|| SandboxError::Io("cli bwrap stderr pipe missing".to_string()))?;
-
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let mut stderr_truncated = false;
-
-    let ended = {
-        let sleep = tokio::time::sleep(spec.timeout);
-        tokio::pin!(sleep);
-        let in_fut = async {
-            if let (Some(mut pipe), Some(payload)) = (stdin, spec.stdin.as_deref()) {
-                // This fails if the CLI exits without reading it all, which is up to the CLI.
-                let _ = pipe.write_all(payload).await;
-            }
-        };
-        tokio::pin!(in_fut);
-        let out_fut = async {
-            let mut truncated = false;
-            read_capped(
-                stdout,
-                &mut stdout_bytes,
-                &mut truncated,
-                spec.max_output_bytes,
-                true,
-            )
-            .await
-            .map(|()| truncated)
-        };
-        tokio::pin!(out_fut);
-        let err_fut = read_capped(
-            stderr,
-            &mut stderr_bytes,
-            &mut stderr_truncated,
-            DEFAULT_CLI_STDERR_BYTES,
-            false,
-        );
-        tokio::pin!(err_fut);
-
-        let mut in_done = false;
-        let mut out_done = false;
-        let mut err_done = false;
-        let mut exited: Option<ExitStatus> = None;
-        loop {
-            if let (Some(status), true, true) = (exited, out_done, err_done) {
-                break Ended::Exited(status);
-            }
-            tokio::select! {
-                () = &mut in_fut, if !in_done => in_done = true,
-                res = &mut out_fut, if !out_done => match res {
-                    Ok(false) => out_done = true,
-                    Ok(true) => break Ended::StdoutTruncated,
-                    Err(e) => break Ended::Failed(e),
-                },
-                res = &mut err_fut, if !err_done => match res {
-                    Ok(()) => err_done = true,
-                    Err(e) => break Ended::Failed(e),
-                },
-                res = guard.child.wait(), if exited.is_none() => match res {
-                    Ok(status) => exited = Some(status),
-                    Err(e) => break Ended::Failed(e),
-                },
-                () = &mut sleep => break Ended::TimedOut,
-                () = cancel.cancelled() => break Ended::Cancelled,
-            }
-        }
-    };
-
-    let status = match ended {
-        Ended::Exited(status) => {
-            let init = guard.sandbox_init();
-            guard.wait_until_gone(init).await;
-            Some(status)
-        }
-        _ => guard.terminate_and_reap().await,
-    };
-    if let Ended::Failed(e) = ended {
-        return Err(SandboxError::Io(format!("cli bwrap I/O: {e}")));
-    }
-
-    let signal = status.and_then(|st| st.signal());
-    let exit_code = status
-        .and_then(|st| st.code())
-        .or(signal.map(|s| 128 + s))
-        .unwrap_or(-1);
     Ok(CliSandboxOutput {
-        exit_code,
-        signal,
-        stdout: stdout_bytes,
-        stderr: stderr_bytes,
-        timed_out: matches!(ended, Ended::TimedOut),
-        cancelled: matches!(ended, Ended::Cancelled),
-        stdout_truncated: matches!(ended, Ended::StdoutTruncated),
-        stderr_truncated,
-        scope_unit,
+        exit_code: run.exit_code(),
+        signal: run.status.and_then(|st: ExitStatus| st.signal()),
+        timed_out: run.ended == Ended::TimedOut,
+        cancelled: run.ended == Ended::Cancelled,
+        stdout: run.stdout.bytes,
+        stderr: run.stderr.bytes,
+        stdout_truncated: run.stdout.truncated,
+        stderr_truncated: run.stderr.truncated,
     })
 }
 
@@ -891,6 +544,7 @@ pub async fn run_cli_sandboxed(
 mod tests {
     use super::*;
     use crate::bwrap::{probe_sandbox_capabilities, run_sandboxed, BwrapSpec};
+    use crate::process::testing::{bwrap_without_die_with_parent, is_running};
     use std::os::unix::fs::{symlink, PermissionsExt};
     use tempfile::TempDir;
 
@@ -949,7 +603,6 @@ mod tests {
             Path::new("/usr/bin/true"),
             &[(PathBuf::from("/etc/hosts"), PathBuf::from("/etc/hosts"))],
             Some(19),
-            23,
         );
         let strs: Vec<String> = args
             .iter()
@@ -968,8 +621,6 @@ mod tests {
         );
         let sec_idx = strs.iter().position(|s| s == "--seccomp").unwrap();
         assert_eq!(strs.get(sec_idx + 1).map(String::as_str), Some("19"));
-        let info_idx = strs.iter().position(|s| s == "--info-fd").unwrap();
-        assert_eq!(strs.get(info_idx + 1).map(String::as_str), Some("23"));
     }
 
     #[test]
@@ -1523,6 +1174,43 @@ while True:
         }
     }
 
+    /// Ends runs early, with a `bwrap` whose death doesn't end the sandbox.
+    #[tokio::test]
+    async fn no_cli_outlives_a_run_that_ends_early() {
+        for end in ["cancel", "drop"] {
+            let dir = TempDir::new().unwrap();
+            let (mut spec, cfg) = spec_with_cfg_dir(
+                dir.path(),
+                r#"#!/usr/bin/python3
+import signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open('/home/aether/.cfg/ready', 'w').close()
+time.sleep(60)
+"#,
+                CgroupMode::Disabled,
+            );
+            spec.bwrap_bin = bwrap_without_die_with_parent(dir.path());
+            let cli = spec.bin.to_str().unwrap().to_string();
+
+            let cancel = CancellationToken::new();
+            let token = cancel.clone();
+            let run = tokio::spawn(async move { run_cli_sandboxed(&spec, token).await });
+            while !cfg.join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if end == "cancel" {
+                cancel.cancel();
+                assert!(run.await.unwrap().unwrap().cancelled);
+            } else {
+                run.abort();
+                assert!(run.await.unwrap_err().is_cancelled());
+                // Nobody waits for it any more, so it ends in the background.
+                tokio::time::sleep(CLI_REAP_GRACE + Duration::from_secs(1)).await;
+            }
+            assert!(!is_running(&cli), "it outlived a {end}");
+        }
+    }
+
     #[tokio::test]
     async fn background_processes_end_with_a_cli_that_exits_normally() {
         for cgroup_mode in [CgroupMode::Disabled, CgroupMode::Required] {
@@ -1548,48 +1236,36 @@ while not os.path.exists('/home/aether/.cfg/log'):
         }
     }
 
+    /// Whoever runs the next CLI with the same login relies on this.
     #[tokio::test]
-    async fn scope_is_killed_when_bwrap_reported_no_sandbox() {
-        let dir = TempDir::new().unwrap();
-        let log = dir.path().join("log");
-        let unit = crate::cgroup::new_scope_unit_name();
-        let script = format!(
-            "while :; do printf . >> '{}'; sleep 0.02; done & exec sleep 30",
-            log.display()
-        );
-        let child = Command::new("/usr/bin/systemd-run")
-            .args(["--user", "--scope", "--quiet", "--collect", "--unit", &unit])
-            .args(["--", "/bin/sh", "-c", &script])
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        while !log.exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let (info_pipe, _) = create_info_pipe().unwrap();
-        let mut guard = ChildScopeGuard {
-            child,
-            info_pipe,
-            scope_unit: Some(unit),
-            pgid: None,
-            systemctl_bin: PathBuf::from("/usr/bin/systemctl"),
-        };
-        guard.terminate_and_reap().await;
-        assert_no_longer_written(&log).await;
-    }
-
-    #[test]
-    fn child_pid_is_read_from_bwrap_info() {
-        let info = "{\n    \"child-pid\": 853115,\n    \"ipc-namespace\": 4026533000\n}\n";
-        assert_eq!(parse_child_pid(info), Some(853115));
-        // Cut short, missing, or a pid that `kill` would take for "every process".
-        for bad in [
-            "",
-            "{\n    \"child-pid\": 8531",
-            "{ \"pid\": 9 }",
-            "{ \"child-pid\": 0 }",
-        ] {
-            assert_eq!(parse_child_pid(bad), None, "{bad:?}");
+    async fn a_run_returns_only_when_its_last_process_is_gone() {
+        // The lock is free once none of the processes has the file open any more.
+        let script = r#"#!/usr/bin/python3
+import fcntl, os, signal, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+lock = open('/home/aether/.cfg/lock', 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+for _ in range(40):
+    if os.fork() == 0:
+        os.closerange(0, 3)
+        time.sleep(60)
+open('/home/aether/.cfg/ready', 'w').close()
+while os.path.exists('/home/aether/.cfg/stay'):
+    time.sleep(0.01)
+"#;
+        for end in ["exit", "cancel"] {
+            let dir = TempDir::new().unwrap();
+            let (spec, cfg) = spec_with_cfg_dir(dir.path(), script, CgroupMode::Disabled);
+            let cancel = if end == "cancel" {
+                std::fs::write(cfg.join("stay"), "").unwrap();
+                cancel_when_exists(cfg.join("ready"))
+            } else {
+                CancellationToken::new()
+            };
+            let out = run_cli_sandboxed(&spec, cancel).await.unwrap();
+            let lock = std::fs::File::open(cfg.join("lock")).unwrap();
+            assert!(lock.try_lock().is_ok(), "still locked after {end}");
+            assert_eq!(out.cancelled, end == "cancel");
         }
     }
 

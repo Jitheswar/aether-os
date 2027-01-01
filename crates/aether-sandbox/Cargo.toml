@@ -9,7 +9,7 @@ publish.workspace = true
 [dependencies]
 thiserror.workspace = true
 libc.workspace = true
-tokio = { workspace = true, features = ["macros", "process", "time", "io-util"] }
+tokio = { workspace = true, features = ["macros", "process", "rt", "time", "io-util"] }
 tokio-util.workspace = true
 uuid.workspace = true
 

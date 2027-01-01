@@ -180,6 +180,7 @@ In `crates/aetherd/src/migrations.rs`:
 - Direct syscalls such as `FsRead`, `Exec` and `VcmCompact` ignore `require_approval`. The operator who sends them is trusted. Approval governs what an agent does inside a turn.
 - The seccomp filter for vendor CLIs refuses Unix sockets, but allows `socketpair(AF_UNIX, SOCK_STREAM)`. Codex can't start without it, and neither end can be connected to anything else. Don't widen the exception.
 - `build_outer_command` clears the environment although `bwrap` gets `--clearenv`. That flag doesn't cover the sandbox's PID 1, whose environment a sandboxed program can read.
+- `SandboxProcess::kill` also signals the process group and the sandbox's PID 1, although `bwrap` gets `--die-with-parent`. PID 1 asks for that signal late in the setup, and a sandbox whose `bwrap` is killed before then lives on.
 - `RLIMIT_NPROC` isn't set. It counts every process the user owns, so it would stop bubblewrap from starting.
 - `openat2` directory opens leave out `O_NOFOLLOW`. `RESOLVE_NO_SYMLINKS` already refuses symlinks, and adding the flag changes the error.
 - `ProviderRegistry` doesn't implement `InferenceProvider`, so nothing can bypass the fallback check in `complete_routed`.

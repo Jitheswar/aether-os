@@ -1,21 +1,20 @@
 use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
-use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::cgroup::{
-    build_systemd_scope_args, cgroup_env_plausible, new_scope_unit_name, probe_cgroup_v2,
-    run_probe_command_sync, CgroupMode, ResourceLimits, PROBE_TIMEOUT,
+    build_systemd_scope_args, cgroup_env_plausible, probe_cgroup_v2, run_probe_command_sync,
+    CgroupMode, ResourceLimits, PROBE_TIMEOUT,
 };
 use crate::openat2::open_dir_path_nosymlink;
+use crate::process::{Ended, Launch, RunLimits, SandboxProcess};
 use crate::seccomp::{create_seccomp_pipe, SeccompMode};
 use crate::SandboxError;
 
@@ -23,8 +22,6 @@ pub const MAX_OUTPUT_BYTES: usize = 262_144;
 pub const TMPFS_SIZE_BYTES: u64 = 67_108_864;
 const RLIMIT_FSIZE_VAL: u64 = 67_108_864;
 const RLIMIT_NOFILE_VAL: u64 = 256;
-/// What `systemd-run --user` needs to reach the user's service manager.
-const SYSTEMD_RUN_ENV: [&str; 2] = ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"];
 
 #[derive(Debug, Clone)]
 pub struct BwrapSpec {
@@ -298,39 +295,6 @@ pub fn probe_sandbox_capabilities(bwrap_bin: &Path, systemd_run_bin: &Path) -> S
     }
 }
 
-pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
-    mut reader: R,
-    captured: &mut Vec<u8>,
-    truncated: &mut bool,
-    max_bytes: usize,
-    stop_on_truncate: bool,
-) -> Result<(), std::io::Error> {
-    let mut buf = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        let remaining = max_bytes.saturating_sub(captured.len());
-        if remaining > 0 {
-            let take = n.min(remaining);
-            captured.extend_from_slice(&buf[..take]);
-            if take < n {
-                *truncated = true;
-                if stop_on_truncate {
-                    break;
-                }
-            }
-        } else {
-            *truncated = true;
-            if stop_on_truncate {
-                break;
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn should_use_cgroup(
     cgroup_mode: CgroupMode,
     systemd_run_bin: &Path,
@@ -356,85 +320,14 @@ pub(crate) fn should_use_cgroup(
     }
 }
 
-/// Builds the outer `Command`: `systemd-run --user --scope` when cgroup limiting is
-/// active, otherwise `bwrap` directly.
-///
-/// It starts with an empty environment, apart from [`SYSTEMD_RUN_ENV`] for `systemd-run`.
-/// `bwrap --clearenv` is not enough: it clears the environment of the sandboxed program, but
-/// PID 1 of the sandbox is `bwrap` itself, and the program can read what `bwrap` was started
-/// with in `/proc/1/environ`. That would hand it the daemon's environment, API keys included.
-pub(crate) fn build_outer_command(
-    use_cgroup: bool,
-    systemd_run_bin: &Path,
-    bwrap_bin: &Path,
-    limits: &ResourceLimits,
-    bwrap_args: &[OsString],
-) -> (Command, Option<String>) {
-    if use_cgroup {
-        let unit = new_scope_unit_name();
-        let scope_args = build_systemd_scope_args(&unit, limits, bwrap_bin, bwrap_args);
-        let mut c = Command::new(systemd_run_bin);
-        c.args(&scope_args).env_clear();
-        for key in SYSTEMD_RUN_ENV {
-            if let Some(value) = std::env::var_os(key) {
-                c.env(key, value);
-            }
-        }
-        (c, Some(unit))
-    } else {
-        let mut c = Command::new(bwrap_bin);
-        c.args(bwrap_args).env_clear();
-        (c, None)
-    }
-}
-
-/// Installs the shared `pre_exec` hook:
-/// - Clears `FD_CLOEXEC` on `inherited_fds`, which `bwrap` takes by number (never
-///   hardcoding `dup2(..., 3)`, avoiding collisions with Rust's exec-error pipe).
-/// - Applies `RLIMIT_FSIZE` and `RLIMIT_NOFILE`. `RLIMIT_NPROC` is intentionally
-///   omitted because Linux counts all processes/threads per real UID across
-///   namespaces, which would block `bwrap`'s `clone()` on desktop hosts.
-/// - Optionally calls `setpgid(0, 0)` so callers without a cgroup scope can
-///   signal the whole process group.
-pub(crate) fn apply_pre_exec(
-    cmd: &mut Command,
-    inherited_fds: Vec<RawFd>,
-    rlimit_nofile: u64,
-    rlimit_fsize: u64,
-    set_pgid: bool,
-) {
-    unsafe {
-        cmd.pre_exec(move || {
-            for &fd in &inherited_fds {
-                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            if set_pgid && libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            let limits: &[(libc::__rlimit_resource_t, u64)] = &[
-                (libc::RLIMIT_FSIZE, rlimit_fsize),
-                (libc::RLIMIT_NOFILE, rlimit_nofile),
-            ];
-            for &(resource, val) in limits {
-                let rlim = libc::rlimit {
-                    rlim_cur: val,
-                    rlim_max: val,
-                };
-                if libc::setrlimit(resource, &rlim) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-}
-
 /// Runs a subprocess inside an ephemeral `bubblewrap` sandbox with strict bind
 /// validation, optional x86_64 cBPF seccomp, optional cgroup v2 limits via
 /// `systemd-run --user --scope`, resource limits, concurrent stdout/stderr
 /// draining, timeout, and cooperative cancellation.
+///
+/// Once the program was started, this returns only after every process in the sandbox has
+/// exited, whether the run succeeded, timed out or was cancelled. Dropping the future cancels
+/// the run.
 pub async fn run_sandboxed(
     spec: &BwrapSpec,
     cancel: CancellationToken,
@@ -465,143 +358,38 @@ pub async fn run_sandboxed(
         SeccompMode::Required => Some(create_seccomp_pipe()?),
         SeccompMode::Disabled => None,
     };
-    let raw_seccomp_fd = seccomp_fd.as_ref().map(|fd| fd.as_raw_fd());
-
-    let bwrap_args = build_bwrap_args(spec, raw_seccomp_fd);
-
-    let use_cgroup = should_use_cgroup(spec.cgroup_mode, &spec.systemd_run_bin)?;
-    let (mut cmd, _unit) = build_outer_command(
-        use_cgroup,
-        &spec.systemd_run_bin,
-        &spec.bwrap_bin,
-        &spec.resource_limits,
-        &bwrap_args,
-    );
-
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    apply_pre_exec(
-        &mut cmd,
-        raw_seccomp_fd.into_iter().collect(),
-        RLIMIT_NOFILE_VAL,
-        RLIMIT_FSIZE_VAL,
-        false,
-    );
-
-    let spawn_res = cmd.spawn();
-    // Keep seccomp_fd alive strictly until after spawn() completes.
-    drop(seccomp_fd);
-    let mut child = spawn_res.map_err(|e| SandboxError::Io(format!("spawn bwrap: {e}")))?;
-
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| SandboxError::Io("bwrap stdout pipe missing".to_string()))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| SandboxError::Io("bwrap stderr pipe missing".to_string()))?;
-
-    let mut stdout_bytes = Vec::new();
-    let mut stderr_bytes = Vec::new();
-    let mut stdout_truncated = false;
-    let mut stderr_truncated = false;
-
-    let (status_opt, timed_out, cancelled) = {
-        let sleep = tokio::time::sleep(spec.timeout);
-        tokio::pin!(sleep);
-        let cancel_fut = cancel.cancelled();
-        tokio::pin!(cancel_fut);
-        let wait_fut = child.wait();
-        tokio::pin!(wait_fut);
-        let out_fut = read_capped(
-            stdout,
-            &mut stdout_bytes,
-            &mut stdout_truncated,
-            MAX_OUTPUT_BYTES,
-            false,
-        );
-        tokio::pin!(out_fut);
-        let err_fut = read_capped(
-            stderr,
-            &mut stderr_bytes,
-            &mut stderr_truncated,
-            MAX_OUTPUT_BYTES,
-            false,
-        );
-        tokio::pin!(err_fut);
-
-        let mut out_done = false;
-        let mut err_done = false;
-        let mut status_opt: Option<Result<std::process::ExitStatus, std::io::Error>> = None;
-        let mut timed_out = false;
-        let mut cancelled = false;
-
-        loop {
-            tokio::select! {
-                res = &mut out_fut, if !out_done => {
-                    res.map_err(|e| SandboxError::Io(format!("read bwrap stdout: {e}")))?;
-                    out_done = true;
-                }
-                res = &mut err_fut, if !err_done => {
-                    res.map_err(|e| SandboxError::Io(format!("read bwrap stderr: {e}")))?;
-                    err_done = true;
-                }
-                res = &mut wait_fut, if status_opt.is_none() => {
-                    status_opt = Some(res);
-                }
-                _ = &mut sleep, if !timed_out => {
-                    timed_out = true;
-                    break;
-                }
-                _ = &mut cancel_fut, if !cancelled => {
-                    cancelled = true;
-                    break;
-                }
-            }
-            if status_opt.is_some() && out_done && err_done {
-                break;
-            }
-        }
-        (status_opt, timed_out, cancelled)
+    let bwrap_args = build_bwrap_args(spec, seccomp_fd.as_ref().map(AsRawFd::as_raw_fd));
+    let sandbox = SandboxProcess::spawn(Launch {
+        bwrap_bin: &spec.bwrap_bin,
+        bwrap_args: &bwrap_args,
+        fds: seccomp_fd.into_iter().collect(),
+        stdin: Stdio::null(),
+        use_cgroup: should_use_cgroup(spec.cgroup_mode, &spec.systemd_run_bin)?,
+        systemd_run_bin: &spec.systemd_run_bin,
+        resource_limits: &spec.resource_limits,
+        rlimit_nofile: RLIMIT_NOFILE_VAL,
+        rlimit_fsize: RLIMIT_FSIZE_VAL,
+    })?;
+    let limits = RunLimits {
+        timeout: spec.timeout,
+        max_stdout_bytes: MAX_OUTPUT_BYTES,
+        max_stderr_bytes: MAX_OUTPUT_BYTES,
+        end_on_excess_stdout: false,
+        grace: Duration::ZERO,
     };
+    let run = sandbox.run(None, limits, &cancel).await?;
 
-    if cancelled {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+    if run.ended == Ended::Cancelled {
         return Err(SandboxError::Cancelled);
     }
-
-    if timed_out {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Ok(BwrapOutput {
-            exit_code: -1,
-            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-            timed_out: true,
-            stdout_truncated,
-            stderr_truncated,
-        });
-    }
-
-    let status = status_opt
-        .expect("loop exited with status")
-        .map_err(|e| SandboxError::Io(format!("wait bwrap: {e}")))?;
-    let exit_code = status
-        .code()
-        .unwrap_or_else(|| status.signal().map(|s| 128 + s).unwrap_or(-1));
-
+    let timed_out = run.ended == Ended::TimedOut;
     Ok(BwrapOutput {
-        exit_code,
-        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
-        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
-        timed_out: false,
-        stdout_truncated,
-        stderr_truncated,
+        exit_code: if timed_out { -1 } else { run.exit_code() },
+        stdout: String::from_utf8_lossy(&run.stdout.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&run.stderr.bytes).into_owned(),
+        timed_out,
+        stdout_truncated: run.stdout.truncated,
+        stderr_truncated: run.stderr.truncated,
     })
 }
 
@@ -641,6 +429,7 @@ pub(crate) fn assert_only_sandbox_env(environ: &str, cgroup_mode: CgroupMode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process::testing::{bwrap_without_die_with_parent, is_running};
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
@@ -778,6 +567,45 @@ mod tests {
         let spec = base_spec(&ws, "/usr/bin/sleep", vec!["10"], Duration::from_secs(10));
         let err = run_sandboxed(&spec, cancel).await.unwrap_err();
         assert!(matches!(err, SandboxError::Cancelled), "got {err:?}");
+    }
+
+    /// Ends runs of `/usr/bin/sleep` early, with a `bwrap` whose death doesn't end the sandbox.
+    #[tokio::test]
+    async fn no_program_outlives_a_run_that_ends_early() {
+        for end in ["timeout", "cancel", "drop"] {
+            let dir = TempDir::new().unwrap();
+            let ws = dir.path().join("ws");
+            std::fs::create_dir(&ws).unwrap();
+            // Touching a file first tells when it runs, and the odd number is easy to find again.
+            let seconds = format!("60.{}", Uuid::new_v4().as_u128());
+            let script = format!("echo > started; exec sleep {seconds}");
+            let args = vec!["-c", script.as_str(), seconds.as_str()];
+            let mut spec = base_spec(&ws, "/usr/bin/sh", args, Duration::from_secs(20));
+            spec.rw_binds = std::mem::take(&mut spec.ro_binds);
+            spec.bwrap_bin = bwrap_without_die_with_parent(dir.path());
+            if end == "timeout" {
+                spec.timeout = Duration::from_secs(2);
+            }
+
+            let cancel = CancellationToken::new();
+            let token = cancel.clone();
+            let run = tokio::spawn(async move { run_sandboxed(&spec, token).await });
+            while !ws.join("started").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            match end {
+                "cancel" => cancel.cancel(),
+                "drop" => run.abort(),
+                _ => {}
+            }
+            let result = run.await;
+            if end == "drop" {
+                // Nobody waits for it any more, so it ends in the background.
+                assert!(result.unwrap_err().is_cancelled());
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            assert!(!is_running(&seconds), "it outlived a {end}");
+        }
     }
 
     #[tokio::test]

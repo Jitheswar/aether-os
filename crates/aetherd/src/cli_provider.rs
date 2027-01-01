@@ -1529,7 +1529,6 @@ mod tests {
             cancelled: false,
             stdout_truncated: false,
             stderr_truncated: false,
-            scope_unit: None,
         }
     }
 

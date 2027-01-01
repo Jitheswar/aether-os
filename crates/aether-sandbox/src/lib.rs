@@ -2,6 +2,7 @@ pub mod bwrap;
 pub mod cgroup;
 pub mod cli_bwrap;
 pub mod openat2;
+mod process;
 pub mod seccomp;
 
 pub use bwrap::{probe_sandbox_capabilities, SandboxProbe};
@@ -14,6 +15,7 @@ pub use openat2::{
     open_confined_dir, open_regular_file_nofollow, read_regular_file_nofollow,
     validate_dir_0700_owned, AuthDirLock,
 };
+pub use process::resolve_systemctl_bin;
 pub use seccomp::{build_cli_seccomp_bpf, create_cli_seccomp_pipe, SeccompMode};
 
 #[derive(Debug, thiserror::Error)]
