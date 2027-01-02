@@ -6,8 +6,9 @@ The point of the project is to contain agents. Don't trade containment for conve
 
 This file covers what the code and the compiler won't tell you. For the rest, read:
 
+- `docs/ARCHITECTURE.md` for how the parts fit together, the features of each version and the global invariants
 - `crates/<crate>/README.md` for what each source file does
-- `README.md` for features, CLI usage and the global invariants
+- `README.md` and `docs/GUIDE.md` for how people use AetherOS
 - `docs/designs/SITEMAP.md` for the spec and reviews behind each version
 
 ## Terms
@@ -198,7 +199,8 @@ In `crates/aetherd/src/migrations.rs`:
 
 ## Keeping the docs true
 
-- `README.md` and the crate READMEs state how many tests, syscalls, responses, metrics and tools there are. When a number changes, search all six files for the old one.
+- `README.md` and `docs/GUIDE.md` are for people who have never seen the project. Explain a term before you use it, and keep counts, version history and internals out. Run the commands that you change there.
+- `docs/ARCHITECTURE.md` and the crate READMEs state how many tests, syscalls, responses, metrics and tools there are. When a number changes, search all six files for the old one.
 - If a change makes something in this file untrue, fix it in the same commit.
 - `docs/designs/reviews/` records what reviewers found at the time. Don't rewrite it.
 - The drift reports there (`*_drift_report.md`) list bugs that got past the spec. Read the latest one before you change the daemon.
