@@ -778,18 +778,273 @@ pub(crate) fn normalize_ask_fs_rel_path(
     Ok(s.to_string())
 }
 
+struct ToolProgressState {
+    started: bool,
+    summary: String,
+    exec_started_at: Option<Instant>,
+}
+
+/// Builds the canonical summary argument object used by both HITL approval hashing/summaries
+/// and scrubbed `ToolStarted`/`ToolCompleted` progress events.
+fn build_canon_summary_args(
+    tool_name: &str,
+    args: &serde_json::Value,
+    normalized_args: &serde_json::Value,
+    cap: &CapabilityRecord,
+) -> Result<serde_json::Value, ProtocolError> {
+    match tool_name {
+        "fs_read" => {
+            let Some(raw_rel) = args.get("rel_path").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "fs_read missing 'rel_path' string",
+                ));
+            };
+            let CapabilityScope::FsRead { root } = &cap.scope else {
+                return Err(proto_err(
+                    ErrorCode::CapabilityDenied,
+                    "capability is not FsRead",
+                ));
+            };
+            let eff_rel = normalize_ask_fs_rel_path(root, args, raw_rel)?;
+            Ok(json!({ "rel_path": eff_rel }))
+        }
+        "fs_write" => {
+            let Some(raw_rel) = args.get("rel_path").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "fs_write missing 'rel_path' string",
+                ));
+            };
+            let Some(content_utf8) = args.get("content_utf8").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "fs_write missing 'content_utf8' string",
+                ));
+            };
+            let CapabilityScope::FsWrite { root } = &cap.scope else {
+                return Err(proto_err(
+                    ErrorCode::CapabilityDenied,
+                    "capability is not FsWrite",
+                ));
+            };
+            let eff_rel = normalize_ask_fs_rel_path(root, args, raw_rel)?;
+            Ok(json!({
+                "rel_path": eff_rel,
+                "content_utf8": content_utf8,
+                "content_bytes": content_utf8.len() as u64,
+            }))
+        }
+        "exec" => {
+            let Some(bin) = normalized_args.get("bin").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "exec missing 'bin' string",
+                ));
+            };
+            let exec_args: Vec<String> = args
+                .get("args")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let argc = exec_args.len() as u64;
+            Ok(json!({ "bin": bin, "args": exec_args, "argc": argc }))
+        }
+        "http_fetch" => {
+            let method = normalized_args
+                .get("_method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET");
+            let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "http_fetch missing 'url' string",
+                ));
+            };
+            let body_utf8 = args.get("body_utf8").and_then(|v| v.as_str());
+            let body_bytes = body_utf8.map(|s| s.len() as u64).unwrap_or(0);
+            let mut summary_obj = json!({
+                "method": method,
+                "url": url,
+                "body_utf8": body_utf8,
+                "body_bytes": body_bytes,
+            });
+            if let Some(sec_name) = normalized_args.get("_auth_secret").and_then(|v| v.as_str()) {
+                if let Some(m) = summary_obj.as_object_mut() {
+                    m.insert(
+                        "auth_secret".to_string(),
+                        serde_json::Value::String(sec_name.to_string()),
+                    );
+                }
+            }
+            Ok(summary_obj)
+        }
+        "board_post" => {
+            let Some(swarm_id) = args.get("swarm_id").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "board_post missing 'swarm_id' string",
+                ));
+            };
+            let Some(body) = args.get("body").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "board_post missing 'body' string",
+                ));
+            };
+            Ok(json!({
+                "swarm_id": swarm_id,
+                "body": body,
+                "body_bytes": body.len() as u64,
+            }))
+        }
+        "board_read" => {
+            let Some(swarm_id) = args.get("swarm_id").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "board_read missing 'swarm_id' string",
+                ));
+            };
+            let after_seq = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+            Ok(json!({ "swarm_id": swarm_id, "after_seq": after_seq }))
+        }
+        "delegate_goldfish" => {
+            let budget = args
+                .get("token_budget")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+            Ok(json!({ "tasks": 1u64, "budget": budget, "prompt": prompt }))
+        }
+        "delegate_swarm" => {
+            let tasks_arr = args.get("tasks").and_then(|v| v.as_array());
+            let tasks = tasks_arr.map(|a| a.len() as u64).unwrap_or(0);
+            let budget = tasks_arr
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|t| t.get("token_budget").and_then(|v| v.as_u64()))
+                        .sum::<u64>()
+                })
+                .unwrap_or(0);
+            Ok(json!({ "tasks": tasks, "budget": budget, "task_specs": tasks_arr }))
+        }
+        "semfs_index" => {
+            let Some(path) = normalized_args.get("root_path").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "semfs_index missing canonical root_path",
+                ));
+            };
+            Ok(json!({ "path": path }))
+        }
+        "semfs_query" => {
+            let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
+                return Err(proto_err(
+                    ErrorCode::InvalidRequest,
+                    "semfs_query missing 'query' string",
+                ));
+            };
+            let k = args
+                .get("top_k")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(DEFAULT_SEMFS_TOP_K as u64);
+            Ok(json!({ "k": k, "query": query, "query_bytes": query.len() as u64 }))
+        }
+        _ => Ok(normalized_args.clone()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_ask_tool(
     ctx: &Arc<DaemonCtx>,
     actor_uid: u32,
     agent_id: AgentId,
     tool_name: &str,
+    call_id: &str,
     args: &serde_json::Value,
     turn_cancel: CancellationToken,
     turn_permit: &mut Option<aether_kernel::sched::TurnPermit>,
     turn_gen: u64,
     agent_priority: u8,
 ) -> String {
+    let mut progress = ToolProgressState {
+        started: false,
+        summary: tool_name.to_string(),
+        exec_started_at: None,
+    };
+    let res = run_ask_tool_inner(
+        ctx,
+        actor_uid,
+        agent_id,
+        tool_name,
+        call_id,
+        args,
+        turn_cancel,
+        turn_permit,
+        turn_gen,
+        agent_priority,
+        &mut progress,
+    )
+    .await;
+
+    let now_done = read_now_ms(ctx, actor_uid);
+    let duration_ms = progress
+        .exec_started_at
+        .map(|t| t.elapsed().as_millis() as u64)
+        .unwrap_or(0);
+    let (output, ok, error_code) = match res {
+        Ok(out) => (out, true, None),
+        Err(pe) => (format_tool_error(&pe), false, Some(pe.code)),
+    };
+    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+        if !progress.started {
+            k.record_event(
+                "ToolStarted",
+                Some(agent_id),
+                json!({
+                    "tool": tool_name,
+                    "call_id": call_id,
+                    "summary": progress.summary,
+                }),
+                now_done,
+            );
+        }
+        k.record_event(
+            "ToolCompleted",
+            Some(agent_id),
+            json!({
+                "tool": tool_name,
+                "call_id": call_id,
+                "summary": progress.summary,
+                "ok": ok,
+                "error_code": error_code,
+                "bytes": output.len(),
+                "duration_ms": duration_ms,
+            }),
+            now_done,
+        );
+    }
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ask_tool_inner(
+    ctx: &Arc<DaemonCtx>,
+    actor_uid: u32,
+    agent_id: AgentId,
+    tool_name: &str,
+    call_id: &str,
+    args: &serde_json::Value,
+    turn_cancel: CancellationToken,
+    turn_permit: &mut Option<aether_kernel::sched::TurnPermit>,
+    turn_gen: u64,
+    agent_priority: u8,
+    progress: &mut ToolProgressState,
+) -> Result<String, ProtocolError> {
     let mut normalized_args = args.clone();
     match tool_name {
         "exec" => {
@@ -808,10 +1063,10 @@ pub(crate) async fn run_ask_tool(
                         let pe = map_sandbox_err(e);
                         audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe)
                             .await;
-                        return format_tool_error(&pe);
+                        return Err(pe);
                     }
                     Err(e) => {
-                        return format_tool_error(&proto_err(ErrorCode::Internal, e.to_string()));
+                        return Err(proto_err(ErrorCode::Internal, e.to_string()));
                     }
                 }
             }
@@ -822,7 +1077,7 @@ pub(crate) async fn run_ask_tool(
                 obj.remove("_auth_secret");
             }
             let Some(url_str) = args.get("url").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "http_fetch missing 'url' string",
                 ));
@@ -846,19 +1101,19 @@ pub(crate) async fn run_ask_tool(
                         .net_denials_total
                         .fetch_add(1, Ordering::Relaxed);
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                    return format_tool_error(&pe);
+                    return Err(pe);
                 }
             }
             if let Some(auth_val) = args.get("auth_secret") {
                 if !auth_val.is_null() {
                     let Some(sec_name) = auth_val.as_str() else {
-                        return format_tool_error(&proto_err(
+                        return Err(proto_err(
                             ErrorCode::InvalidRequest,
                             "http_fetch 'auth_secret' must be a string",
                         ));
                     };
                     if let Err(e) = aether_kernel::secret::validate_secret_name(sec_name) {
-                        return format_tool_error(&map_kernel_err(e));
+                        return Err(map_kernel_err(e));
                     }
                     if let Some(obj) = normalized_args.as_object_mut() {
                         obj.insert(
@@ -872,7 +1127,7 @@ pub(crate) async fn run_ask_tool(
         "delegate_swarm" => {
             let tasks_arr = args.get("tasks").and_then(|v| v.as_array());
             let Some(arr) = tasks_arr else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "delegate_swarm missing 'tasks' array",
                 ));
@@ -889,7 +1144,7 @@ pub(crate) async fn run_ask_tool(
         }
         "semfs_index" => {
             let Some(root_str) = args.get("root_path").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "semfs_index missing 'root_path' string",
                 ));
@@ -907,10 +1162,10 @@ pub(crate) async fn run_ask_tool(
                 Ok(Err(e)) => {
                     let pe = map_sandbox_err(e);
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                    return format_tool_error(&pe);
+                    return Err(pe);
                 }
                 Err(e) => {
-                    return format_tool_error(&proto_err(ErrorCode::Internal, e.to_string()));
+                    return Err(proto_err(ErrorCode::Internal, e.to_string()));
                 }
             }
         }
@@ -919,10 +1174,7 @@ pub(crate) async fn run_ask_tool(
 
     let now_resolve = read_now_ms(ctx, actor_uid);
     let resolved_approval = {
-        let k = match lock_kernel(&ctx.kernel) {
-            Ok(g) => g,
-            Err(e) => return format_tool_error(&e),
-        };
+        let k = lock_kernel(&ctx.kernel)?;
         k.resolve_tool_cap_with_approval(agent_id, tool_name, &normalized_args, now_resolve)
     };
     let (resolved_approval, cap_for_summary, _watched_toks) = match resolved_approval {
@@ -973,197 +1225,43 @@ pub(crate) async fn run_ask_tool(
                 }
             }
             audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-            return format_tool_error(&pe);
+            return Err(pe);
         }
     };
 
+    let canon_summary_args =
+        match build_canon_summary_args(tool_name, args, &normalized_args, &cap_for_summary) {
+            Ok(v) => v,
+            Err(pe) => {
+                audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
+                return Err(pe);
+            }
+        };
+    let summary = super::approval::scrub_and_clamp_summary(
+        ctx,
+        super::approval::format_redacted_summary_raw(tool_name, &canon_summary_args),
+    )
+    .await;
+    {
+        let now_ts = read_now_ms(ctx, actor_uid);
+        if let Ok(mut k) = lock_kernel(&ctx.kernel) {
+            k.record_event(
+                "ToolStarted",
+                Some(agent_id),
+                json!({
+                    "tool": tool_name,
+                    "call_id": call_id,
+                    "summary": summary,
+                }),
+                now_ts,
+            );
+        }
+        progress.started = true;
+        progress.summary = summary;
+    }
+
     // HITL approval gate after argument canonicalization.
     if resolved_approval.require_approval {
-        let cap_for_summary = Some(cap_for_summary);
-        let canon_summary_args = match tool_name {
-            "fs_read" => {
-                let Some(raw_rel) = args.get("rel_path").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "fs_read missing 'rel_path' string",
-                    ));
-                };
-                let Some(CapabilityScope::FsRead { root }) =
-                    cap_for_summary.as_ref().map(|c| &c.scope)
-                else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::CapabilityDenied,
-                        "capability is not FsRead",
-                    ));
-                };
-                let eff_rel = match normalize_ask_fs_rel_path(root, args, raw_rel) {
-                    Ok(p) => p,
-                    Err(pe) => {
-                        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe)
-                            .await;
-                        return format_tool_error(&pe);
-                    }
-                };
-                json!({ "rel_path": eff_rel })
-            }
-            "fs_write" => {
-                let Some(raw_rel) = args.get("rel_path").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "fs_write missing 'rel_path' string",
-                    ));
-                };
-                let Some(content_utf8) = args.get("content_utf8").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "fs_write missing 'content_utf8' string",
-                    ));
-                };
-                let Some(CapabilityScope::FsWrite { root }) =
-                    cap_for_summary.as_ref().map(|c| &c.scope)
-                else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::CapabilityDenied,
-                        "capability is not FsWrite",
-                    ));
-                };
-                let eff_rel = match normalize_ask_fs_rel_path(root, args, raw_rel) {
-                    Ok(p) => p,
-                    Err(pe) => {
-                        audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe)
-                            .await;
-                        return format_tool_error(&pe);
-                    }
-                };
-                json!({
-                    "rel_path": eff_rel,
-                    "content_utf8": content_utf8,
-                    "content_bytes": content_utf8.len() as u64,
-                })
-            }
-            "exec" => {
-                let Some(bin) = normalized_args.get("bin").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "exec missing 'bin' string",
-                    ));
-                };
-                let exec_args: Vec<String> = args
-                    .get("args")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let argc = exec_args.len() as u64;
-                json!({ "bin": bin, "args": exec_args, "argc": argc })
-            }
-            "http_fetch" => {
-                let method = normalized_args
-                    .get("_method")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("GET");
-                let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "http_fetch missing 'url' string",
-                    ));
-                };
-                let body_utf8 = args.get("body_utf8").and_then(|v| v.as_str());
-                let body_bytes = body_utf8.map(|s| s.len() as u64).unwrap_or(0);
-                let mut summary_obj = json!({
-                    "method": method,
-                    "url": url,
-                    "body_utf8": body_utf8,
-                    "body_bytes": body_bytes,
-                });
-                if let Some(sec_name) = normalized_args.get("_auth_secret").and_then(|v| v.as_str())
-                {
-                    if let Some(m) = summary_obj.as_object_mut() {
-                        m.insert(
-                            "auth_secret".to_string(),
-                            serde_json::Value::String(sec_name.to_string()),
-                        );
-                    }
-                }
-                summary_obj
-            }
-            "board_post" => {
-                let Some(swarm_id) = args.get("swarm_id").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "board_post missing 'swarm_id' string",
-                    ));
-                };
-                let Some(body) = args.get("body").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "board_post missing 'body' string",
-                    ));
-                };
-                json!({
-                    "swarm_id": swarm_id,
-                    "body": body,
-                    "body_bytes": body.len() as u64,
-                })
-            }
-            "board_read" => {
-                let Some(swarm_id) = args.get("swarm_id").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "board_read missing 'swarm_id' string",
-                    ));
-                };
-                let after_seq = args.get("after_seq").and_then(|v| v.as_u64()).unwrap_or(0);
-                json!({ "swarm_id": swarm_id, "after_seq": after_seq })
-            }
-            "delegate_goldfish" => {
-                let budget = args
-                    .get("token_budget")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let prompt = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                json!({ "tasks": 1u64, "budget": budget, "prompt": prompt })
-            }
-            "delegate_swarm" => {
-                let tasks_arr = args.get("tasks").and_then(|v| v.as_array());
-                let tasks = tasks_arr.map(|a| a.len() as u64).unwrap_or(0);
-                let budget = tasks_arr
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|t| t.get("token_budget").and_then(|v| v.as_u64()))
-                            .sum::<u64>()
-                    })
-                    .unwrap_or(0);
-                json!({ "tasks": tasks, "budget": budget, "task_specs": tasks_arr })
-            }
-            "semfs_index" => {
-                let Some(path) = normalized_args.get("root_path").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "semfs_index missing canonical root_path",
-                    ));
-                };
-                json!({ "path": path })
-            }
-            "semfs_query" => {
-                let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::InvalidRequest,
-                        "semfs_query missing 'query' string",
-                    ));
-                };
-                let k = args
-                    .get("top_k")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(DEFAULT_SEMFS_TOP_K as u64);
-                json!({ "k": k, "query": query, "query_bytes": query.len() as u64 })
-            }
-            _ => normalized_args.clone(),
-        };
-
         let outcome = super::approval::request_and_wait_approval(
             ctx,
             super::approval::ApprovalRequest {
@@ -1185,26 +1283,23 @@ pub(crate) async fn run_ask_tool(
             super::approval::ApprovalWaitOutcome::Approved => {}
             super::approval::ApprovalWaitOutcome::Denied { reason }
             | super::approval::ApprovalWaitOutcome::Expired { reason } => {
-                return format_tool_error(&proto_err(ErrorCode::CapabilityDenied, reason));
+                return Err(proto_err(ErrorCode::CapabilityDenied, reason));
             }
             super::approval::ApprovalWaitOutcome::CapabilityRevoked { reason } => {
-                return format_tool_error(&proto_err(ErrorCode::CapabilityRevoked, reason));
+                return Err(proto_err(ErrorCode::CapabilityRevoked, reason));
             }
             super::approval::ApprovalWaitOutcome::TurnCancelled { reason } => {
-                return format_tool_error(&proto_err(ErrorCode::CapabilityRevoked, reason));
+                return Err(proto_err(ErrorCode::CapabilityRevoked, reason));
             }
             super::approval::ApprovalWaitOutcome::Error(pe) => {
-                return format_tool_error(&pe);
+                return Err(pe);
             }
         }
     }
 
     let resolved = {
         let now_exec = read_now_ms(ctx, actor_uid);
-        let mut k = match lock_kernel(&ctx.kernel) {
-            Ok(g) => g,
-            Err(e) => return format_tool_error(&e),
-        };
+        let mut k = lock_kernel(&ctx.kernel)?;
         match k.resolve_tool_cap_with_approval(agent_id, tool_name, &normalized_args, now_exec) {
             Ok((res_after, cap, toks)) => {
                 // Skip charging here only for tools that charge all participating caps inside
@@ -1289,14 +1384,17 @@ pub(crate) async fn run_ask_tool(
                 }
             }
             audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-            return format_tool_error(&pe);
+            return Err(pe);
         }
     };
+
+    // Measure duration_ms strictly over tool execution (post-approval).
+    progress.exec_started_at = Some(Instant::now());
 
     match tool_name {
         "fs_read" => {
             let Some(rel_path) = args.get("rel_path").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "fs_read missing 'rel_path' string",
                 ));
@@ -1304,29 +1402,28 @@ pub(crate) async fn run_ask_tool(
             let CapabilityScope::FsRead { root: cap_root } = &cap.scope else {
                 let pe = proto_err(ErrorCode::CapabilityDenied, "capability is not FsRead");
                 audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                return format_tool_error(&pe);
+                return Err(pe);
             };
             let eff_rel = match normalize_ask_fs_rel_path(cap_root, args, rel_path) {
                 Ok(p) => p,
                 Err(pe) => {
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                    return format_tool_error(&pe);
+                    return Err(pe);
                 }
             };
-            match execute_fs_read(ctx, actor_uid, agent_id, &cap, &eff_rel).await {
-                Ok((content, _)) => content,
-                Err(pe) => format_tool_error(&pe),
-            }
+            execute_fs_read(ctx, actor_uid, agent_id, &cap, &eff_rel)
+                .await
+                .map(|(content, _)| content)
         }
         "fs_write" => {
             let Some(rel_path) = args.get("rel_path").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "fs_write missing 'rel_path' string",
                 ));
             };
             let Some(content) = args.get("content_utf8").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "fs_write missing 'content_utf8' string",
                 ));
@@ -1334,23 +1431,22 @@ pub(crate) async fn run_ask_tool(
             let CapabilityScope::FsWrite { root: cap_root } = &cap.scope else {
                 let pe = proto_err(ErrorCode::CapabilityDenied, "capability is not FsWrite");
                 audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                return format_tool_error(&pe);
+                return Err(pe);
             };
             let eff_rel = match normalize_ask_fs_rel_path(cap_root, args, rel_path) {
                 Ok(p) => p,
                 Err(pe) => {
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                    return format_tool_error(&pe);
+                    return Err(pe);
                 }
             };
-            match execute_fs_write(ctx, actor_uid, agent_id, &cap, &eff_rel, content).await {
-                Ok(bytes) => json!({ "bytes": bytes }).to_string(),
-                Err(pe) => format_tool_error(&pe),
-            }
+            execute_fs_write(ctx, actor_uid, agent_id, &cap, &eff_rel, content)
+                .await
+                .map(|bytes| json!({ "bytes": bytes }).to_string())
         }
         "exec" => {
             let Some(bin) = normalized_args.get("bin").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "exec missing 'bin' string",
                 ));
@@ -1368,7 +1464,7 @@ pub(crate) async fn run_ask_tool(
                 .get("timeout_ms")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(DEFAULT_EXEC_TIMEOUT_MS);
-            match execute_bwrap_exec(
+            execute_bwrap_exec(
                 ctx,
                 actor_uid,
                 agent_id,
@@ -1382,8 +1478,8 @@ pub(crate) async fn run_ask_tool(
                 },
             )
             .await
-            {
-                Ok(out) => json!({
+            .map(|out| {
+                json!({
                     "exit_code": out.exit_code,
                     "stdout": out.stdout,
                     "stderr": out.stderr,
@@ -1391,13 +1487,12 @@ pub(crate) async fn run_ask_tool(
                     "stdout_truncated": out.stdout_truncated,
                     "stderr_truncated": out.stderr_truncated,
                 })
-                .to_string(),
-                Err(pe) => format_tool_error(&pe),
-            }
+                .to_string()
+            })
         }
         "semfs_query" => {
             let Some(query) = args.get("query").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "semfs_query missing 'query' string",
                 ));
@@ -1407,31 +1502,24 @@ pub(crate) async fn run_ask_tool(
                 .and_then(|v| v.as_u64())
                 .map(|v| v as usize)
                 .unwrap_or(DEFAULT_SEMFS_TOP_K);
-            match execute_semfs_query(ctx, actor_uid, agent_id, query, top_k, true).await {
-                Ok(hits) => serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string()),
-                Err(pe) => format_tool_error(&pe),
-            }
+            execute_semfs_query(ctx, actor_uid, agent_id, query, top_k, true)
+                .await
+                .map(|hits| serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string()))
         }
         "semfs_index" => {
             let Some(canon_str) = normalized_args.get("root_path").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "semfs_index missing canonical root_path",
                 ));
             };
-            let _heavy = match ctx.heavy_ops.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => {
-                    return format_tool_error(&proto_err(
-                        ErrorCode::Internal,
-                        "heavy op semaphore closed",
-                    ));
-                }
-            };
-            let protected = match lock_kernel(&ctx.kernel) {
-                Ok(k) => k.protected_paths().clone(),
-                Err(e) => return format_tool_error(&e),
-            };
+            let _heavy = ctx
+                .heavy_ops
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| proto_err(ErrorCode::Internal, "heavy op semaphore closed"))?;
+            let protected = lock_kernel(&ctx.kernel)?.protected_paths().clone();
             let semfs = ctx.semfs.clone();
             let root_pb = PathBuf::from(canon_str);
             let now = read_now_ms(ctx, actor_uid);
@@ -1444,14 +1532,14 @@ pub(crate) async fn run_ask_tool(
                 Ok(Err(e)) => {
                     let pe = map_semfs_err(e);
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                    return format_tool_error(&pe);
+                    return Err(pe);
                 }
                 Err(e) => {
-                    return format_tool_error(&proto_err(ErrorCode::Internal, e.to_string()));
+                    return Err(proto_err(ErrorCode::Internal, e.to_string()));
                 }
             };
             ctx.metrics.tools_executed.fetch_add(1, Ordering::Relaxed);
-            if let Err(pe) = audit_critical(
+            audit_critical(
                 ctx,
                 actor_uid,
                 Some(agent_id),
@@ -1465,21 +1553,18 @@ pub(crate) async fn run_ask_tool(
                     "files_removed": stats.files_removed,
                 }),
             )
-            .await
-            {
-                return format_tool_error(&pe);
-            }
-            json!({
+            .await?;
+            Ok(json!({
                 "files_scanned": stats.files_scanned,
                 "files_updated": stats.files_updated,
                 "files_skipped": stats.files_skipped,
                 "files_removed": stats.files_removed,
             })
-            .to_string()
+            .to_string())
         }
         "http_fetch" => {
             let Some(url) = args.get("url").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "http_fetch missing 'url' string",
                 ));
@@ -1497,7 +1582,7 @@ pub(crate) async fn run_ask_tool(
                 Some("PATCH") => HttpMethod::Patch,
                 Some("DELETE") => HttpMethod::Delete,
                 Some(other) => {
-                    return format_tool_error(&proto_err(
+                    return Err(proto_err(
                         ErrorCode::InvalidRequest,
                         format!("unsupported http_fetch method '{other}'"),
                     ));
@@ -1560,14 +1645,11 @@ pub(crate) async fn run_ask_tool(
                     )
                     .await;
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                    return format_tool_error(&pe);
+                    return Err(pe);
                 }
                 let now_sec = read_now_ms(ctx, actor_uid);
                 let dual_res = {
-                    let mut k = match lock_kernel(&ctx.kernel) {
-                        Ok(g) => g,
-                        Err(e) => return format_tool_error(&e),
-                    };
+                    let mut k = lock_kernel(&ctx.kernel)?;
                     k.resolve_tool_cap_with_approval(agent_id, tool_name, &normalized_args, now_sec)
                         .and_then(|(res_all, _, _)| {
                             let (sec_res, sec_toks) =
@@ -1608,16 +1690,13 @@ pub(crate) async fn run_ask_tool(
                         .await;
                         audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe)
                             .await;
-                        return format_tool_error(&pe);
+                        return Err(pe);
                     }
                 }
             } else {
                 let now_net = read_now_ms(ctx, actor_uid);
                 let rate_res = {
-                    let mut k = match lock_kernel(&ctx.kernel) {
-                        Ok(g) => g,
-                        Err(e) => return format_tool_error(&e),
-                    };
+                    let mut k = lock_kernel(&ctx.kernel)?;
                     k.resolve_tool_cap_with_approval(agent_id, tool_name, &normalized_args, now_net)
                         .and_then(|(res_all, _, _)| {
                             k.check_and_record_rate_limits(&res_all.watched_cap_ids, now_net)
@@ -1626,7 +1705,7 @@ pub(crate) async fn run_ask_tool(
                 if let Err(e) = rate_res {
                     let pe = map_kernel_err(e);
                     audit_if_sandbox_denied(ctx, actor_uid, Some(agent_id), tool_name, &pe).await;
-                    return format_tool_error(&pe);
+                    return Err(pe);
                 }
                 (None, Vec::new())
             };
@@ -1634,19 +1713,17 @@ pub(crate) async fn run_ask_tool(
             let loaded_secret = if let (Some(sec_name), Some(sec_res)) =
                 (auth_secret.as_deref(), secret_resolved.as_ref())
             {
-                match load_secret_for_fetch(
-                    ctx,
-                    actor_uid,
-                    agent_id,
-                    sec_name,
-                    &sec_res.header_name,
-                    host,
+                Some(
+                    load_secret_for_fetch(
+                        ctx,
+                        actor_uid,
+                        agent_id,
+                        sec_name,
+                        &sec_res.header_name,
+                        host,
+                    )
+                    .await?,
                 )
-                .await
-                {
-                    Ok(v) => Some(v),
-                    Err(pe) => return format_tool_error(&pe),
-                }
             } else {
                 None
             };
@@ -1671,7 +1748,7 @@ pub(crate) async fn run_ask_tool(
             extra_cancel.push(turn_cancel);
             extra_cancel.extend(secret_tokens);
 
-            match execute_http_fetch_audited(
+            execute_http_fetch_audited(
                 ctx,
                 actor_uid,
                 agent_id,
@@ -1686,8 +1763,8 @@ pub(crate) async fn run_ask_tool(
                 secret_ctx,
             )
             .await
-            {
-                Ok(out) => json!({
+            .map(|out| {
+                json!({
                     "status": out.status,
                     "final_url": out.final_url,
                     "headers": out.headers,
@@ -1695,19 +1772,18 @@ pub(crate) async fn run_ask_tool(
                     "truncated": out.truncated,
                     "body_utf8": out.body_utf8,
                 })
-                .to_string(),
-                Err(pe) => format_tool_error(&pe),
-            }
+                .to_string()
+            })
         }
         "delegate_goldfish" => {
             let Some(prompt) = args.get("prompt").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "delegate_goldfish missing 'prompt' string",
                 ));
             };
             let Some(token_budget) = args.get("token_budget").and_then(|v| v.as_u64()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "delegate_goldfish missing 'token_budget' integer",
                 ));
@@ -1779,7 +1855,7 @@ pub(crate) async fn run_ask_tool(
                     steps_taken,
                     tokens_used,
                     budget_refunded,
-                }) => json!({
+                }) => Ok(json!({
                     "child_agent_id": child_agent_id,
                     "outcome": outcome,
                     "answer": answer,
@@ -1787,29 +1863,29 @@ pub(crate) async fn run_ask_tool(
                     "tokens_used": tokens_used,
                     "budget_refunded": budget_refunded,
                 })
-                .to_string(),
-                Ok(_) => format_tool_error(&proto_err(
+                .to_string()),
+                Ok(_) => Err(proto_err(
                     ErrorCode::Internal,
                     "unexpected delegate_goldfish result",
                 )),
-                Err(pe) => format_tool_error(&pe),
+                Err(pe) => Err(pe),
             }
         }
         "board_post" => {
             let Some(sid_str) = args.get("swarm_id").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "board_post missing 'swarm_id' string",
                 ));
             };
             let Ok(sid_uuid) = Uuid::parse_str(sid_str) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     format!("invalid swarm_id '{sid_str}'"),
                 ));
             };
             let Some(body) = args.get("body").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "board_post missing 'body' string",
                 ));
@@ -1820,7 +1896,7 @@ pub(crate) async fn run_ask_tool(
                         .filter_map(|v| v.as_str().map(String::from))
                         .collect()
                 });
-            match execute_swarm_post(
+            execute_swarm_post(
                 ctx,
                 actor_uid,
                 SwarmId(sid_uuid),
@@ -1831,20 +1907,17 @@ pub(crate) async fn run_ask_tool(
                 true,
             )
             .await
-            {
-                Ok(post) => serde_json::to_string(&post).unwrap_or_else(|_| "{}".to_string()),
-                Err(pe) => format_tool_error(&pe),
-            }
+            .map(|post| serde_json::to_string(&post).unwrap_or_else(|_| "{}".to_string()))
         }
         "board_read" => {
             let Some(sid_str) = args.get("swarm_id").and_then(|v| v.as_str()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "board_read missing 'swarm_id' string",
                 ));
             };
             let Ok(sid_uuid) = Uuid::parse_str(sid_str) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     format!("invalid swarm_id '{sid_str}'"),
                 ));
@@ -1860,7 +1933,7 @@ pub(crate) async fn run_ask_tool(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0)
                 .min(MAX_TOOL_BOARD_WAIT_MS);
-            match execute_swarm_read(
+            execute_swarm_read(
                 ctx,
                 actor_uid,
                 SwarmId(sid_uuid),
@@ -1873,14 +1946,11 @@ pub(crate) async fn run_ask_tool(
                 true,
             )
             .await
-            {
-                Ok((posts, closed)) => json!({ "posts": posts, "closed": closed }).to_string(),
-                Err(pe) => format_tool_error(&pe),
-            }
+            .map(|(posts, closed)| json!({ "posts": posts, "closed": closed }).to_string())
         }
         "delegate_swarm" => {
             let Some(arr) = args.get("tasks").and_then(|v| v.as_array()) else {
-                return format_tool_error(&proto_err(
+                return Err(proto_err(
                     ErrorCode::InvalidRequest,
                     "delegate_swarm missing 'tasks' array",
                 ));
@@ -1888,13 +1958,13 @@ pub(crate) async fn run_ask_tool(
             let mut tasks = Vec::with_capacity(arr.len());
             for item in arr {
                 let Some(prompt) = item.get("prompt").and_then(|v| v.as_str()) else {
-                    return format_tool_error(&proto_err(
+                    return Err(proto_err(
                         ErrorCode::InvalidRequest,
                         "delegate_swarm task missing 'prompt'",
                     ));
                 };
                 let Some(token_budget) = item.get("token_budget").and_then(|v| v.as_u64()) else {
-                    return format_tool_error(&proto_err(
+                    return Err(proto_err(
                         ErrorCode::InvalidRequest,
                         "delegate_swarm task missing 'token_budget'",
                     ));
@@ -1923,7 +1993,7 @@ pub(crate) async fn run_ask_tool(
                 Some(s) => match Uuid::parse_str(s) {
                     Ok(u) => Some(SwarmId(u)),
                     Err(_) => {
-                        return format_tool_error(&proto_err(
+                        return Err(proto_err(
                             ErrorCode::InvalidRequest,
                             format!("invalid swarm_id '{s}'"),
                         ));
@@ -1957,16 +2027,16 @@ pub(crate) async fn run_ask_tool(
             .await
             {
                 Ok(ResponsePayload::DelegatedSwarmResult { results }) => {
-                    serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string())
+                    Ok(serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string()))
                 }
-                Ok(_) => format_tool_error(&proto_err(
+                Ok(_) => Err(proto_err(
                     ErrorCode::Internal,
                     "unexpected delegate_swarm result",
                 )),
-                Err(pe) => format_tool_error(&pe),
+                Err(pe) => Err(pe),
             }
         }
-        other => format_tool_error(&proto_err(
+        other => Err(proto_err(
             ErrorCode::CapabilityDenied,
             format!("unknown tool '{other}'"),
         )),

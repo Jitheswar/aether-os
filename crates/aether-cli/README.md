@@ -2,16 +2,35 @@
 
 ## Overview
 
-`aether-cli` (v5.0.0) builds the `aether` binary, a thin UDS client for `aetherd` (protocol v6, compatible with v1–v6). It depends on `aether-proto` and the leaf crate `aether-sandbox` (used only by `aether doctor` and `aether provider discover`, which run without the daemon). `aetherd` is a dev-dependency only for `tests/e2e_cli.rs`. Commands output aligned tables (or raw bytes for `fs read` and `audit export`), structured JSON with `--json`, and Prometheus exposition lines (**50 `aether_*` series**) for `daemon metrics --prometheus`.
+`aether-cli` (v6.0.0) builds the `aether` binary, a thin UDS client and interactive TUI chat shell for `aetherd` (protocol v7, compatible with v1–v7, zero `unsafe` blocks). It depends on `aether-proto` and the leaf crate `aether-sandbox` (used by `doctor`, `init`, `daemon start|stop|status|restart`, `provider add|remove|default|login|test|discover`, and `chat`/`shell` TTY helpers). `aetherd` is a dev-dependency only for `tests/e2e_cli.rs`. Commands output aligned tables (or raw bytes for `fs read` and `audit export`), structured JSON with `--json`, and Prometheus exposition lines (**50 `aether_*` series**) for `daemon metrics --prometheus`.
 
 ## File Map
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/main.rs` | `clap` CLI definition (`secret`, `provider`, `agent top-up`, `agent set-model`, `agent prune`, `audit query`, `--model`, `--effort`, `--infer-model`, `--secret-*`, `--max-calls-per-minute`, `--auth-secret`, plus v1–v3 commands), socket/state-dir resolution (`sun_path <= 107`), UDS framing client, `run_doctor`, `run_events_follow`, `run_swarm_follow`, `error_exit_code` (`ErrorCode::RateLimited => 1`), and `ExitCode` handling. |
+| `src/main.rs` | `clap` CLI definition (`init`, `status`, `chat`/`shell`, `daemon start|stop|status|restart`, `provider add|remove|default|login|test|list|discover`, `--preset`, `--workspace`, `--no-approval`, `--exec-bin`, friendly `<AGENT>`/`<APPROVAL>`/`<CHECKPOINT>` args, plus v1–v5 commands), socket/state-dir resolution (`sun_path <= 107`), UDS framing client, `run_doctor`, `run_events_follow`, `run_swarm_follow`, `resolve_command_targets`, `error_exit_code`, and `ExitCode` handling. |
+| `src/config_edit.rs` | Default config/env/`auth_home` paths, built-in cloud vendor catalog, and atomic `0700`/`0600` `config.json` & `env` I/O backed by `aether_proto::config` and `aether_sandbox`. |
+| `src/init.rs` | `aether init` interactive wizard and `--non-interactive` setup (`cli`, `cloud`, `offline`) with `SIGINT`-safe no-echo API key prompts, `allow_unverified_tool_isolation` gates, and optional daemon launch. |
+| `src/daemon_ctl.rs` | `aether daemon start|stop|status|restart` (sibling `aetherd` resolution, detached `setsid` spawn with `0600` `aetherd.log`, RPC-first shutdown, `pidfd`-verified `aetherd.lock` signaling without unlinking lock files). |
+| `src/provider_ctl.rs` | `aether provider add|remove|default|login|test` (shared `ProviderProfileArgs`, fallback/default integrity, `AuthDirLock` + `.gemini` `agy` login flow, quota-free default test + opt-in `--live`). |
+| `src/presets.rs` | Deterministic presets (`chat`, `reader`, `coder`, `researcher`, `reviewer`) backed by atomic `SpawnAgent.approval_scopes` and conservative non-interpreter default `Exec.allowed_bins`. |
+| `src/resolve.rs` | Friendly client-side `<AGENT>`, `<APPROVAL>`, and `<CHECKPOINT>` resolution (UUID fast-path, deduplicated union of exact name/label + `>= 4`-char hex prefix, active-preferred `Terminated` handling, fail-closed ambiguity refusal). |
+| `src/status.rs` | `aether status [--json]` 5-section operator dashboard with token-budget progress bars. |
+| `src/tui.rs` | Zero-dep ANSI/plain renderer (`TuiMode`, header bar, `ToolStarted`/`ToolCompleted` lines, inline HITL approval card and detail view). |
+| `src/chat.rs` | `aether chat` / `aether shell` concurrent `Ask` + `SubscribeEvents` loop, true event-head snapshot, `dropped_before_seq` approval recovery, inline HITL `[a]/[d]/[i]`, race-safe `Ctrl+C` turn-only cancel, and all 19 slash commands. |
 | `src/discover.rs` | `aether provider discover`: looks for vendor CLIs in their standard places and on `PATH`, for login directories, and for Omarchy's account list, and builds a suggested `config.json`. |
-| `src/format.rs` | `DoctorReport`, `format_metrics_prometheus` (**50 `aether_*` series**), `format_event_line`, `format_response` (all 56 `ResponsePayload` variants, `MODEL` and `EFFORT` columns in `format_agent_table`, `[rpm=<N>]` and `[approval]` tags in `CapGranted`/`format_cap_table`, `Infer(max=<n>, models=[...])` and `SecretUse(...)`, `PROVIDER_CIRCUITS` in `Health`, `DEFAULT_EFFORT`, `EFFORTS`, `UNVERIFIED` and `LAST_ERR` in `ProviderList`), and `format_error`. |
-| `tests/e2e_cli.rs` | Black-box E2E tests (7 integration tests) covering v0.1, v1.0, v2.0, v3.0, v4.0, and v5.0 CLI workflows including secrets, providers, `provider discover`, models and effort levels, top-up, prune, audit query, rate limits, and 50 Prometheus series. |
+| `src/format.rs` | `DoctorReport`, `format_metrics_prometheus` (**50 `aether_*` series**), `format_event_line`, `format_response` (all 56 `ResponsePayload` variants), `format_error` (human-mode `Hint:` lines, unchanged `--json`), and `format_connect_error`. |
+| `tests/e2e_cli.rs` | Black-box E2E tests (16 integration tests) covering v0.1–v5.0 and v6.0 CUJs 35–42 (`init`, mock Python `aetherd` lifecycle, `provider`, presets + atomic `approval_scopes`, friendly resolution, `status`, error hints, `chat --plain` scrubbed tool events + HITL + EOF non-spin + slash commands, `SIGINT` turn cancel, and protocol v7 compatibility). |
+
+## Key v6.0 Subcommands & Flags
+
+- **`aether init [--non-interactive] --mode <cli|cloud|offline>`**: guided onboarding wizard probing host sandboxing, discovering CLIs, creating `0700` dirs and atomic `0600` `config.json` + `env` files (never writing raw keys into `config.json` or argv), with optional login and daemon start.
+- **`aether daemon start | stop | status | restart`**: managed daemon lifecycle with sibling `aetherd` resolution, `0600` `<state_dir>/aetherd.log`, RPC-first `DaemonShutdown`, and `pidfd`-verified `aetherd.lock` fallback signaling (never unlinking lock files). `daemon start --json` emits `{state, already_running, socket_path, state_dir, [log_file], pid, version, provider}`; `daemon stop --json` emits `{state, forced, [signal], [pid], socket_path}`; `daemon status --json` emits `{state, socket_path, state_dir, pid, healthy, version, uptime_ms, provider}`.
+- **`aether provider add | remove | default | login | test`**: atomic `0600` config edits, fallback/default integrity, `AuthDirLock`-guarded dedicated `0700` logins (`agy` `.gemini` + `DBUS_SESSION_BUS_ADDRESS=disabled:`), and quota-free default testing (opt-in `--live`). `provider add --json` emits `{ok, provider, default_provider, config_path, env_path}`; `provider remove --json` emits `{ok, removed, default_provider, config_path}`; `provider default --json` emits `{ok, default_provider, config_path}`.
+- **`--preset <chat|reader|coder|researcher|reviewer>`** (`--workspace`, `--no-approval`, `--exec-bin`): atomic capability presets backed by `SpawnAgent.approval_scopes`.
+- **Friendly target resolution**: `<AGENT>`, `<APPROVAL>`, and `<CHECKPOINT>` accept full UUIDs (0 extra RPCs), exact name/label, or unique `>= 4`-char hex prefixes.
+- **`aether status [--json]`**: 5-section operator dashboard with token-budget bars (exit `4` when stopped).
+- **`aether chat [AGENT]` (`aether shell`)**: zero-dep ANSI/plain interactive shell with concurrent `Ask` + `SubscribeEvents` progress, `dropped_before_seq` approval recovery, inline HITL `[a]/[d]/[i]` cards, race-safe `Ctrl+C` turn-only cancellation, and 19 slash commands.
 
 ## Key v5.0 & v4.0 Subcommands & Flags
 
@@ -51,13 +70,13 @@
 
 ## Side Effects
 
-- Connects to the daemon UDS socket, reads optional stdin/env/local input files (`--tasks-file`, write inputs), writes stdout/stderr, runs host sandbox probes during `aether doctor`, and looks at binaries and login directories during `aether provider discover`.
+- Connects to the daemon UDS socket, reads optional stdin/env/local input files (`--tasks-file`, write inputs), writes stdout/stderr, runs host sandbox probes during `aether doctor` and `aether init`, looks at binaries and login directories during `aether provider discover`, creates `0700` directories and atomic `0600` `config.json` / `env` / `aetherd.log` files, spawns/signals `aetherd` via `setsid` and `pidfd`, acquires `AuthDirLock` during `provider login`, and temporarily modifies TTY `termios` (restored via RAII `TermiosGuard` on exit/`SIGINT`).
 
 ## Dependencies
 
 - Workspace: `aether-proto`, `aether-sandbox` *(dev-dep: `aetherd`)*.
-- External: `clap`, `serde_json`, `uuid`, `tokio` (`rt`, `macros`, `net`, `io-util`, `signal`, `time`).
+- External: `clap`, `serde_json`, `uuid`, `tokio` (`rt`, `macros`, `net`, `io-util`, `signal`, `sync`, `time`).
 
 ## Verification
 
-- Run: `cargo test -p aether-cli` (29 passed: 22 bin + 7 `e2e_cli`)
+- Run: `cargo test -p aether-cli` (55 passed: 39 bin + 16 `e2e_cli`)

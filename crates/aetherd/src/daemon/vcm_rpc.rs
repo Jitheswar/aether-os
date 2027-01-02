@@ -423,6 +423,7 @@ pub(crate) async fn handle_agent_fork(
                         .min(DEFAULT_MAX_CONTEXT_TOKENS.max(max_context_tokens)),
                     priority: priority.unwrap_or(DEFAULT_PRIORITY),
                     initial_scopes: canon_scopes,
+                    approval_scopes: Vec::new(),
                     path_bounds: None,
                     ttl_secs: ttl_secs.or(Some(DEFAULT_TTL_SECS)),
                     require_approval,

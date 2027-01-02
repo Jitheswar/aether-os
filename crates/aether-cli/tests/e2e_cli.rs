@@ -2095,3 +2095,1710 @@ async fn v5_cuj34_cli_chooses_model_and_effort() {
     handle.shutdown();
     handle.wait().await.unwrap();
 }
+
+// ============================================================================
+// AetherOS v6.0 Black-Box CLI E2E Tests (CUJ 35 .. CUJ 42)
+// ============================================================================
+
+fn write_exec_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, body).unwrap();
+    let mut perms = fs::metadata(path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).unwrap();
+}
+
+#[test]
+fn v6_cuj35_init_onboarding_modes_permissions_and_daemon_parity() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = Builder::new().prefix("ae35").tempdir_in("/tmp").unwrap();
+    let home = tmp.path().join("home");
+    let xdg_cfg = tmp.path().join("cfg");
+    let xdg_data = tmp.path().join("data");
+    let xdg_state = tmp.path().join("state");
+    fs::create_dir_all(&home).unwrap();
+    let cfg_path = xdg_cfg.join("aetheros/config.json");
+    let env_path = xdg_cfg.join("aetheros/env");
+    let mock_agy = tmp.path().join("bin/agy");
+    write_exec_script(&mock_agy, "#!/bin/sh\nexit 0\n");
+
+    let run_init = |extra: &[&str], stdin_data: Option<&str>| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aether"));
+        cmd.args(["--json", "init", "--non-interactive", "--no-start"])
+            .args(extra)
+            .env("HOME", &home)
+            .env("XDG_CONFIG_HOME", &xdg_cfg)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("XDG_STATE_HOME", &xdg_state)
+            .env_remove("AETHER_SOCKET")
+            .env_remove("AETHER_STATE_DIR")
+            .env_remove("AETHER_CONFIG")
+            .env_remove("AETHER_ENV_FILE")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if stdin_data.is_some() {
+            cmd.stdin(Stdio::piped());
+        } else {
+            cmd.stdin(Stdio::null());
+        }
+        let mut child = cmd.spawn().unwrap();
+        if let Some(data) = stdin_data {
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(data.as_bytes())
+                .unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    // (a) Offline mode creates 0700 dir and 0600 config.json.
+    let out = run_init(&["--mode", "offline"], None);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(cfg_path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["mode"], "offline");
+    assert_eq!(doc["started"], false);
+    assert_eq!(doc["doctor_ok"], true);
+    let file_cfg = aetherd::config::load_config_file(&cfg_path).unwrap();
+    aetherd::config::file_config_to_registry_config(&file_cfg, &xdg_state, |_| None).unwrap();
+
+    // Overwrite without --force must fail.
+    let out = run_init(&["--mode", "offline"], None);
+    assert_ne!(out.status.code(), Some(0));
+
+    // (b) Cloud mode writes secret only to 0600 env, never config.json or --json stdout.
+    let secret = "sk-test-secret-value-cuj35";
+    let out = run_init(
+        &[
+            "--mode",
+            "cloud",
+            "--vendor",
+            "openai",
+            "--api-key-stdin",
+            "--force",
+        ],
+        Some(&format!("{secret}\n")),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    let cfg_s = fs::read_to_string(&cfg_path).unwrap();
+    let env_s = fs::read_to_string(&env_path).unwrap();
+    assert!(!stdout_s.contains(secret));
+    assert!(!cfg_s.contains(secret));
+    assert!(cfg_s.contains("\"api_key_env\": \"OPENAI_API_KEY\""));
+    assert!(env_s.contains(&format!("OPENAI_API_KEY={secret}")));
+    assert_eq!(
+        fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let file_cfg = aetherd::config::load_config_file(&cfg_path).unwrap();
+    aetherd::config::file_config_to_registry_config(&file_cfg, &xdg_state, |k| {
+        (k == "OPENAI_API_KEY").then(|| secret.to_string())
+    })
+    .unwrap();
+
+    // (c) agy without --allow-unverified-tool-isolation fails closed.
+    let out = run_init(
+        &[
+            "--mode",
+            "cli",
+            "--preset",
+            "agy",
+            "--binary",
+            mock_agy.to_str().unwrap(),
+            "--model",
+            "agy-pro",
+            "--force",
+        ],
+        None,
+    );
+    assert_ne!(out.status.code(), Some(0));
+
+    // (d) agy with --allow-unverified-tool-isolation succeeds and creates 0700 .../.gemini.
+    let out = run_init(
+        &[
+            "--mode",
+            "cli",
+            "--preset",
+            "agy",
+            "--binary",
+            mock_agy.to_str().unwrap(),
+            "--model",
+            "agy-pro",
+            "--allow-unverified-tool-isolation",
+            "--force",
+        ],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let agy_home = xdg_data.join("aetheros/logins/agy-sub/.gemini");
+    assert_eq!(
+        fs::metadata(&agy_home).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(agy_home.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let file_cfg = aetherd::config::load_config_file(&cfg_path).unwrap();
+    aetherd::config::file_config_to_registry_config(&file_cfg, &xdg_state, |_| None).unwrap();
+}
+
+#[test]
+fn v6_cuj36_daemon_lifecycle_mock_aetherd_and_bad_env_refusal() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = Builder::new().prefix("ae36").tempdir_in("/tmp").unwrap();
+    let state_dir = tmp.path().join("st");
+    let sock_path = state_dir.join("aetherd.sock");
+    let cfg_path = tmp.path().join("config.json");
+    let bad_env = tmp.path().join("bad.env");
+    let good_env = tmp.path().join("good.env");
+    let link_env = tmp.path().join("link.env");
+    let mock_bin = tmp.path().join("mock_aetherd.py");
+
+    fs::write(&cfg_path, "{}\n").unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&good_env, "OPENAI_API_KEY=sk-good\n").unwrap();
+    fs::set_permissions(&good_env, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&bad_env, "OPENAI_API_KEY=sk-bad\n").unwrap();
+    fs::set_permissions(&bad_env, fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&good_env, &link_env).unwrap();
+
+    // Self-contained Python mock speaking 4-byte LE JSON protocol v7, holding flock,
+    // and setting PR_SET_NAME="aetherd" so signal_verified_daemon verifies it.
+    let mock_py = r#"#!/usr/bin/env python3
+import ctypes, fcntl, json, os, signal, socket, struct, sys, time
+
+state_dir = None
+sock_path = None
+i = 1
+while i < len(sys.argv):
+    a = sys.argv[i]
+    if a == "--state-dir":
+        state_dir = sys.argv[i + 1]; i += 2
+    elif a == "--socket":
+        sock_path = sys.argv[i + 1]; i += 2
+    elif a in ("--config", "--env-file"):
+        i += 2
+    else:
+        i += 1
+if sock_path is None:
+    sock_path = os.path.join(state_dir, "aetherd.sock")
+os.makedirs(state_dir, exist_ok=True)
+lock_path = os.path.join(state_dir, "aetherd.lock")
+lock_f = open(lock_path, "a+")
+fcntl.flock(lock_f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+lock_f.seek(0); lock_f.truncate(); lock_f.write(f"{os.getpid()}\n"); lock_f.flush()
+
+libc = ctypes.CDLL("libc.so.6")
+libc.prctl(15, b"aetherd\0", 0, 0, 0)
+
+hang = os.environ.get("MOCK_HANG") == "1"
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+os.chmod(sock_path, 0o600)
+srv.listen(16)
+srv.settimeout(0.2)
+
+stop = False
+def on_term(_s, _f):
+    global stop
+    if not hang:
+        stop = True
+signal.signal(signal.SIGTERM, on_term)
+
+start_ms = int(time.time() * 1000)
+
+def send_frame(conn, obj):
+    b = json.dumps(obj).encode()
+    conn.sendall(struct.pack(">I", len(b)) + b)
+
+def recv_frame(conn):
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = conn.recv(4 - len(hdr))
+        if not chunk:
+            return None
+        hdr += chunk
+    n = struct.unpack(">I", hdr)[0]
+    data = b""
+    while len(data) < n:
+        chunk = conn.recv(n - len(data))
+        if not chunk:
+            return None
+        data += chunk
+    return json.loads(data)
+
+while not stop:
+    try:
+        conn, _ = srv.accept()
+    except socket.timeout:
+        continue
+    except OSError:
+        break
+    with conn:
+        req = recv_frame(conn)
+        if not req:
+            continue
+        rid = req["request_id"]
+        sc = req["syscall"]
+        up = int(time.time() * 1000) - start_ms
+        if sc == "Ping":
+            payload = {"Pong": {"version": "6.0.0", "pid": os.getpid(), "provider": "deterministic", "uptime_ms": up, "agent_count": 0, "sandbox": {"openat2_available": True, "bwrap_available": True, "bwrap_version": None, "seccomp_available": True, "seccomp_enforced": True, "cgroup_v2_available": False, "cgroup_v2_enforced": False}}}
+        elif sc == "DaemonHealth":
+            payload = {"Health": {"healthy": True, "version": "6.0.0", "uptime_ms": up, "state_db_ok": True, "audit_db_ok": True, "semfs_db_ok": True, "clock_rollback_detected": False, "inference_circuit_open": False, "sandbox": {"openat2_available": True, "bwrap_available": True, "bwrap_version": None, "seccomp_available": True, "seccomp_enforced": True, "cgroup_v2_available": False, "cgroup_v2_enforced": False}, "provider_circuits": []}}
+        elif sc == "DaemonShutdown":
+            payload = "Ack"
+            if not hang:
+                stop = True
+        else:
+            payload = "Ack"
+        send_frame(conn, {"protocol_version": 7, "request_id": rid, "result": {"Ok": payload}})
+
+srv.close()
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+"#;
+    write_exec_script(&mock_bin, mock_py);
+
+    let run_cli = |args: &[&str], hang: bool| -> Output {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_aether"));
+        cmd.arg("--state-dir")
+            .arg(&state_dir)
+            .args(args)
+            .env_remove("AETHER_SOCKET")
+            .env_remove("AETHER_STATE_DIR")
+            .env_remove("AETHER_CONFIG")
+            .env_remove("AETHER_ENV_FILE");
+        if hang {
+            cmd.env("MOCK_HANG", "1");
+        } else {
+            cmd.env_remove("MOCK_HANG");
+        }
+        cmd.output().unwrap()
+    };
+
+    // (a) Bad 0644 and symlink env files must fail closed before spawning.
+    let out = run_cli(
+        &[
+            "daemon",
+            "start",
+            "--aetherd-bin",
+            mock_bin.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--env-file",
+            bad_env.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_ne!(out.status.code(), Some(0));
+    let out = run_cli(
+        &[
+            "daemon",
+            "start",
+            "--aetherd-bin",
+            mock_bin.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--env-file",
+            link_env.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_ne!(out.status.code(), Some(0));
+
+    // (b) Good 0600 start, status, restart, stop.
+    let out = run_cli(
+        &[
+            "daemon",
+            "start",
+            "--aetherd-bin",
+            mock_bin.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--env-file",
+            good_env.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log_path = state_dir.join("aetherd.log");
+    assert_eq!(
+        fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let st_out = run_cli(&["--json", "daemon", "status"], false);
+    assert_eq!(st_out.status.code(), Some(0));
+    let st: serde_json::Value = serde_json::from_slice(&st_out.stdout).unwrap();
+    assert_eq!(st["state"], "running");
+    assert_eq!(st["healthy"], true);
+    let pid1 = st["pid"].as_u64().unwrap();
+
+    // Verify `daemon restart --json` emits strictly valid JSON (no human prose prefix).
+    let rs_out = run_cli(
+        &[
+            "--json",
+            "daemon",
+            "restart",
+            "--aetherd-bin",
+            mock_bin.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--env-file",
+            good_env.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert_eq!(
+        rs_out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&rs_out.stdout),
+        String::from_utf8_lossy(&rs_out.stderr)
+    );
+    let rs_doc: serde_json::Value =
+        serde_json::from_slice(&rs_out.stdout).expect("daemon restart --json must be valid JSON");
+    assert_eq!(rs_doc["state"], "running");
+    let st2: serde_json::Value =
+        serde_json::from_slice(&run_cli(&["--json", "daemon", "status"], false).stdout).unwrap();
+    let pid2 = st2["pid"].as_u64().unwrap();
+    assert_ne!(pid1, pid2);
+
+    let stop_out = run_cli(&["daemon", "stop"], false);
+    assert_eq!(stop_out.status.code(), Some(0));
+    // Lock file must NEVER be unlinked.
+    assert!(state_dir.join("aetherd.lock").exists());
+
+    let after_stop = run_cli(&["--json", "daemon", "status"], false);
+    assert_eq!(after_stop.status.code(), Some(1));
+    let st3: serde_json::Value = serde_json::from_slice(&after_stop.stdout).unwrap();
+    assert_eq!(st3["state"], "stopped");
+    assert!(!sock_path.exists());
+
+    // Hung mock daemon stopped via --force (pidfd SIGKILL).
+    let hang_start = run_cli(
+        &[
+            "daemon",
+            "start",
+            "--aetherd-bin",
+            mock_bin.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ],
+        true,
+    );
+    assert_eq!(hang_start.status.code(), Some(0));
+    let force_stop = run_cli(&["daemon", "stop", "--timeout-ms", "400", "--force"], true);
+    assert_eq!(
+        force_stop.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&force_stop.stderr)
+    );
+    assert!(state_dir.join("aetherd.lock").exists());
+    let final_st = run_cli(&["--json", "daemon", "status"], false);
+    assert_eq!(final_st.status.code(), Some(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_cuj37_provider_add_remove_default_login_refusals_and_test() {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = Builder::new().prefix("ae37").tempdir_in("/tmp").unwrap();
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let cfg_path = tmp.path().join("cfg/config.json");
+    let env_path = tmp.path().join("cfg/env");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    fs::set_permissions(
+        cfg_path.parent().unwrap(),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    // Seed offline profile.
+    let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "add",
+            "offline",
+            "--kind",
+            "deterministic",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // (a) Add cloud provider with fallback to offline and secret via stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "add",
+            "fast",
+            "--kind",
+            "openai",
+            "--vendor",
+            "openrouter",
+            "--api-key-stdin",
+            "--fallback-provider",
+            "offline",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--env-file",
+            env_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"sk-or-test\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&env_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // (b) Removing offline fails because fast references it as fallback_provider.
+    let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "remove",
+            "offline",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+
+    // (c) Set default to fast.
+    let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "default",
+            "fast",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+
+    // (d) Quota-free `provider test --json` against live deterministic daemon.
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--json",
+            "--socket",
+            socket_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "test",
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "--env-file",
+            env_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["live"], false);
+
+    // Zero inference calls spent.
+    let metrics_out = run_aether(&socket_path, &["--json", "daemon", "metrics"]).await;
+    let ResponsePayload::Metrics(m) = serde_json::from_slice(&metrics_out.stdout).unwrap() else {
+        panic!("expected Metrics");
+    };
+    assert_eq!(m.cli_spawns_total, 0);
+    assert_eq!(m.turns_completed, 0);
+
+    // (e) `provider login` fails closed on non-TTY stdin.
+    let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "login",
+            "offline",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+
+    // (f) Content-based Omarchy shim outside shim dir is rejected by `provider add`,
+    // and `provider test` fails on insecure 0755 auth_home.
+    let shim_bin = tmp.path().join("bin/claude-shim");
+    write_exec_script(
+        &shim_bin,
+        "#!/bin/sh\nexec omarchy-agent-account claude \"$@\"\n",
+    );
+    let bad_home = tmp.path().join("logins/loose-claude");
+    fs::create_dir_all(&bad_home).unwrap();
+    fs::set_permissions(&bad_home, fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "add",
+            "shim-sub",
+            "--kind",
+            "cli",
+            "--preset",
+            "claude",
+            "--binary",
+            shim_bin.to_str().unwrap(),
+            "--auth-home",
+            bad_home.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+
+    let real_bin = tmp.path().join("bin/claude-real");
+    write_exec_script(&real_bin, "#!/bin/sh\nexit 0\n");
+    let good_home = tmp.path().join("logins/good-claude");
+    let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "add",
+            "real-sub",
+            "--kind",
+            "cli",
+            "--preset",
+            "claude",
+            "--binary",
+            real_bin.to_str().unwrap(),
+            "--auth-home",
+            good_home.to_str().unwrap(),
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Loosen auth_home to 0755 -> `provider test` MUST fail closed.
+    fs::set_permissions(&good_home, fs::Permissions::from_mode(0o755)).unwrap();
+    let test_loose = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--json",
+            "--socket",
+            socket_path.to_str().unwrap(),
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "test",
+            "real-sub",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(test_loose.status.code(), Some(1));
+    let tdoc: serde_json::Value = serde_json::from_slice(&test_loose.stdout).unwrap();
+    assert_eq!(tdoc["ok"], false);
+
+    // Non-.gemini agy auth_home rejected by `provider add`.
+    let out = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "provider",
+            "add",
+            "bad-agy",
+            "--kind",
+            "cli",
+            "--preset",
+            "agy",
+            "--binary",
+            real_bin.to_str().unwrap(),
+            "--auth-home",
+            tmp.path().join("logins/not-gemini").to_str().unwrap(),
+            "--model",
+            "agy-pro",
+            "--allow-unverified-tool-isolation",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_ne!(out.status.code(), Some(0));
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_cuj38_presets_atomic_approval_scopes_and_reviewer_goldfish() {
+    let tmp = Builder::new().prefix("ae38").tempdir_in("/tmp").unwrap();
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let ws_s = ws.to_str().unwrap();
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // (a) chat preset
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json", "agent", "spawn", "--name", "c", "--preset", "chat",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let ResponsePayload::AgentSpawned { agent, .. } = serde_json::from_slice(&out.stdout).unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert_eq!(agent.token_budget_total, 100_000);
+
+    // (b) reader preset
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "r",
+            "--preset",
+            "reader",
+            "--workspace",
+            ws_s,
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let ResponsePayload::AgentSpawned {
+        agent: reader,
+        capabilities,
+    } = serde_json::from_slice(&out.stdout).unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert_eq!(capabilities.len(), 3);
+
+    // (c) coder preset sets require_approval=true atomically on FsWrite/Exec.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "cd",
+            "--preset",
+            "coder",
+            "--workspace",
+            ws_s,
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let ResponsePayload::AgentSpawned {
+        agent: coder,
+        capabilities: coder_caps,
+    } = serde_json::from_slice(&out.stdout).unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert_eq!(coder.token_budget_total, 200_000);
+    assert!(coder_caps
+        .iter()
+        .any(|c| matches!(c.scope, CapabilityScope::FsWrite { .. }) && c.require_approval));
+    assert!(coder_caps
+        .iter()
+        .any(|c| matches!(c.scope, CapabilityScope::Exec { .. }) && c.require_approval));
+
+    // (d) coder --no-approval clears approval gates.
+    let out = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "cd-na",
+            "--preset",
+            "coder",
+            "--workspace",
+            ws_s,
+            "--no-approval",
+        ],
+    )
+    .await;
+    assert_eq!(out.status.code(), Some(0));
+    let ResponsePayload::AgentSpawned {
+        capabilities: na_caps,
+        ..
+    } = serde_json::from_slice(&out.stdout).unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert!(na_caps.iter().all(|c| !c.require_approval));
+
+    // (e) coder targeting state_dir fails atomically leaving ZERO new rows in ListAgents.
+    let before = run_aether(&socket_path, &["--json", "agent", "list"]).await;
+    let ResponsePayload::AgentList(before_list) = serde_json::from_slice(&before.stdout).unwrap()
+    else {
+        panic!("expected AgentList");
+    };
+    let bad = run_aether(
+        &socket_path,
+        &[
+            "agent",
+            "spawn",
+            "--name",
+            "ghost-check",
+            "--preset",
+            "coder",
+            "--workspace",
+            state_dir.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(bad.status.code(), Some(3));
+    let after = run_aether(&socket_path, &["--json", "agent", "list"]).await;
+    let ResponsePayload::AgentList(after_list) = serde_json::from_slice(&after.stdout).unwrap()
+    else {
+        panic!("expected AgentList");
+    };
+    assert_eq!(before_list.len(), after_list.len());
+
+    // Also verify coder targeting a write-protected config dir fails atomically with 0 ghost rows.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg_dir = tmp.path().join("cfgdir");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_file = cfg_dir.join("config.json");
+        fs::write(&cfg_file, "{}\n").unwrap();
+        fs::set_permissions(&cfg_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let st2 = tmp.path().join("st2");
+        let sock2 = st2.join("aetherd.sock");
+        let h2 = start_daemon(DaemonConfig {
+            state_dir: st2,
+            socket_path: sock2.clone(),
+            provider: ProviderConfig::Deterministic,
+            config_path: Some(cfg_file),
+            ..DaemonConfig::default()
+        })
+        .await
+        .unwrap();
+        let bad_cfg = run_aether(
+            &sock2,
+            &[
+                "agent",
+                "spawn",
+                "--name",
+                "ghost-cfg",
+                "--preset",
+                "coder",
+                "--workspace",
+                cfg_dir.to_str().unwrap(),
+            ],
+        )
+        .await;
+        assert_eq!(bad_cfg.status.code(), Some(3));
+        let list2 = run_aether(&sock2, &["--json", "agent", "list"]).await;
+        let ResponsePayload::AgentList(l2) = serde_json::from_slice(&list2.stdout).unwrap() else {
+            panic!("expected AgentList");
+        };
+        assert!(l2.is_empty());
+        h2.shutdown();
+        h2.wait().await.unwrap();
+    }
+
+    // (f) researcher requires --net-host, defaults 30 rpm.
+    let miss_net = run_aether(
+        &socket_path,
+        &["agent", "spawn", "--name", "res0", "--preset", "researcher"],
+    )
+    .await;
+    assert_ne!(miss_net.status.code(), Some(0));
+    let ok_net = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "res1",
+            "--preset",
+            "researcher",
+            "--net-host",
+            "api.example.com",
+        ],
+    )
+    .await;
+    assert_eq!(ok_net.status.code(), Some(0));
+    let ResponsePayload::AgentSpawned {
+        capabilities: res_caps,
+        ..
+    } = serde_json::from_slice(&ok_net.stdout).unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert!(res_caps.iter().all(|c| c.max_calls_per_minute == Some(30)));
+
+    // (g) reviewer without --parent fails; (h) with --parent <reader> spawns Goldfish.
+    let miss_parent = run_aether(
+        &socket_path,
+        &[
+            "agent",
+            "spawn",
+            "--name",
+            "rev0",
+            "--preset",
+            "reviewer",
+            "--workspace",
+            ws_s,
+        ],
+    )
+    .await;
+    assert_ne!(miss_parent.status.code(), Some(0));
+    let ok_rev = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "rev1",
+            "--preset",
+            "reviewer",
+            "--parent",
+            &reader.agent_id.0.to_string(),
+            "--workspace",
+            ws_s,
+        ],
+    )
+    .await;
+    assert_eq!(
+        ok_rev.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_rev.stderr)
+    );
+    let ResponsePayload::AgentSpawned { agent: rev, .. } =
+        serde_json::from_slice(&ok_rev.stdout).unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    assert_eq!(rev.role, AgentRole::Goldfish);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_cuj39_friendly_resolution_and_status_dashboard() {
+    let tmp = Builder::new().prefix("ae39").tempdir_in("/tmp").unwrap();
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let missing_sock = tmp.path().join("nope.sock");
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir,
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let spawn = |name: &'static str| {
+        let sock = socket_path.clone();
+        async move {
+            let out = run_aether(
+                &sock,
+                &[
+                    "--json",
+                    "agent",
+                    "spawn",
+                    "--name",
+                    name,
+                    "--role",
+                    "elephant",
+                    "--infer-max-tokens",
+                    "64",
+                ],
+            )
+            .await;
+            let ResponsePayload::AgentSpawned { agent, .. } =
+                serde_json::from_slice(&out.stdout).unwrap()
+            else {
+                panic!("expected AgentSpawned");
+            };
+            agent.agent_id.0.to_string()
+        }
+    };
+
+    let alpha_id = spawn("alpha").await;
+    let _dup1 = spawn("dup").await;
+    let _dup2 = spawn("dup").await;
+    let reused_old = spawn("reused").await;
+    let _ = run_aether(&socket_path, &["agent", "kill", &reused_old]).await;
+    let _reused_new = spawn("reused").await;
+
+    // Exact name and unique >=4-char hex prefix succeed.
+    assert_eq!(
+        run_aether(&socket_path, &["agent", "inspect", "alpha"])
+            .await
+            .status
+            .code(),
+        Some(0)
+    );
+    let prefix = &alpha_id[..4];
+    assert_eq!(
+        run_aether(&socket_path, &["agent", "inspect", prefix])
+            .await
+            .status
+            .code(),
+        Some(0)
+    );
+    // Ambiguous dup fails closed.
+    assert_eq!(
+        run_aether(&socket_path, &["agent", "inspect", "dup"])
+            .await
+            .status
+            .code(),
+        Some(1)
+    );
+    // active_preferred resolves reused -> live; read-only inspect fails closed with prune hint.
+    assert_eq!(
+        run_aether(&socket_path, &["ask", "reused", "hi"])
+            .await
+            .status
+            .code(),
+        Some(0)
+    );
+    let inspect_reused = run_aether(&socket_path, &["agent", "inspect", "reused"]).await;
+    assert_eq!(inspect_reused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&inspect_reused.stderr).contains("agent prune"));
+
+    // Checkpoint label rewind.
+    assert_eq!(
+        run_aether(
+            &socket_path,
+            &["agent", "checkpoint", "alpha", "--label", "before-edit"]
+        )
+        .await
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_aether(&socket_path, &["agent", "rewind", "alpha", "before-edit"])
+            .await
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 4-char approval prefix resolution (CUJ 39f).
+    let ws39 = tmp.path().join("ws39");
+    fs::create_dir_all(&ws39).unwrap();
+    let app_spawn = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "ap-holder",
+            "--role",
+            "elephant",
+            "--infer-max-tokens",
+            "64",
+        ],
+    )
+    .await;
+    let ResponsePayload::AgentSpawned {
+        agent: ap_agent, ..
+    } = serde_json::from_slice(&app_spawn.stdout).unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    let _ = run_aether(
+        &socket_path,
+        &[
+            "cap",
+            "grant",
+            "ap-holder",
+            "--fs-write",
+            ws39.to_str().unwrap(),
+            "--require-approval",
+        ],
+    )
+    .await;
+    let ask_sock = socket_path.clone();
+    let ask_task = tokio::spawn(async move {
+        run_aether(
+            &ask_sock,
+            &[
+                "ask",
+                "ap-holder",
+                r#"[[tool:fs_write:{"rel_path":"ok.txt","content_utf8":"hi"}]]"#,
+            ],
+        )
+        .await
+    });
+    let mut ap_prefix = None;
+    for _ in 0..40 {
+        let list_out = run_aether(
+            &socket_path,
+            &[
+                "--json",
+                "approval",
+                "list",
+                "--agent",
+                &ap_agent.agent_id.0.to_string(),
+                "--status",
+                "pending",
+            ],
+        )
+        .await;
+        if let Ok(ResponsePayload::ApprovalList(list)) = serde_json::from_slice(&list_out.stdout) {
+            if let Some(first) = list.first() {
+                ap_prefix = Some(first.approval_id.0.to_string()[..4].to_string());
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ap_prefix = ap_prefix.expect("pending approval should appear");
+    let appr_out = run_aether(&socket_path, &["approval", "approve", &ap_prefix]).await;
+    assert_eq!(
+        appr_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&appr_out.stderr)
+    );
+    let _ = ask_task.await.unwrap();
+    assert!(ws39.join("ok.txt").exists());
+
+    // `aether status` human and --json.
+    let st_h = run_aether(&socket_path, &["status"]).await;
+    assert_eq!(st_h.status.code(), Some(0));
+    let hs = String::from_utf8_lossy(&st_h.stdout);
+    assert!(hs.contains("DAEMON") && hs.contains("PROVIDERS") && hs.contains("AGENTS"));
+
+    let st_j = run_aether(&socket_path, &["--json", "status"]).await;
+    assert_eq!(st_j.status.code(), Some(0));
+    let doc: serde_json::Value = serde_json::from_slice(&st_j.stdout).unwrap();
+    assert_eq!(doc["daemon_running"], true);
+    assert!(doc["agents"].is_array());
+
+    // Stopped socket exits 4 with start hint.
+    let stopped_h = run_aether(&missing_sock, &["status"]).await;
+    assert_eq!(stopped_h.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&stopped_h.stdout).contains("aether daemon start"));
+    let stopped_j = run_aether(&missing_sock, &["--json", "status"]).await;
+    assert_eq!(stopped_j.status.code(), Some(4));
+    let sdoc: serde_json::Value = serde_json::from_slice(&stopped_j.stdout).unwrap();
+    assert_eq!(sdoc["daemon_running"], false);
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_cuj40_human_error_hints_and_json_exit_code_preservation() {
+    let tmp = Builder::new().prefix("ae40").tempdir_in("/tmp").unwrap();
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let missing_sock = tmp.path().join("missing.sock");
+
+    // Connect error (exit 4)
+    let c_h = run_aether(&missing_sock, &["ping"]).await;
+    assert_eq!(c_h.status.code(), Some(4));
+    assert!(String::from_utf8_lossy(&c_h.stderr).contains("Hint:"));
+    let c_j = run_aether(&missing_sock, &["--json", "ping"]).await;
+    assert_eq!(c_j.status.code(), Some(4));
+    let obj: serde_json::Value = serde_json::from_slice(&c_j.stderr).unwrap();
+    assert_eq!(obj.as_object().unwrap().len(), 2);
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // NotFound (exit 1)
+    let nf_h = run_aether(&socket_path, &["agent", "inspect", "does-not-exist"]).await;
+    assert_eq!(nf_h.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&nf_h.stderr).contains("Hint:"));
+    let nf_j = run_aether(
+        &socket_path,
+        &["--json", "agent", "inspect", "does-not-exist"],
+    )
+    .await;
+    assert_eq!(nf_j.status.code(), Some(1));
+    let obj: serde_json::Value = serde_json::from_slice(&nf_j.stderr).unwrap();
+    assert_eq!(obj.as_object().unwrap().len(), 2);
+    assert_eq!(obj["code"], "NotFound");
+
+    // SandboxDenied (exit 3)
+    let sd_h = run_aether(
+        &socket_path,
+        &[
+            "agent",
+            "spawn",
+            "--name",
+            "sden",
+            "--role",
+            "elephant",
+            "--fs-write",
+            state_dir.to_str().unwrap(),
+        ],
+    )
+    .await;
+    assert_eq!(sd_h.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&sd_h.stderr).contains("Hint:"));
+
+    // CapabilityDenied (exit 3)
+    let ws40 = tmp.path().join("ws40");
+    fs::create_dir_all(&ws40).unwrap();
+    let sp40 = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "agent",
+            "spawn",
+            "--name",
+            "cap40",
+            "--role",
+            "elephant",
+            "--token-budget",
+            "20",
+            "--infer-max-tokens",
+            "64",
+        ],
+    )
+    .await;
+    assert_eq!(sp40.status.code(), Some(0));
+    let ResponsePayload::AgentSpawned {
+        capabilities: caps40,
+        ..
+    } = serde_json::from_slice(&sp40.stdout).unwrap()
+    else {
+        panic!("expected AgentSpawned");
+    };
+    let cap_id40 = caps40[0].cap_id.0.to_string();
+    let cd_h = run_aether(
+        &socket_path,
+        &["fs", "read", "cap40", "--cap", &cap_id40, "a.txt"],
+    )
+    .await;
+    assert_eq!(cd_h.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&cd_h.stderr).contains("Hint:"));
+
+    // RateLimited (exit 1)
+    let rpm_cap = run_aether(
+        &socket_path,
+        &[
+            "--json",
+            "cap",
+            "grant",
+            "cap40",
+            "--fs-read",
+            ws40.to_str().unwrap(),
+            "--max-calls-per-minute",
+            "1",
+        ],
+    )
+    .await;
+    let ResponsePayload::CapGranted(rc) = serde_json::from_slice(&rpm_cap.stdout).unwrap() else {
+        panic!("expected CapGranted");
+    };
+    fs::write(ws40.join("r.txt"), "ok").unwrap();
+    assert_eq!(
+        run_aether(
+            &socket_path,
+            &[
+                "fs",
+                "read",
+                "cap40",
+                "--cap",
+                &rc.cap_id.0.to_string(),
+                "r.txt"
+            ]
+        )
+        .await
+        .status
+        .code(),
+        Some(0)
+    );
+    let rl_h = run_aether(
+        &socket_path,
+        &[
+            "fs",
+            "read",
+            "cap40",
+            "--cap",
+            &rc.cap_id.0.to_string(),
+            "r.txt",
+        ],
+    )
+    .await;
+    assert_eq!(rl_h.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rl_h.stderr).contains("Hint:"));
+
+    // CapabilityRevoked (exit 3)
+    assert_eq!(
+        run_aether(&socket_path, &["cap", "revoke", &rc.cap_id.0.to_string()])
+            .await
+            .status
+            .code(),
+        Some(0)
+    );
+    let cr_h = run_aether(
+        &socket_path,
+        &[
+            "fs",
+            "read",
+            "cap40",
+            "--cap",
+            &rc.cap_id.0.to_string(),
+            "r.txt",
+        ],
+    )
+    .await;
+    assert_eq!(cr_h.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&cr_h.stderr).contains("Hint:"));
+
+    // BudgetPreempted (exit 1)
+    let _ = run_aether(&socket_path, &["ask", "cap40", "[[tokens:100]]"]).await;
+    let bp_h = run_aether(&socket_path, &["ask", "cap40", "more"]).await;
+    assert_eq!(bp_h.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bp_h.stderr).contains("Hint:"));
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_cuj41_plain_eof_during_approval_does_not_spin() {
+    use std::io::Write;
+
+    let tmp = Builder::new().prefix("ae41eof").tempdir_in("/tmp").unwrap();
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir,
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        approval_timeout_ms: 400,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    let sock_clone = socket_path.clone();
+    let ws_clone = ws.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aether"))
+            .args([
+                "--socket",
+                sock_clone.to_str().unwrap(),
+                "chat",
+                "--plain",
+                "--preset",
+                "coder",
+                "--workspace",
+                ws_clone.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Close stdin immediately after submitting a prompt requiring HITL approval.
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            r#"[[tool:fs_write:{{"rel_path":"eof.txt","content_utf8":"no"}}]]"#
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        drop(stdin);
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(0), "stdout:\n{stdout_s}");
+    assert!(stdout_s.contains("[APPROVAL REQUIRED]"), "{stdout_s}");
+    assert!(!ws.join("eof.txt").exists());
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_cuj41_chat_plain_scrubbed_tool_events_hitl_and_slash_commands() {
+    use std::io::Write;
+
+    let tmp = Builder::new().prefix("ae41").tempdir_in("/tmp").unwrap();
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir,
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // Register secret value that must never appear in chat/event output.
+    let secret = "tok_secret_value_12345678";
+    let mut sc = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args([
+            "--socket",
+            socket_path.to_str().unwrap(),
+            "secret",
+            "set",
+            "tok",
+            "--stdin",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    sc.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(secret.as_bytes())
+        .unwrap();
+    assert!(sc.wait().unwrap().success());
+
+    let script = format!(
+        "write first [[tool:fs_write:{{\"rel_path\":\"{secret}.txt\",\"content_utf8\":\"body {secret}\"}}]]\n\
+         i\n\
+         a\n\
+         write second [[tool:fs_write:{{\"rel_path\":\"blocked.txt\",\"content_utf8\":\"no\"}}]]\n\
+         d\n\
+         /status\n\
+         /caps\n\
+         /checkpoint snap1\n\
+         /checkpoints\n\
+         /rewind snap1\n\
+         /topup 5000\n\
+         /history\n\
+         /audit 5\n\
+         /approvals\n\
+         /providers\n\
+         /quit\n"
+    );
+
+    let sock_clone = socket_path.clone();
+    let ws_clone = ws.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_aether"))
+            .args([
+                "--socket",
+                sock_clone.to_str().unwrap(),
+                "chat",
+                "--plain",
+                "--preset",
+                "coder",
+                "--workspace",
+                ws_clone.to_str().unwrap(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        drop(child.stdin.take());
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    let stderr_s = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout_s}\nstderr:\n{stderr_s}"
+    );
+    assert!(stdout_s.contains("-> tool fs_write:"), "{stdout_s}");
+    assert!(stdout_s.contains("[APPROVAL REQUIRED]"), "{stdout_s}");
+    assert!(stdout_s.contains("args_sha256:"), "{stdout_s}");
+    assert!(stdout_s.contains("<- tool fs_write: ok"), "{stdout_s}");
+    assert!(stdout_s.contains("[REDACTED_SECRET]"), "{stdout_s}");
+    assert!(
+        !stdout_s.contains(secret),
+        "secret leaked in stdout:\n{stdout_s}"
+    );
+    assert!(
+        !stderr_s.contains(secret),
+        "secret leaked in stderr:\n{stderr_s}"
+    );
+    // First file written (approved), second NOT written (denied).
+    assert!(ws.join(format!("{secret}.txt")).exists());
+    assert!(!ws.join("blocked.txt").exists());
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v6_cuj42_chat_sigint_turn_only_cancellation_and_protocol_v7() {
+    use std::io::Write;
+    use tokio::io::AsyncWriteExt;
+
+    let tmp = Builder::new().prefix("ae42").tempdir_in("/tmp").unwrap();
+    let state_dir = tmp.path().join("st");
+    let socket_path = state_dir.join("aetherd.sock");
+
+    let handle = start_daemon(DaemonConfig {
+        state_dir,
+        socket_path: socket_path.clone(),
+        provider: ProviderConfig::Deterministic,
+        ..DaemonConfig::default()
+    })
+    .await
+    .unwrap();
+
+    // (a) Ctrl+C cancels only the in-flight turn; chat stays alive for second prompt.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aether"))
+        .args(["--socket", socket_path.to_str().unwrap(), "chat", "--plain"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let child_pid = child.id();
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(stdin, "slow [[sleep_ms:5000]]").unwrap();
+    stdin.flush().unwrap();
+
+    // Wait briefly until daemon enters inferring state, then send SIGINT.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let kill_st = Command::new("/usr/bin/kill")
+        .args(["-INT", &child_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_st.success());
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    writeln!(stdin, "second prompt").unwrap();
+    writeln!(stdin, "/quit").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap())
+        .await
+        .unwrap();
+    let stdout_s = String::from_utf8_lossy(&out.stdout);
+    let stderr_s = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout:\n{stdout_s}\nstderr:\n{stderr_s}"
+    );
+    assert!(stdout_s.contains("Turn cancelled."), "{stdout_s}");
+    assert!(stdout_s.contains("second prompt"), "{stdout_s}");
+
+    // (b) Raw framed protocol version checks: 0 and 8 fail; 1..=7 succeed with v7 response.
+    for ver in [0u16, 1, 6, 7, 8] {
+        let mut stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+        let req = serde_json::json!({
+            "protocol_version": ver,
+            "request_id": uuid::Uuid::new_v4(),
+            "syscall": "Ping",
+        });
+        let bytes = serde_json::to_vec(&req).unwrap();
+        stream
+            .write_all(&(bytes.len() as u32).to_be_bytes())
+            .await
+            .unwrap();
+        stream.write_all(&bytes).await.unwrap();
+        let resp: aether_proto::ResponseEnvelope = aether_proto::read_frame(&mut stream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.protocol_version, 7);
+        if matches!(ver, 0 | 8) {
+            assert!(matches!(
+                resp.result,
+                aether_proto::SyscallResponse::Err(ProtocolError {
+                    code: ErrorCode::UnsupportedProtocolVersion,
+                    ..
+                })
+            ));
+        } else {
+            assert!(matches!(resp.result, aether_proto::SyscallResponse::Ok(_)));
+        }
+    }
+
+    // Legacy v6 SpawnAgent JSON omitting approval_scopes succeeds.
+    let mut stream = tokio::net::UnixStream::connect(&socket_path).await.unwrap();
+    let req = serde_json::json!({
+        "protocol_version": 6,
+        "request_id": uuid::Uuid::new_v4(),
+        "syscall": {
+            "SpawnAgent": {
+                "name": "legacy-v6-e2e",
+                "role": "Elephant",
+                "parent_id": null,
+                "system_prompt": "",
+                "token_budget": 1024,
+                "max_context_tokens": null,
+                "priority": null,
+                "initial_scopes": [],
+                "path_bounds": null,
+                "ttl_secs": null
+            }
+        }
+    });
+    let bytes = serde_json::to_vec(&req).unwrap();
+    stream
+        .write_all(&(bytes.len() as u32).to_be_bytes())
+        .await
+        .unwrap();
+    stream.write_all(&bytes).await.unwrap();
+    let resp: aether_proto::ResponseEnvelope = aether_proto::read_frame(&mut stream)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.protocol_version, 7);
+    assert!(matches!(resp.result, aether_proto::SyscallResponse::Ok(_)));
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}

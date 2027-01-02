@@ -1,162 +1,18 @@
 use std::collections::BTreeMap;
-use std::ffi::CString;
 use std::fmt;
-use std::fs::File;
-use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use aether_kernel::infer::CassetteMode;
-use aether_proto::Effort;
-use serde::Deserialize;
+pub use aether_proto::config::{
+    validate_api_key_env_name, CliPreset, CliProfileConfig, FileConfig, LogFormat,
+    ProviderProfileConfig, ResourceLimitsFile, MAX_CONFIG_FILE_BYTES, MAX_ENV_FILE_BYTES,
+};
+use aether_sandbox::{read_owned_private_file, SandboxError};
 use tracing::{Event, Subscriber};
 use tracing_subscriber::fmt::format::{FormatEvent, FormatFields, Writer};
 use tracing_subscriber::fmt::FmtContext;
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::EnvFilter;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum LogFormat {
-    #[default]
-    Pretty,
-    Json,
-}
-
-impl std::str::FromStr for LogFormat {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "pretty" => Ok(Self::Pretty),
-            "json" => Ok(Self::Json),
-            other => Err(format!(
-                "invalid log format '{other}' (expected 'pretty' or 'json')"
-            )),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ResourceLimitsFile {
-    pub max_pids: Option<u32>,
-    pub memory_max_bytes: Option<u64>,
-    pub cpu_quota_percent: Option<u32>,
-}
-
-/// One named provider profile inside `FileConfig.providers` (AetherOS v5.0).
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProviderProfileConfig {
-    pub kind: String, // "deterministic" | "openai" | "cassette" | "cli"
-    pub base_url: Option<String>,
-    pub api_key_env: Option<String>,
-    pub default_model: String,
-    pub default_effort: Option<Effort>,
-    #[serde(default)]
-    pub models: Vec<String>,
-    #[serde(default)]
-    pub model_aliases: BTreeMap<String, String>,
-    pub cassette_dir: Option<PathBuf>,
-    pub cassette_mode: Option<String>, // "record" | "replay"
-    pub fallback_provider: Option<String>,
-    pub fallback_model: Option<String>,
-    pub cli: Option<CliProfileConfig>,
-}
-
-/// Configuration for a subscription-backed `kind: "cli"` provider profile.
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CliProfileConfig {
-    pub preset: String, // "claude" | "codex" | "agy" | "custom"
-    pub binary: PathBuf,
-    pub auth_home: Option<PathBuf>, // required for claude|codex|agy
-    #[serde(default)]
-    pub args: Vec<String>, // allowed for custom only
-    /// Must be `true` for `codex`, `agy` and `custom`. Only `codex` has that as its default.
-    pub allow_unverified_tool_isolation: Option<bool>,
-    pub timeout_ms: Option<u64>,
-    pub lock_timeout_ms: Option<u64>,
-    pub max_output_bytes: Option<usize>,
-    pub memory_max_bytes: Option<u64>,
-    pub tasks_max: Option<u32>,
-}
-
-impl fmt::Debug for CliProfileConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CliProfileConfig")
-            .field("preset", &self.preset)
-            .field("binary", &self.binary)
-            .field("auth_home", &self.auth_home.as_ref().map(|_| "[REDACTED]"))
-            .field(
-                "args",
-                &if self.args.is_empty() {
-                    "[]"
-                } else {
-                    "[REDACTED]"
-                },
-            )
-            .field(
-                "allow_unverified_tool_isolation",
-                &self.allow_unverified_tool_isolation,
-            )
-            .field("timeout_ms", &self.timeout_ms)
-            .field("lock_timeout_ms", &self.lock_timeout_ms)
-            .field("max_output_bytes", &self.max_output_bytes)
-            .field("memory_max_bytes", &self.memory_max_bytes)
-            .field("tasks_max", &self.tasks_max)
-            .finish()
-    }
-}
-
-/// JSON configuration file loaded via `--config` / `AETHER_CONFIG`.
-/// Intentionally omits `llm_api_key` and `allow_loopback_net_for_tests`.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileConfig {
-    pub state_dir: Option<PathBuf>,
-    pub socket_path: Option<PathBuf>,
-    pub provider: Option<String>,
-    pub cassette_dir: Option<PathBuf>,
-    pub cassette_mode: Option<String>,
-    pub max_concurrent_turns: Option<usize>,
-    pub bwrap_bin: Option<PathBuf>,
-    pub systemd_run_bin: Option<PathBuf>,
-    pub seccomp_mode: Option<String>,
-    pub cgroup_mode: Option<String>,
-    pub resource_limits: Option<ResourceLimitsFile>,
-    pub audit_hmac_key_path: Option<PathBuf>,
-    pub log_format: Option<LogFormat>,
-    pub llm_base_url: Option<String>,
-    pub llm_model: Option<String>,
-    pub llm_effort: Option<Effort>,
-    pub default_provider: Option<String>,
-    pub providers: Option<BTreeMap<String, ProviderProfileConfig>>,
-}
-
-/// Validates an environment variable name referenced by `api_key_env` against
-/// `[A-Z_][A-Z0-9_]{0,63}`.
-pub fn validate_api_key_env_name(name: &str) -> Result<(), String> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 64 {
-        return Err(format!(
-            "api_key_env '{name}' must be 1..=64 bytes matching [A-Z_][A-Z0-9_]{{0,63}}"
-        ));
-    }
-    let first_ok = bytes[0].is_ascii_uppercase() || bytes[0] == b'_';
-    let rest_ok = bytes[1..]
-        .iter()
-        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_');
-    if !first_ok || !rest_ok {
-        return Err(format!(
-            "api_key_env '{name}' must match [A-Z_][A-Z0-9_]{{0,63}}"
-        ));
-    }
-    Ok(())
-}
 
 fn resolve_api_key_env<F>(
     profile_name: &str,
@@ -208,6 +64,7 @@ where
         .as_ref()
         .filter(|m| !m.is_empty())
         .ok_or_else(|| "file config has no providers configured".to_string())?;
+    aether_proto::config::validate_file_config_structure(file_cfg)?;
 
     let default_provider = match file_cfg.default_provider.as_deref() {
         Some(d) if !d.trim().is_empty() => d.to_string(),
@@ -382,9 +239,8 @@ pub enum ConfigError {
     Json(#[from] serde_json::Error),
 }
 
-pub const MAX_CONFIG_FILE_BYTES: usize = 256 * 1024;
-
-/// Opens a regular secret/config file with `O_RDONLY | O_NOFOLLOW | O_CLOEXEC`,
+/// Opens a regular secret/config file strictly via parent `open_confined_dir` + leaf
+/// `openat2` (`O_RDONLY | O_CLOEXEC | O_NONBLOCK`, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`),
 /// unconditionally verifies via `fstat` that it is a regular file owned by `euid`
 /// with exact mode `0o600` (even when running as root), and reads up to `max_bytes`.
 pub fn read_private_file_0600(
@@ -392,67 +248,12 @@ pub fn read_private_file_0600(
     max_bytes: usize,
     label: &str,
 ) -> Result<Vec<u8>, ConfigError> {
-    let c_path = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| ConfigError::InvalidPath(format!("{label} path contains NUL byte")))?;
-
-    let raw_fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if raw_fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return Err(ConfigError::Security(format!(
-                "{label} {} must not be a symlink",
-                path.display()
-            )));
+    read_owned_private_file(path, max_bytes, true).map_err(|err| match err {
+        SandboxError::NotFound(msg) => {
+            ConfigError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, msg))
         }
-        return Err(ConfigError::Io(err));
-    }
-
-    let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-    let file = File::from(owned);
-    let meta = file.metadata()?;
-
-    if !meta.is_file() {
-        return Err(ConfigError::Security(format!(
-            "{label} {} must be a regular file",
-            path.display()
-        )));
-    }
-    let euid = unsafe { libc::geteuid() };
-    if meta.uid() != euid {
-        return Err(ConfigError::Security(format!(
-            "{label} {} must be owned by uid {euid} (found {})",
-            path.display(),
-            meta.uid()
-        )));
-    }
-    let mode = meta.mode() & 0o777;
-    if mode != 0o600 {
-        return Err(ConfigError::Security(format!(
-            "{label} {} must have exact mode 0o600 (found 0o{mode:o})",
-            path.display()
-        )));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(ConfigError::Security(format!(
-            "{label} {} exceeds max size {max_bytes} bytes",
-            path.display()
-        )));
-    }
-
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes as u64) as usize);
-    file.take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(ConfigError::Security(format!(
-            "{label} {} exceeds max size {max_bytes} bytes",
-            path.display()
-        )));
-    }
-    Ok(buf)
+        other => ConfigError::Security(format!("{label}: {other}")),
+    })
 }
 
 /// Loads and validates a `0o600` JSON config file (`#[serde(deny_unknown_fields)]`).

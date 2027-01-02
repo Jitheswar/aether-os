@@ -921,22 +921,12 @@ pub(crate) async fn handle_ask_inner(
                         budget_remaining,
                     });
                 }
-                {
-                    let now_ts = read_now_ms(ctx, actor_uid);
-                    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
-                        k.record_event(
-                            "ToolStarted",
-                            Some(agent_id),
-                            json!({ "tool": tc.name, "call_id": tc.call_id }),
-                            now_ts,
-                        );
-                    }
-                }
                 let tool_output = run_ask_tool(
                     ctx,
                     actor_uid,
                     agent_id,
                     &tc.name,
+                    &tc.call_id,
                     &tc.arguments,
                     combined_cancel.0.clone(),
                     &mut turn_permit,
@@ -945,16 +935,6 @@ pub(crate) async fn handle_ask_inner(
                 )
                 .await;
                 let tnow = read_now_ms(ctx, actor_uid);
-                {
-                    if let Ok(mut k) = lock_kernel(&ctx.kernel) {
-                        k.record_event(
-                            "ToolCompleted",
-                            Some(agent_id),
-                            json!({ "tool": tc.name, "call_id": tc.call_id, "bytes": tool_output.len() }),
-                            tnow,
-                        );
-                    }
-                }
                 // N5/M4: If agent turn token was cancelled while tool ran (e.g. PauseAgent during bwrap),
                 // append deterministic cancelled Tool replies only for still-missing call_ids so
                 // PauseAgent + Ask never duplicate a Tool reply for the same (tool_group_id, call_id).

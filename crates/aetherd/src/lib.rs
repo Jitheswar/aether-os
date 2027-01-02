@@ -127,6 +127,8 @@ pub struct DaemonConfig {
     /// The CLI profiles in that file. Agents are kept away from their login directories and
     /// programs even when `--provider` overrides the profiles.
     pub file_cli_profiles: BTreeMap<String, config::CliProfileConfig>,
+    /// Active `--env-file` and sibling `env` paths protected from all agent access.
+    pub protected_env_paths: Vec<PathBuf>,
     pub approval_timeout_ms: u64,
     pub min_trigger_interval_ms: u64,
     pub min_trigger_cooldown_ms: u64,
@@ -154,6 +156,7 @@ impl Default for DaemonConfig {
             audit_hmac_key_path: None,
             config_path: None,
             file_cli_profiles: BTreeMap::new(),
+            protected_env_paths: Vec::new(),
             approval_timeout_ms: 60_000,
             min_trigger_interval_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_INTERVAL_MS,
             min_trigger_cooldown_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_COOLDOWN_MS,

@@ -2634,6 +2634,23 @@ impl StateStore {
         Ok(val.map(SecretString::new))
     }
 
+    /// Loads all stored secret values wrapped in `SecretString` for summary scrubbing.
+    pub fn load_all_secret_values(&self) -> Result<Vec<SecretString>, KernelError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn.prepare("SELECT value FROM secrets").map_err(db_err)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let val = row.map_err(db_err)?;
+            if !val.is_empty() {
+                out.push(SecretString::new(val));
+            }
+        }
+        Ok(out)
+    }
+
     /// Deletes a secret by name, returning `true` if a row was removed.
     pub fn delete_secret(&self, name: &str, now_ms: i64) -> Result<bool, KernelError> {
         self.with_tx(now_ms, |conn| {
@@ -3126,6 +3143,7 @@ mod tests {
                         max_tokens_per_turn: 256,
                         allowed_models: Vec::new(),
                     }],
+                    approval_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
@@ -3275,6 +3293,7 @@ mod tests {
                     max_context_tokens: 1024,
                     priority: 100,
                     initial_scopes: vec![],
+                    approval_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
@@ -3364,6 +3383,7 @@ mod tests {
                     max_context_tokens: 1024,
                     priority: 100,
                     initial_scopes: vec![],
+                    approval_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
@@ -3414,6 +3434,7 @@ mod tests {
                         max_tokens_per_turn: 64,
                         allowed_models: Vec::new(),
                     }],
+                    approval_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -332,33 +332,15 @@ impl Drop for TurnGuard {
     }
 }
 
-/// N2: Validates directory ownership/mode strictly without following symlinks
-/// via `validate_dir_0700_owned` (`open_confined_dir` + `fstat`).
+/// Validates directory ownership/mode strictly without following symlinks
+/// via `aether_sandbox::ensure_private_dir_0700` (and verifies ownership against `euid`).
 pub(crate) fn ensure_dir_0700(path: &Path, euid: u32) -> Result<(), DaemonError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(DaemonError::PermissionError(format!(
-                    "directory path must not be a symlink: {}",
-                    path.display()
-                )));
-            }
-            if !meta.is_dir() {
-                return Err(DaemonError::PermissionError(format!(
-                    "path is not a directory: {}",
-                    path.display()
-                )));
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(path)?;
-        }
-        Err(e) => return Err(DaemonError::Io(e)),
-    }
-
+    aether_sandbox::ensure_private_dir_0700(path).map_err(|e| {
+        DaemonError::PermissionError(format!(
+            "directory {} failed ownership/mode validation: {e}",
+            path.display()
+        ))
+    })?;
     validate_dir_0700_owned(path, euid).map_err(|e| {
         DaemonError::PermissionError(format!(
             "directory {} failed ownership/mode validation: {e}",
@@ -455,28 +437,28 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
         .map_err(|e| DaemonError::InvalidConfig(e.to_string()))?;
     let (login_dirs, guarded_files) = guarded_paths(&config)?;
 
-    let socket_parent = config
-        .socket_path
+    let abs_state_dir = std::path::absolute(&config.state_dir)?;
+    let abs_socket_path = std::path::absolute(&config.socket_path)?;
+    let socket_parent = abs_socket_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .ok_or_else(|| {
             DaemonError::InvalidSocketPath("socket path must have a parent directory".into())
         })?
         .to_path_buf();
-    let socket_file_name = config
-        .socket_path
+    let socket_file_name = abs_socket_path
         .file_name()
         .ok_or_else(|| DaemonError::InvalidSocketPath("socket path must have a file name".into()))?
         .to_os_string();
 
     let euid = unsafe { libc::geteuid() };
-    ensure_dir_0700(&config.state_dir, euid)?;
-    if socket_parent != config.state_dir {
+    ensure_dir_0700(&abs_state_dir, euid)?;
+    if socket_parent != abs_state_dir {
         ensure_dir_0700(&socket_parent, euid)?;
     }
 
     // N2: Canonicalize socket parent BEFORE checking sun_path byte length <= 107.
-    let state_dir = fs::canonicalize(&config.state_dir)?;
+    let state_dir = fs::canonicalize(&abs_state_dir)?;
     let canon_sock_parent = fs::canonicalize(&socket_parent)?;
     let socket_path = canon_sock_parent.join(&socket_file_name);
     let sock_bytes = socket_path.as_os_str().as_bytes().len();
@@ -489,6 +471,34 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     let mut protected_paths = vec![state_dir.clone(), socket_path.clone()];
     if canon_sock_parent != state_dir {
         protected_paths.push(canon_sock_parent.clone());
+    }
+    let mut raw_env_paths = config.protected_env_paths.clone();
+    if let Some(cfg_path) = &config.config_path {
+        let abs_cfg = std::path::absolute(cfg_path).unwrap_or_else(|_| cfg_path.clone());
+        if let Some(parent) = abs_cfg.parent().filter(|p| !p.as_os_str().is_empty()) {
+            raw_env_paths.push(parent.join("env"));
+        }
+    }
+    let mut protected_env_paths_resolved = Vec::new();
+    for env_path in raw_env_paths {
+        let abs = std::path::absolute(&env_path).unwrap_or_else(|_| env_path.clone());
+        if !protected_paths.contains(&abs) {
+            protected_paths.push(abs.clone());
+        }
+        if !protected_env_paths_resolved.contains(&abs) {
+            protected_env_paths_resolved.push(abs.clone());
+        }
+        if let (Some(parent), Some(name)) = (abs.parent(), abs.file_name()) {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                let canon_env = canon_parent.join(name);
+                if !protected_paths.contains(&canon_env) {
+                    protected_paths.push(canon_env.clone());
+                }
+                if !protected_env_paths_resolved.contains(&canon_env) {
+                    protected_env_paths_resolved.push(canon_env);
+                }
+            }
+        }
     }
 
     // Acquire exclusive lock(s) BEFORE touching any existing socket file.
@@ -712,21 +722,28 @@ pub async fn start_daemon(config: DaemonConfig) -> Result<DaemonHandle, DaemonEr
     });
     kernel.protect_login_dirs(login_dirs.clone());
     kernel.write_protect(guarded_files);
-    if !login_dirs.is_empty() {
-        // The index can hold files that were read before a profile used the directory.
+    let mut paths_to_forget = login_dirs;
+    for env_path in protected_env_paths_resolved {
+        if !paths_to_forget.contains(&env_path) {
+            paths_to_forget.push(env_path);
+        }
+    }
+    if !paths_to_forget.is_empty() {
+        // The index can hold files that were read before a profile or env file was protected.
         let index = semfs.clone();
-        let forgotten = tokio::task::spawn_blocking(move || index.forget_files_in(&login_dirs))
-            .await
-            .map_err(|e| DaemonError::Join(e.to_string()))?;
+        let forgotten =
+            tokio::task::spawn_blocking(move || index.forget_files_in(&paths_to_forget))
+                .await
+                .map_err(|e| DaemonError::Join(e.to_string()))?;
         match forgotten {
             Ok(0) => {}
             Ok(files) => tracing::warn!(
                 files,
-                "removed files in the login directory of a CLI profile from the search index"
+                "removed files in protected CLI login directories or env files from the search index"
             ),
             Err(error) => tracing::error!(
                 %error,
-                "could not remove the login directories of CLI profiles from the search index"
+                "could not remove protected CLI login directories or env files from the search index"
             ),
         }
     }
@@ -1027,6 +1044,7 @@ mod tests {
                     max_context_tokens: 1024,
                     priority: 100,
                     initial_scopes: vec![],
+                    approval_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
@@ -1050,6 +1068,7 @@ mod tests {
                     max_context_tokens: 1024,
                     priority: 100,
                     initial_scopes: vec![],
+                    approval_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,
@@ -1073,6 +1092,7 @@ mod tests {
                     max_context_tokens: 1024,
                     priority: 100,
                     initial_scopes: vec![],
+                    approval_scopes: vec![],
                     path_bounds: None,
                     ttl_secs: Some(3600),
                     require_approval: false,

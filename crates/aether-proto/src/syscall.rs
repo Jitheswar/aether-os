@@ -127,6 +127,8 @@ pub enum SyscallRequest {
         max_context_tokens: Option<u32>,
         priority: Option<u8>,
         initial_scopes: Vec<CapabilityScope>,
+        #[serde(default)]
+        approval_scopes: Vec<CapabilityScope>,
         path_bounds: Option<Vec<PathBuf>>,
         ttl_secs: Option<u64>,
         #[serde(default)]
@@ -617,6 +619,9 @@ mod tests {
                 initial_scopes: vec![CapabilityScope::Infer {
                     max_tokens_per_turn: 256,
                     allowed_models: vec!["fast-1".into()],
+                }],
+                approval_scopes: vec![CapabilityScope::FsWrite {
+                    root: PathBuf::from("/tmp/ws"),
                 }],
                 path_bounds: Some(vec![PathBuf::from("/tmp/ws")]),
                 ttl_secs: Some(600),
@@ -1433,8 +1438,8 @@ mod tests {
         let err = bad_header.into_request_envelope().unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidRequest);
 
-        // Protocol versions 1..=6 are all accepted; 0 and 7 are rejected.
-        for v in 1u16..=6 {
+        // Protocol versions 1..=7 are all accepted; 0 and 8 are rejected.
+        for v in 1u16..=7 {
             let env_json = serde_json::json!({
                 "protocol_version": v,
                 "request_id": req_id,
@@ -1444,14 +1449,14 @@ mod tests {
             let env = header.into_request_envelope().unwrap();
             assert_eq!(env.protocol_version, v);
         }
-        let v7_json = serde_json::json!({
-            "protocol_version": 7,
+        let v8_json = serde_json::json!({
+            "protocol_version": 8,
             "request_id": req_id,
             "syscall": "Ping"
         });
-        let v7_header: RawRequestHeader = serde_json::from_value(v7_json).unwrap();
+        let v8_header: RawRequestHeader = serde_json::from_value(v8_json).unwrap();
         assert_eq!(
-            v7_header.into_request_envelope().unwrap_err().code,
+            v8_header.into_request_envelope().unwrap_err().code,
             ErrorCode::UnsupportedProtocolVersion
         );
 
@@ -1530,12 +1535,48 @@ mod tests {
         assert!(matches!(
             spawn_env.syscall,
             SyscallRequest::SpawnAgent {
+                approval_scopes,
                 require_approval: false,
                 model: None,
                 effort: None,
                 max_calls_per_minute: None,
                 ..
+            } if approval_scopes.is_empty()
+        ));
+
+        // Legacy v6 SpawnAgent omitting approval_scopes defaults cleanly to empty.
+        let legacy_v6_spawn = serde_json::json!({
+            "protocol_version": 6,
+            "request_id": req_id,
+            "syscall": {
+                "SpawnAgent": {
+                    "name": "legacy-v6",
+                    "role": "Elephant",
+                    "parent_id": null,
+                    "system_prompt": "sys",
+                    "token_budget": 100,
+                    "max_context_tokens": null,
+                    "priority": null,
+                    "initial_scopes": [],
+                    "path_bounds": null,
+                    "ttl_secs": null,
+                    "require_approval": false,
+                    "model": null,
+                    "effort": null,
+                    "max_calls_per_minute": null
+                }
             }
+        });
+        let v6_spawn_env = serde_json::from_value::<RawRequestHeader>(legacy_v6_spawn)
+            .unwrap()
+            .into_request_envelope()
+            .unwrap();
+        assert!(matches!(
+            v6_spawn_env.syscall,
+            SyscallRequest::SpawnAgent {
+                approval_scopes,
+                ..
+            } if approval_scopes.is_empty()
         ));
 
         // SecretSet Debug representation must redact the secret value.

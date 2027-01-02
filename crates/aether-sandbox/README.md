@@ -2,7 +2,7 @@
 
 ## Overview
 
-`aether-sandbox` (v5.0.0) implements fail-closed filesystem and subprocess confinement on Linux x86_64 with no workspace dependencies. File reads and writes go through Linux `openat2` (`SYS_openat2`) to block path traversal, symlink escapes, and FIFO hangs. Subprocesses run inside ephemeral `bubblewrap` (`bwrap`) namespaces with nested user namespaces disabled, a pure-Rust x86_64 cBPF seccomp filter, optional per-sandbox cgroup v2 resource limits via `systemd-run --user --scope`, an empty environment, bounded output, and cooperative cancellation.
+`aether-sandbox` (v6.0.0) implements fail-closed filesystem and subprocess confinement on Linux x86_64 with no workspace dependencies. File reads and writes go through Linux `openat2` (`SYS_openat2`) to block path traversal, symlink escapes, and FIFO hangs. Subprocesses run inside ephemeral `bubblewrap` (`bwrap`) namespaces with nested user namespaces disabled, a pure-Rust x86_64 cBPF seccomp filter, optional per-sandbox cgroup v2 resource limits via `systemd-run --user --scope`, an empty environment, bounded output, and cooperative cancellation. v6.0 adds safe daemon-lifecycle helpers (`src/daemon_ctl.rs`), TTY/termios wrappers (`src/tty.rs`), and private `0700`/`0600` file/log helpers in `src/openat2.rs` so `aether-cli` remains zero-`unsafe`.
 
 There are two runners, kept apart so that an agent's `Exec` can never get a network:
 
@@ -17,8 +17,10 @@ Both start and end their sandbox through `src/process.rs`, and return only when 
 
 | File | Responsibility |
 | :--- | :--- |
-| `src/lib.rs` | Declares `bwrap`, `cgroup`, `cli_bwrap`, `openat2`, `seccomp` and the private `process`; re-exports the probes, `CgroupMode`, `ResourceLimits`, `SeccompMode`, the `cli_bwrap` types, the CLI filter, `resolve_systemctl_bin`, and the `openat2` helpers that other crates use; exports `SandboxError`. |
-| `src/openat2.rs` | `OpenHow` syscall wrapper, `validate_rel_path`, `open_confined_dir`, `open_dir_path_nosymlink`, `read_confined_file`, atomic `write_confined_file`, `open_regular_file_nofollow`, `read_regular_file_nofollow`, `validate_dir_0700_owned`, and `AuthDirLock`. |
+| `src/lib.rs` | Declares `bwrap`, `cgroup`, `cli_bwrap`, `daemon_ctl`, `openat2`, `seccomp`, `tty` and the private `process`; re-exports all public helpers and `SandboxError`. |
+| `src/openat2.rs` | `OpenHow` syscall wrapper, `validate_rel_path`, `open_confined_dir`, `open_dir_path_nosymlink`, `read_confined_file`, atomic `write_confined_file`, `open_regular_file_nofollow`, `read_regular_file_nofollow`, `validate_dir_0700_owned`, `ensure_private_dir_0700`, `read_owned_private_file`, `write_private_file_0600_atomic`, `open_log_file_0600_append`, and `AuthDirLock`. |
+| `src/daemon_ctl.rs` | Detached daemon spawning (`setsid`), `LockProbeStatus`, `probe_lock_file` (parent `open_confined_dir` + `openat2` + `flock`), and `signal_verified_daemon` (`SYS_pidfd_open` -> `/proc` comm+UID check -> `SYS_pidfd_send_signal`). |
+| `src/tty.rs` | `is_tty_stdin`, `is_tty_stdout`, `terminal_size`, RAII `TermiosGuard`, `SIGINT`-safe no-echo `read_secret_line_tty`, and `read_single_key_tty`. |
 | `src/seccomp.rs` | Pure-Rust x86_64 cBPF seccomp program builder (`SockFilter`, `SeccompMode`): `build_seccomp_filter` for agents (53 instructions / 424 bytes, 45 denied syscalls + non-x86_64/x32 ABI kill) and `build_cli_seccomp_bpf` for vendor CLIs (60 instructions / 480 bytes, which also refuses Unix sockets), each with a function that puts it in a pipe for `bwrap`. |
 | `src/cgroup.rs` | `CgroupMode`, `ResourceLimits`, `new_scope_unit_name`, `build_systemd_scope_args`, timeout-bounded `run_probe_command_sync`, `cgroup_env_plausible`, and `probe_cgroup_v2`. |
 | `src/bwrap.rs` | `BwrapSpec`, `BwrapOutput`, `SandboxProbe`, `build_bwrap_args`, composed `probe_sandbox_capabilities`, and async `run_sandboxed`. |
@@ -89,7 +91,9 @@ Both start and end their sandbox through `src/process.rs`, and return only when 
 ## Interface
 
 - `SandboxError` (`src/lib.rs`): `PathEscape`, `NotFound`, `PermissionDenied`, `SizeLimitExceeded`, `NonRegularFile`, `KernelUnsupported`, `Unavailable`, `BinNotAllowed`, `Cancelled`, `Io`.
-- `openat2`: `OpenHow`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `UDS_MAX_FILE_BYTES`, `SEMFS_MAX_FILE_BYTES`, `open_confined_dir`, `open_dir_path_nosymlink`, `validate_rel_path`, `read_confined_file`, `write_confined_file`, `open_regular_file_nofollow`, `read_regular_file_nofollow`, `validate_dir_0700_owned`, `AuthDirLock`.
+- `openat2`: `OpenHow`, `RESOLVE_NO_MAGICLINKS`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_BENEATH`, `UDS_MAX_FILE_BYTES`, `SEMFS_MAX_FILE_BYTES`, `open_confined_dir`, `open_dir_path_nosymlink`, `validate_rel_path`, `read_confined_file`, `write_confined_file`, `open_regular_file_nofollow`, `read_regular_file_nofollow`, `validate_dir_0700_owned`, `ensure_private_dir_0700`, `read_owned_private_file`, `write_private_file_0600_atomic`, `open_log_file_0600_append`, `AuthDirLock`.
+- `daemon_ctl`: `LockProbeStatus`, `spawn_detached_daemon`, `probe_lock_file`, `signal_verified_daemon`.
+- `tty`: `is_tty_stdin`, `is_tty_stdout`, `terminal_size`, `TermiosGuard`, `read_secret_line_tty`, `read_single_key_tty`.
 - `seccomp`: `SockFilter`, `SeccompMode`, `AUDIT_ARCH_X86_64`, `X32_SYSCALL_BIT`, `SECCOMP_RET_KILL_PROCESS`, `SECCOMP_RET_ERRNO_EPERM`, `SECCOMP_RET_ALLOW`, `BPF_LD_W_ABS`, `BPF_JMP_JEQ_K`, `BPF_JMP_JGE_K`, `BPF_RET_K`, `BPF_ALU_AND_K`, `OFFSET_NR`, `OFFSET_ARCH`, `OFFSET_ARGS0_LO`, `OFFSET_ARGS1_LO`, `SYS_SOCKET`, `SYS_SOCKETPAIR`, `AF_UNIX`, `SOCK_STREAM`, `SOCK_TYPE_MASK`, `DENIED_SYSCALLS`, `build_seccomp_filter`, `build_cli_seccomp_bpf`, `encode_filter_bytes`, `create_seccomp_pipe`, `create_cli_seccomp_pipe`.
 - `cgroup`: `CgroupMode`, `ResourceLimits`, `DEFAULT_MAX_PIDS`, `MIN_MAX_PIDS`, `DEFAULT_MEMORY_MAX_BYTES`, `MIN_MEMORY_MAX_BYTES`, `DEFAULT_CPU_QUOTA_PERCENT`, `new_scope_unit_name`, `build_systemd_scope_args`, `probe_cgroup_v2`.
 - `bwrap`: `MAX_OUTPUT_BYTES`, `TMPFS_SIZE_BYTES`, `BwrapSpec`, `BwrapOutput`, `SandboxProbe`, `build_bwrap_args`, `probe_sandbox_capabilities`, `run_sandboxed`.
@@ -119,4 +123,4 @@ Both start and end their sandbox through `src/process.rs`, and return only when 
 
 ## Verification
 
-- Run: `cargo test -p aether-sandbox` (58 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, `/usr/bin/python3`, and a `systemd --user` session).
+- Run: `cargo test -p aether-sandbox` (63 passed; requires Linux x86_64 with `SYS_openat2`, `/usr/bin/bwrap`, `/usr/bin/python3`, and a `systemd --user` session).

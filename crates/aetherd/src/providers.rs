@@ -25,9 +25,9 @@ use crate::{
 };
 
 /// Maximum number of configured provider profiles in a [`ProviderRegistry`].
-pub const MAX_PROVIDERS: usize = 16;
+pub const MAX_PROVIDERS: usize = aether_proto::config::MAX_PROVIDERS;
 /// Maximum byte length of a provider profile name.
-pub const MAX_PROVIDER_NAME_LEN: usize = 64;
+pub const MAX_PROVIDER_NAME_LEN: usize = aether_proto::config::MAX_PROVIDER_NAME_LEN;
 
 /// The parts of the daemon that `kind: "cli"` inference providers use.
 #[derive(Clone)]
@@ -188,21 +188,7 @@ pub struct ProviderRegistry {
 
 /// Validates a provider profile name against `[A-Za-z0-9._-]{1,64}`.
 pub fn validate_provider_name(name: &str) -> Result<(), DaemonError> {
-    if name.is_empty() || name.len() > MAX_PROVIDER_NAME_LEN {
-        return Err(DaemonError::InvalidConfig(format!(
-            "provider name must be 1..={MAX_PROVIDER_NAME_LEN} bytes, got {}",
-            name.len()
-        )));
-    }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-    {
-        return Err(DaemonError::InvalidConfig(format!(
-            "provider name '{name}' contains invalid characters (allowed: [A-Za-z0-9._-])"
-        )));
-    }
-    Ok(())
+    aether_proto::config::validate_provider_name(name).map_err(DaemonError::InvalidConfig)
 }
 
 /// The levels of effort that a question may ask for. The providers in the daemon ignore them, and an

@@ -129,6 +129,7 @@ async fn cuj1_isolation_openat2_bwrap_and_protected_paths() {
                     rw_binds: vec![],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -384,6 +385,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
                     allowed_models: vec![],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -475,6 +477,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
             max_context_tokens: Some(4096),
             priority: Some(100),
             initial_scopes: vec![],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -685,6 +688,7 @@ async fn cuj2_elephant_goldfish_revocation_and_budget_preemption() {
                 max_tokens_per_turn: 512,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -792,6 +796,7 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
                     path_prefix: ws.clone(),
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -820,6 +825,7 @@ async fn cuj3_vcm_paging_fault_in_and_crash_recovery_restart() {
                 max_tokens_per_turn: 128,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -1196,6 +1202,7 @@ async fn cuj4_semfs_ask_loop_and_audit_tamper_detection() {
                     allowed_models: vec![],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -1505,6 +1512,7 @@ async fn regression_b1_cancel_does_not_resurrect_paused_or_killed_agent() {
             max_tokens_per_turn: 256,
             allowed_models: vec![],
         }],
+        approval_scopes: vec![],
         path_bounds: None,
         ttl_secs: Some(600),
         require_approval: false,
@@ -1797,6 +1805,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
                     allowed_models: vec![],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -1896,6 +1905,7 @@ async fn regression_m2_m3_m4_m5_recall_fs_paths_and_symlinked_exec_bin() {
                     allowed_models: vec![],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -2001,6 +2011,7 @@ async fn regression_failed_audit_write_does_not_stop_revoke_or_kill() {
                 max_context_tokens: None,
                 priority: None,
                 initial_scopes: vec![CapabilityScope::FsRead { root: ws.clone() }],
+                approval_scopes: vec![],
                 path_bounds: None,
                 ttl_secs: Some(600),
                 require_approval: false,
@@ -2202,6 +2213,7 @@ async fn regression_full_disk_does_not_stop_revoke_or_kill() {
                 max_context_tokens: None,
                 priority: None,
                 initial_scopes: vec![CapabilityScope::FsRead { root: ws.clone() }],
+                approval_scopes: vec![],
                 path_bounds: None,
                 ttl_secs: Some(600),
                 require_approval: false,
@@ -2424,6 +2436,7 @@ async fn v1_n2_n5_n6_n7_n8_drift_regressions() {
                     rw_binds: vec![],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -2650,6 +2663,7 @@ async fn v1_pillar2_sandbox_seccomp_and_cgroup_probe() {
                     ro_binds: vec![ws.clone()],
                     rw_binds: vec![],
                 }],
+                approval_scopes: vec![],
                 path_bounds: None,
                 ttl_secs: Some(600),
                 require_approval: false,
@@ -2772,6 +2786,7 @@ print(f"{r1}:{e1}|{r2}:{e2}|{nofile}")
                 ro_binds: vec![ws_m2.clone()],
                 rw_binds: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -2914,6 +2929,7 @@ async fn v1_pillar3_protocol_versioning_and_clock_rollback() {
                 max_tokens_per_turn: 256,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -2982,6 +2998,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                 max_response_bytes: 1024,
                 allowed_methods: aether_proto::default_net_allowed_methods(),
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -3119,6 +3136,7 @@ async fn v1_pillar4_net_ssrf_semfs_index_and_delegate_goldfish() {
                     allow_roles: vec![AgentRole::Goldfish],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -3311,6 +3329,7 @@ async fn v1_pillar5_subscribe_events_long_poll_and_lifecycle() {
                 },
                 CapabilityScope::FsRead { root: ws.clone() },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -3722,6 +3741,7 @@ async fn v2_cuj11_swarm_board_notify_auth_kill_and_restart() {
             max_tokens_per_turn: 256,
             allowed_models: vec![],
         }],
+        approval_scopes: vec![],
         path_bounds: None,
         ttl_secs: Some(600),
         require_approval: false,
@@ -4000,6 +4020,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
                     allow_roles: vec![AgentRole::Goldfish, AgentRole::Elephant],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -4120,6 +4141,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
                 max_context_tokens: None,
                 priority: None,
                 initial_scopes: vec![],
+                approval_scopes: vec![],
                 path_bounds: None,
                 ttl_secs: Some(60),
                 require_approval: false,
@@ -4145,6 +4167,7 @@ async fn v2_cuj12_delegate_swarm_parallel_board_cleanup_and_depth_cap() {
             max_context_tokens: None,
             priority: None,
             initial_scopes: vec![],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(60),
             require_approval: false,
@@ -4198,6 +4221,7 @@ async fn v3_cuj16_checkpoint_double_compaction_rewind_and_fork_isolation() {
                 max_tokens_per_turn: 512,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -4522,6 +4546,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
                 max_tokens_per_turn: 256,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -4561,6 +4586,7 @@ async fn v3_cuj17_hitl_non_deadlock_redaction_replay_and_pause_resume_turn_gen()
                 max_tokens_per_turn: 256,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -4831,6 +4857,7 @@ async fn v3_cuj18_hitl_attenuation_dual_cap_revocation_nested_goldfish_and_crash
                     path_prefix: ws.clone(),
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -5068,6 +5095,7 @@ async fn v3_cuj19_triggers_oneshot_swarm_mention_and_lifecycle() {
                 max_tokens_per_turn: 256,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -5095,6 +5123,7 @@ async fn v3_cuj19_triggers_oneshot_swarm_mention_and_lifecycle() {
                 max_tokens_per_turn: 256,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -5291,23 +5320,23 @@ async fn v3_cuj20_protocol_v1_to_v4_compat_and_chars_per_token_persistence() {
     let handle = boot_daemon(state_dir.clone()).await;
     let sock = handle.socket_path().to_path_buf();
 
-    // protocol_version 1..=6 accepted returning 6.
-    for pv in 1..=6u16 {
+    // protocol_version 1..=7 accepted returning 7.
+    for pv in 1..=7u16 {
         let req = serde_json::json!({
             "protocol_version": pv,
             "request_id": uuid::Uuid::new_v4(),
             "syscall": "Ping"
         });
         let resp = send_raw_json(&sock, &req).await;
-        assert_eq!(resp.protocol_version, 6);
+        assert_eq!(resp.protocol_version, 7);
         assert!(matches!(
             resp.result,
             SyscallResponse::Ok(ResponsePayload::Pong(_))
         ));
     }
 
-    // protocol_version 0 and 7 rejected with UnsupportedProtocolVersion.
-    for pv in [0u16, 7u16] {
+    // protocol_version 0 and 8 rejected with UnsupportedProtocolVersion.
+    for pv in [0u16, 8u16] {
         let req = serde_json::json!({
             "protocol_version": pv,
             "request_id": uuid::Uuid::new_v4(),
@@ -5442,6 +5471,7 @@ async fn v3_phase4_audit_regressions() {
                     path_prefix: ws.clone(),
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: true,
@@ -5608,6 +5638,7 @@ async fn v3_phase4_audit_regressions() {
                     allow_roles: vec![AgentRole::Goldfish],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -5707,6 +5738,7 @@ async fn v3_phase4_audit_regressions() {
                 max_tokens_per_turn: 64,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -5942,6 +5974,7 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
                 max_response_bytes: 1024,
                 allowed_methods: vec![HttpMethod::Get, HttpMethod::Post],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(600),
             require_approval: false,
@@ -5978,6 +6011,7 @@ async fn v2_cuj14_and_cuj15_mutating_http_and_backup_verify_restore() {
                 max_response_bytes: 1024,
                 allowed_methods: vec![HttpMethod::Post],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(60),
             require_approval: false,
@@ -6398,6 +6432,7 @@ async fn v4_cuj21_secret_vault_dual_cap_hitl_revoke_https_redirect_and_scrub() {
                     allowed_methods: vec![HttpMethod::Get],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -6453,6 +6488,7 @@ async fn v4_cuj21_secret_vault_dual_cap_hitl_revoke_https_redirect_and_scrub() {
                 header_name: "Authorization".into(),
                 scheme_prefix: Some("Bearer".into()),
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(60),
             require_approval: false,
@@ -6808,6 +6844,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
                     allowed_models: vec!["backup-1".into()],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -6838,6 +6875,7 @@ async fn v4_cuj22_multi_provider_routing_allowlist_and_fail_closed_fallback() {
                 max_tokens_per_turn: 256,
                 allowed_models: vec!["smart-1".into()],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -6982,6 +7020,7 @@ async fn v4_cuj23_budget_top_up_revival_and_sliding_window_rate_quotas() {
                 max_tokens_per_turn: 256,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -7194,6 +7233,7 @@ async fn v4_cuj24_audit_query_and_fk_safe_agent_prune() {
                 max_context_tokens: Some(4096),
                 priority: None,
                 initial_scopes: vec![],
+                approval_scopes: vec![],
                 path_bounds: None,
                 ttl_secs: Some(3600),
                 require_approval: false,
@@ -7223,6 +7263,7 @@ async fn v4_cuj24_audit_query_and_fk_safe_agent_prune() {
             max_context_tokens: Some(4096),
             priority: None,
             initial_scopes: vec![],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -7530,6 +7571,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
                     allow_roles: vec![AgentRole::Goldfish],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -7767,6 +7809,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
                 max_tokens_per_turn: 128,
                 allowed_models: vec![],
             }],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -7846,6 +7889,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             max_context_tokens: Some(4096),
             priority: None,
             initial_scopes: vec![],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -7873,6 +7917,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             max_context_tokens: Some(4096),
             priority: None,
             initial_scopes: vec![],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -7948,6 +7993,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             max_context_tokens: Some(4096),
             priority: None,
             initial_scopes: vec![],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -7975,6 +8021,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             max_context_tokens: Some(4096),
             priority: None,
             initial_scopes: vec![],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -8108,6 +8155,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
                     allowed_models: vec!["m-bk".into()],
                 },
             ],
+            approval_scopes: vec![],
             path_bounds: None,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -8207,7 +8255,7 @@ async fn v4_audit_remediation_rate_limits_vcm_compact_prune_and_legacy_migration
             }),
         )
         .await;
-        assert_eq!(pv.protocol_version, 6);
+        assert_eq!(pv.protocol_version, 7);
         let new_ver: i32 = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap()
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
@@ -8318,6 +8366,7 @@ async fn spawn_on(
         max_context_tokens: None,
         priority: None,
         initial_scopes: [vec![infer], scopes].concat(),
+        approval_scopes: vec![],
         path_bounds: None,
         ttl_secs: None,
         require_approval: false,
@@ -9858,6 +9907,7 @@ async fn v5_cuj34_model_and_effort_of_an_agent_and_a_question() {
             max_tokens_per_turn: 256,
             allowed_models: vec![],
         }],
+        approval_scopes: vec![],
         path_bounds: None,
         ttl_secs: None,
         require_approval,
@@ -10392,4 +10442,668 @@ async fn v5_cuj34_effort_over_http() {
 
     api_task.abort();
     spare_task.abort();
+}
+
+// ============================================================================
+// AetherOS v6.0 daemon E2E tests
+// ============================================================================
+
+#[tokio::test]
+async fn v6_spawn_approval_scopes_atomicity_and_goldfish_enforcement() {
+    let tmp = short_tempdir();
+    let ws = tmp.path().join("ws");
+    let cfg_dir = tmp.path().join("cfg");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let cfg_path = cfg_dir.join("config.json");
+    fs::write(&cfg_path, "{}").unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let state_dir = tmp.path().join("st");
+    let handle = start_daemon(DaemonConfig {
+        state_dir: state_dir.clone(),
+        socket_path: state_dir.join("aetherd.sock"),
+        provider: ProviderConfig::Deterministic,
+        config_path: Some(cfg_path),
+        approval_timeout_ms: 5_000,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let sock = handle.socket_path().to_path_buf();
+
+    // 1. Atomic rejection when approval_scopes touches write-protected config dir.
+    let err = call_err(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "bad-cfg".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 10_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![CapabilityScope::Infer {
+                max_tokens_per_turn: 256,
+                allowed_models: vec![],
+            }],
+            approval_scopes: vec![CapabilityScope::FsWrite {
+                root: cfg_dir.clone(),
+            }],
+            path_bounds: None,
+            ttl_secs: Some(600),
+            require_approval: false,
+            model: None,
+            effort: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await;
+    assert_eq!(err.code, ErrorCode::SandboxDenied);
+
+    // Zero ghost rows in ListAgents.
+    match call_ok(&sock, SyscallRequest::ListAgents).await {
+        ResponsePayload::AgentList(agents) => assert!(agents.is_empty(), "{agents:?}"),
+        other => panic!("expected AgentList, got {other:?}"),
+    }
+
+    // 2. Valid mixed initial_scopes (require_approval=false) + approval_scopes (require_approval=true).
+    let (coder_id, caps) = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "coder".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 20_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                    allowed_models: vec![],
+                },
+                CapabilityScope::FsRead { root: ws.clone() },
+            ],
+            approval_scopes: vec![CapabilityScope::FsWrite { root: ws.clone() }],
+            path_bounds: None,
+            ttl_secs: Some(600),
+            require_approval: false,
+            model: None,
+            effort: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned {
+            agent,
+            capabilities,
+        } => (agent.agent_id, capabilities),
+        other => panic!("expected AgentSpawned, got {other:?}"),
+    };
+    let read_cap = caps
+        .iter()
+        .find(|c| matches!(c.scope, CapabilityScope::FsRead { .. }))
+        .unwrap();
+    let write_cap = caps
+        .iter()
+        .find(|c| matches!(c.scope, CapabilityScope::FsWrite { .. }))
+        .unwrap();
+    assert!(!read_cap.require_approval);
+    assert!(write_cap.require_approval);
+
+    // 3. Goldfish refuses FsWrite in approval_scopes.
+    let gf_err = call_err(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "bad-gf".into(),
+            role: AgentRole::Goldfish,
+            parent_id: Some(coder_id),
+            system_prompt: "sys".into(),
+            token_budget: 1_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![],
+            approval_scopes: vec![CapabilityScope::FsWrite { root: ws }],
+            path_bounds: None,
+            ttl_secs: Some(600),
+            require_approval: false,
+            model: None,
+            effort: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await;
+    assert_eq!(gf_err.code, ErrorCode::AttenuationViolation);
+
+    // 4. Legacy v6 SpawnAgent omitting approval_scopes succeeds with empty approval_scopes.
+    let legacy = send_raw_json(
+        &sock,
+        &serde_json::json!({
+            "protocol_version": 6,
+            "request_id": uuid::Uuid::new_v4(),
+            "syscall": {
+                "SpawnAgent": {
+                    "name": "legacy-v6",
+                    "role": "Elephant",
+                    "parent_id": null,
+                    "system_prompt": "sys",
+                    "token_budget": 1000,
+                    "max_context_tokens": null,
+                    "priority": null,
+                    "initial_scopes": [],
+                    "path_bounds": null,
+                    "ttl_secs": null,
+                    "require_approval": false,
+                    "model": null,
+                    "effort": null,
+                    "max_calls_per_minute": null
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(legacy.protocol_version, 7);
+    assert!(matches!(
+        legacy.result,
+        SyscallResponse::Ok(ResponsePayload::AgentSpawned { .. })
+    ));
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v6_tool_events_scrub_secret_before_truncation() {
+    let tmp = short_tempdir();
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let handle = boot_daemon(tmp.path().join("st")).await;
+    let sock = handle.socket_path().to_path_buf();
+
+    // Register a stored secret placed right across the 512-byte summary truncation boundary.
+    let secret = "tok_secret_value_12345678";
+    call_ok(
+        &sock,
+        SyscallRequest::SecretSet {
+            name: "api_tok".into(),
+            value: SecretString::new(secret),
+        },
+    )
+    .await;
+
+    let agent_id = match call_ok(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "scrub-agent".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 20_000,
+            max_context_tokens: Some(8192),
+            priority: None,
+            initial_scopes: vec![
+                CapabilityScope::Infer {
+                    max_tokens_per_turn: 256,
+                    allowed_models: vec![],
+                },
+                CapabilityScope::FsWrite { root: ws.clone() },
+            ],
+            approval_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(600),
+            require_approval: false,
+            model: None,
+            effort: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AgentSpawned { agent, .. } => agent.agent_id,
+        other => panic!("expected AgentSpawned, got {other:?}"),
+    };
+
+    // Build nested dirs (each < Linux NAME_MAX 255) so the secret spans byte ~512 of
+    // "fs_write path=<pad><secret>.txt bytes=...".
+    let pad = format!(
+        "{}/{}/{}/",
+        "a".repeat(160),
+        "b".repeat(160),
+        "c".repeat(160)
+    );
+    let rel = format!("{pad}{secret}.txt");
+    let body = format!("body {secret}");
+    let prompt =
+        format!("write [[tool:fs_write:{{\"rel_path\":\"{rel}\",\"content_utf8\":\"{body}\"}}]]");
+
+    let (outcome, _, _, _, _) = match call_ok(
+        &sock,
+        SyscallRequest::Ask {
+            agent_id,
+            prompt,
+            max_steps: Some(4),
+            recall_query: None,
+            recall_k: None,
+            model: None,
+            effort: None,
+        },
+    )
+    .await
+    {
+        ResponsePayload::AskResult {
+            outcome,
+            answer,
+            steps_taken,
+            tokens_used,
+            budget_remaining,
+        } => (outcome, answer, steps_taken, tokens_used, budget_remaining),
+        other => panic!("expected AskResult, got {other:?}"),
+    };
+    assert_eq!(outcome, AskOutcome::Completed);
+
+    let events = match call_ok(
+        &sock,
+        SyscallRequest::SubscribeEvents {
+            after_seq: 0,
+            limit: Some(128),
+            wait_ms: Some(0),
+        },
+    )
+    .await
+    {
+        ResponsePayload::Events { events, .. } => events,
+        other => panic!("expected Events, got {other:?}"),
+    };
+
+    let started = events
+        .iter()
+        .find(|e| e.kind == "ToolStarted" && e.agent_id == Some(agent_id))
+        .expect("ToolStarted event missing");
+    let completed = events
+        .iter()
+        .find(|e| e.kind == "ToolCompleted" && e.agent_id == Some(agent_id))
+        .expect("ToolCompleted event missing");
+
+    let s_text = started.detail["summary"].as_str().unwrap();
+    let c_text = completed.detail["summary"].as_str().unwrap();
+    // Neither raw secret nor any truncated prefix of the secret may appear.
+    let secret_prefix = &secret[..12];
+    for txt in [s_text, c_text] {
+        assert!(!txt.contains(secret), "raw secret leaked: {txt}");
+        assert!(
+            !txt.contains(secret_prefix),
+            "truncated secret prefix leaked: {txt}"
+        );
+        assert!(
+            txt.len() <= 512,
+            "summary exceeded 512 bytes: {}",
+            txt.len()
+        );
+    }
+    assert_eq!(completed.detail["ok"], true);
+    assert!(completed.detail["duration_ms"].is_u64());
+    assert!(completed.detail["bytes"].is_u64());
+
+    handle.shutdown();
+    handle.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn v6_real_aetherd_auto_discovery_env_file_and_protected_paths() {
+    use std::io::Read;
+
+    let tmp = short_tempdir();
+    let xdg_cfg = tmp.path().join("xdg");
+    let cfg_dir = xdg_cfg.join("aetheros");
+    let state_dir = tmp.path().join("st");
+    let sock = state_dir.join("aetherd.sock");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::set_permissions(&cfg_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(&state_dir).unwrap();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg_path = cfg_dir.join("config.json");
+    let env_path = cfg_dir.join("env");
+    let secret_key = "sk-v6-env-file-only-secret-999";
+    let cfg_json = serde_json::json!({
+        "state_dir": state_dir,
+        "socket_path": sock,
+        "default_provider": "mock-oa",
+        "providers": {
+            "mock-oa": {
+                "kind": "openai",
+                "base_url": "http://127.0.0.1:1/v1",
+                "api_key_env": "V6_TEST_API_KEY",
+                "default_model": "m1"
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_json).unwrap()).unwrap();
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&env_path, format!("V6_TEST_API_KEY={secret_key}\n")).unwrap();
+    fs::set_permissions(&env_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Pre-index cfg_dir (containing `env`) into semfs.db BEFORE aetherd starts;
+    // startup must purge protected_env_paths from semfs.db (Major #4 regression).
+    {
+        let semfs = aetherd::semfs::SemFsStore::open(state_dir.join("semfs.db")).unwrap();
+        let stats = semfs
+            .index_directory(&cfg_dir, &aether_kernel::ProtectedPaths::default(), 1_000)
+            .unwrap();
+        assert!(
+            stats.files_updated >= 1,
+            "expected env file indexed before boot"
+        );
+        let env_str = env_path.to_string_lossy().into_owned();
+        let conn = Connection::open_with_flags(
+            state_dir.join("semfs.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let pre: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM semfs_docs WHERE path = ?1",
+                [&env_str],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre, 1, "expected env file in semfs_docs before boot");
+    }
+
+    // 1. Auto-discovery with all overrides unset loads config.json + sibling env,
+    //    never exports V6_TEST_API_KEY into /proc/<pid>/environ, purges semfs.db,
+    //    and protects env file from FsRead, FsWrite, SemFsIndex, and DaemonBackup.
+    let mut daemon = Command::new("timeout")
+        .args(["30", env!("CARGO_BIN_EXE_aetherd")])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("HOME", tmp.path())
+        .env_remove("AETHER_CONFIG")
+        .env_remove("AETHER_ENV_FILE")
+        .env_remove("AETHER_STATE_DIR")
+        .env_remove("AETHER_SOCKET")
+        .env_remove("AETHER_LLM_BASE_URL")
+        .env_remove("V6_TEST_API_KEY")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&sock).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "real aetherd did not start via auto-discovery"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Confirm startup purged the pre-indexed env file from semfs.db.
+    {
+        let conn = Connection::open_with_flags(
+            state_dir.join("semfs.db"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let env_str = env_path.to_string_lossy().into_owned();
+        let remaining: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM semfs_docs WHERE path = ?1",
+                [&env_str],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            remaining, 0,
+            "env file must be purged from semfs.db on boot"
+        );
+    }
+
+    // Confirm V6_TEST_API_KEY is NOT in aetherd's /proc/<pid>/environ.
+    let real_pid = match call_ok(&sock, SyscallRequest::Ping).await {
+        ResponsePayload::Pong(st) => st.pid,
+        other => panic!("expected Pong, got {other:?}"),
+    };
+    let mut environ_bytes = Vec::new();
+    fs::File::open(format!("/proc/{real_pid}/environ"))
+        .unwrap()
+        .read_to_end(&mut environ_bytes)
+        .unwrap();
+    let environ_text = String::from_utf8_lossy(&environ_bytes);
+    assert!(
+        !environ_text.contains(secret_key) && !environ_text.contains("V6_TEST_API_KEY="),
+        "env file key leaked into /proc/<pid>/environ"
+    );
+
+    // Confirm protected_paths denies agent FsRead, FsWrite, SemFsIndex, and DaemonBackup
+    // targeting env file / config dir.
+    let err_read = call_err(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "env-reader".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 1_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![CapabilityScope::FsRead {
+                root: cfg_dir.clone(),
+            }],
+            approval_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(600),
+            require_approval: false,
+            model: None,
+            effort: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await;
+    assert_eq!(err_read.code, ErrorCode::SandboxDenied);
+
+    let err_write = call_err(
+        &sock,
+        SyscallRequest::SpawnAgent {
+            name: "env-writer".into(),
+            role: AgentRole::Elephant,
+            parent_id: None,
+            system_prompt: "sys".into(),
+            token_budget: 1_000,
+            max_context_tokens: Some(4096),
+            priority: None,
+            initial_scopes: vec![CapabilityScope::FsWrite {
+                root: cfg_dir.clone(),
+            }],
+            approval_scopes: vec![],
+            path_bounds: None,
+            ttl_secs: Some(600),
+            require_approval: false,
+            model: None,
+            effort: None,
+            max_calls_per_minute: None,
+        },
+    )
+    .await;
+    assert_eq!(err_write.code, ErrorCode::SandboxDenied);
+
+    let err_idx = call_err(
+        &sock,
+        SyscallRequest::SemFsIndex {
+            root_path: cfg_dir.clone(),
+        },
+    )
+    .await;
+    assert_eq!(err_idx.code, ErrorCode::SandboxDenied);
+
+    for target_dir in [cfg_dir.clone(), env_path.clone()] {
+        let err_bak = call_err(&sock, SyscallRequest::DaemonBackup { target_dir }).await;
+        assert_eq!(err_bak.code, ErrorCode::SandboxDenied);
+    }
+
+    // ProviderList succeeding proves V6_TEST_API_KEY was resolved from sibling `env`
+    // (file_config_to_registry_config fails closed at boot if api_key_env is unset).
+    match call_ok(&sock, SyscallRequest::ProviderList).await {
+        ResponsePayload::ProviderList(profs) => {
+            assert_eq!(profs.len(), 1);
+            assert_eq!(profs[0].name, "mock-oa");
+            assert_eq!(profs[0].kind, "openai");
+        }
+        other => panic!("expected ProviderList, got {other:?}"),
+    }
+
+    call_ok(&sock, SyscallRequest::DaemonShutdown).await;
+    assert!(daemon.wait().unwrap().success());
+
+    // 2. --no-config suppresses default auto-discovery (boots deterministic with custom state-dir).
+    let iso_st = tmp.path().join("iso");
+    let iso_sock = iso_st.join("aetherd.sock");
+    let mut iso_daemon = Command::new("timeout")
+        .args([
+            "30",
+            env!("CARGO_BIN_EXE_aetherd"),
+            "--no-config",
+            "--state-dir",
+        ])
+        .arg(&iso_st)
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("HOME", tmp.path())
+        .env_remove("AETHER_CONFIG")
+        .env_remove("AETHER_LLM_BASE_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&iso_sock).await.is_err() {
+        assert!(Instant::now() < deadline, "iso aetherd did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    match call_ok(&iso_sock, SyscallRequest::Ping).await {
+        ResponsePayload::Pong(st) => assert_eq!(st.provider, "deterministic"),
+        other => panic!("expected Pong, got {other:?}"),
+    }
+    call_ok(&iso_sock, SyscallRequest::DaemonShutdown).await;
+    assert!(iso_daemon.wait().unwrap().success());
+
+    // 3. Relative --state-dir and bare relative --config config.json both work
+    //    and protect sibling ./env (Major #9 regression).
+    let rel_root = tmp.path().join("rel");
+    fs::create_dir_all(&rel_root).unwrap();
+    fs::write(rel_root.join("config.json"), "{}").unwrap();
+    fs::set_permissions(
+        rel_root.join("config.json"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::write(rel_root.join("env"), "REL_KEY=rel_secret\n").unwrap();
+    fs::set_permissions(rel_root.join("env"), fs::Permissions::from_mode(0o600)).unwrap();
+    let rel_sock = rel_root.join("st/aetherd.sock");
+    let mut rel_daemon = Command::new("timeout")
+        .current_dir(&rel_root)
+        .args([
+            "30",
+            env!("CARGO_BIN_EXE_aetherd"),
+            "--config",
+            "config.json",
+            "--state-dir",
+            "./st",
+        ])
+        .env_remove("AETHER_CONFIG")
+        .env_remove("AETHER_ENV_FILE")
+        .env_remove("AETHER_STATE_DIR")
+        .env_remove("AETHER_SOCKET")
+        .env_remove("AETHER_LLM_BASE_URL")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&rel_sock).await.is_err() {
+        assert!(Instant::now() < deadline, "rel aetherd did not start");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let rel_env_err = call_err(
+        &rel_sock,
+        SyscallRequest::DaemonBackup {
+            target_dir: rel_root.join("env"),
+        },
+    )
+    .await;
+    assert_eq!(rel_env_err.code, ErrorCode::SandboxDenied);
+    call_ok(&rel_sock, SyscallRequest::DaemonShutdown).await;
+    assert!(rel_daemon.wait().unwrap().success());
+
+    // 4. AETHER_LLM_BASE_URL suppresses default config.json auto-discovery.
+    let xdg_state = tmp.path().join("xst");
+    let xdg_state_sock = xdg_state.join("aetheros/aetherd.sock");
+    let mut url_daemon = Command::new("timeout")
+        .args(["30", env!("CARGO_BIN_EXE_aetherd")])
+        .env("XDG_CONFIG_HOME", &xdg_cfg)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("HOME", tmp.path())
+        .env("AETHER_LLM_BASE_URL", "http://127.0.0.1:1/v1")
+        .env_remove("AETHER_CONFIG")
+        .env_remove("AETHER_ENV_FILE")
+        .env_remove("AETHER_STATE_DIR")
+        .env_remove("AETHER_SOCKET")
+        .env_remove("V6_TEST_API_KEY")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(&xdg_state_sock).await.is_err() {
+        assert!(
+            Instant::now() < deadline,
+            "url-override aetherd did not start"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    match call_ok(&xdg_state_sock, SyscallRequest::ProviderList).await {
+        ResponsePayload::ProviderList(profs) => {
+            assert_eq!(profs.len(), 1);
+            assert_eq!(profs[0].name, "default");
+            assert_eq!(profs[0].kind, "openai");
+        }
+        other => panic!("expected ProviderList, got {other:?}"),
+    }
+    call_ok(&xdg_state_sock, SyscallRequest::DaemonShutdown).await;
+    assert!(url_daemon.wait().unwrap().success());
+
+    // 5. --verify-backup suppresses default config.json (even when broken/0644).
+    let broken_xdg = tmp.path().join("broken_xdg");
+    fs::create_dir_all(broken_xdg.join("aetheros")).unwrap();
+    let broken_cfg = broken_xdg.join("aetheros/config.json");
+    fs::write(&broken_cfg, "{not-json").unwrap();
+    fs::set_permissions(&broken_cfg, fs::Permissions::from_mode(0o644)).unwrap();
+    let verify_out = Command::new("timeout")
+        .args(["30", env!("CARGO_BIN_EXE_aetherd"), "--verify-backup"])
+        .arg(tmp.path().join("nonexistent-backup"))
+        .env("XDG_CONFIG_HOME", &broken_xdg)
+        .env("HOME", tmp.path())
+        .env_remove("AETHER_CONFIG")
+        .env_remove("AETHER_ENV_FILE")
+        .output()
+        .unwrap();
+    let verify_stderr = String::from_utf8_lossy(&verify_out.stderr);
+    assert!(
+        !verify_stderr.contains("failed to load config"),
+        "--verify-backup must suppress default config.json: {verify_stderr}"
+    );
+
+    // 6. Explicit --env-file with mode 0644 fails closed with exit code 1.
+    let bad_env = tmp.path().join("bad.env");
+    fs::write(&bad_env, "V6_TEST_API_KEY=bad\n").unwrap();
+    fs::set_permissions(&bad_env, fs::Permissions::from_mode(0o644)).unwrap();
+    let refused = Command::new("timeout")
+        .args(["30", env!("CARGO_BIN_EXE_aetherd"), "--config"])
+        .arg(&cfg_path)
+        .arg("--env-file")
+        .arg(&bad_env)
+        .env_remove("AETHER_LLM_BASE_URL")
+        .output()
+        .unwrap();
+    assert_eq!(refused.status.code(), Some(1));
 }

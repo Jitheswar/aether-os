@@ -56,6 +56,26 @@ fn map_errno(err: &std::io::Error, context: &str) -> SandboxError {
     }
 }
 
+pub(crate) fn sys_openat2_raw(
+    dirfd: RawFd,
+    path: &CStr,
+    how: &OpenHow,
+) -> Result<OwnedFd, std::io::Error> {
+    sys_openat2(dirfd, path, how)
+}
+
+pub(crate) fn map_errno_ctx(err: &std::io::Error, context: &str) -> SandboxError {
+    map_errno(err, context)
+}
+
+pub(crate) fn os_str_to_cstring_pub(s: &OsStr) -> Result<CString, SandboxError> {
+    os_str_to_cstring(s)
+}
+
+pub(crate) fn fstat_fd_pub(fd: RawFd, context: &str) -> Result<libc::stat, SandboxError> {
+    fstat_fd(fd, context)
+}
+
 fn os_str_to_cstring(s: &OsStr) -> Result<CString, SandboxError> {
     CString::new(s.as_bytes())
         .map_err(|_| SandboxError::PathEscape("path contains NUL byte".to_string()))
@@ -445,6 +465,256 @@ pub fn write_confined_file(
     Ok(())
 }
 
+/// Ensures `path` exists as a directory owned by the effective UID with mode `<= 0o700`
+/// (`mode & 0o077 == 0`), creating any missing trailing components with mode `0o700`
+/// without traversing symlinks.
+pub fn ensure_private_dir_0700(path: &Path) -> Result<(), SandboxError> {
+    if path.as_os_str().is_empty() {
+        return Err(SandboxError::PathEscape(
+            "directory path is empty".to_string(),
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(SandboxError::PathEscape(format!(
+            "directory path must be absolute: {}",
+            path.display()
+        )));
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(SandboxError::PathEscape(format!(
+            "directory path must not contain '..': {}",
+            path.display()
+        )));
+    }
+    let _ = path_to_cstring(path)?;
+
+    let euid = unsafe { libc::geteuid() };
+
+    // Find the longest existing prefix without following symlinks.
+    let mut existing = PathBuf::new();
+    let mut missing = PathBuf::new();
+    let mut hit_missing = false;
+    for comp in path.components() {
+        if hit_missing {
+            missing.push(comp.as_os_str());
+            continue;
+        }
+        let candidate = existing.join(comp.as_os_str());
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(SandboxError::PathEscape(format!(
+                        "directory path must not contain symlinks: {}",
+                        candidate.display()
+                    )));
+                }
+                if !meta.is_dir() {
+                    return Err(SandboxError::NonRegularFile(format!(
+                        "path component is not a directory: {}",
+                        candidate.display()
+                    )));
+                }
+                existing = candidate;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                hit_missing = true;
+                missing.push(comp.as_os_str());
+            }
+            Err(e) => return Err(map_errno(&e, &candidate.display().to_string())),
+        }
+    }
+
+    if !missing.as_os_str().is_empty() {
+        let base_fd = open_confined_dir(&existing)?;
+        let _ = create_dirs_beneath(base_fd, &missing)?;
+    }
+
+    let _ = validate_dir_0700_owned(path, euid)?;
+    Ok(())
+}
+
+/// Opens `path` strictly via parent `open_confined_dir` + leaf `openat2`
+/// (`O_RDONLY | O_CLOEXEC | O_NONBLOCK`, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`),
+/// verifies `S_ISREG`, `uid == geteuid()`, and file mode (`== 0o600` if `require_exact_0600`,
+/// else `(mode & 0o177) == 0`), and reads up to `max_bytes`.
+pub fn read_owned_private_file(
+    path: &Path,
+    max_bytes: usize,
+    require_exact_0600: bool,
+) -> Result<Vec<u8>, SandboxError> {
+    if path.as_os_str().is_empty() {
+        return Err(SandboxError::PathEscape("file path is empty".to_string()));
+    }
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(SandboxError::PathEscape(format!(
+            "invalid private file path: {}",
+            path.display()
+        )));
+    };
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let parent_fd = open_confined_dir(parent_dir)?;
+    let c_leaf = os_str_to_cstring(leaf)?;
+    let how = OpenHow {
+        flags: (libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    let fd = sys_openat2(parent_fd.as_raw_fd(), &c_leaf, &how)
+        .map_err(|e| map_errno(&e, &path.display().to_string()))?;
+    let st = fstat_fd(fd.as_raw_fd(), &path.display().to_string())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(SandboxError::NonRegularFile(path.display().to_string()));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid {
+        return Err(SandboxError::PermissionDenied(format!(
+            "file {} must be owned by uid {euid} (found {})",
+            path.display(),
+            st.st_uid
+        )));
+    }
+    let mode = st.st_mode & 0o777;
+    if require_exact_0600 {
+        if mode != 0o600 {
+            return Err(SandboxError::PermissionDenied(format!(
+                "file {} must have exact mode 0o600 (found 0o{mode:o})",
+                path.display()
+            )));
+        }
+    } else if (mode & 0o177) != 0 {
+        return Err(SandboxError::PermissionDenied(format!(
+            "file {} must have mode 0o600 or stricter (found 0o{mode:o})",
+            path.display()
+        )));
+    }
+    if st.st_size < 0 || (st.st_size as u64) > (max_bytes as u64) {
+        return Err(SandboxError::SizeLimitExceeded { limit: max_bytes });
+    }
+
+    let file = File::from(fd);
+    let mut buf = Vec::with_capacity((st.st_size as usize).min(max_bytes));
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| map_errno(&e, &path.display().to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(SandboxError::SizeLimitExceeded { limit: max_bytes });
+    }
+    Ok(buf)
+}
+
+/// Atomically writes `bytes` to `path` with mode `0o600`.
+/// Requires an existing symlink-free parent directory (returning `NotFound` if missing)
+/// and a valid UTF-8 file name (returning `PathEscape` otherwise), delegating to
+/// [`write_confined_file`].
+pub fn write_private_file_0600_atomic(
+    path: &Path,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(), SandboxError> {
+    if path.as_os_str().is_empty() {
+        return Err(SandboxError::PathEscape("file path is empty".to_string()));
+    }
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(SandboxError::PathEscape(format!(
+            "invalid private file path: {}",
+            path.display()
+        )));
+    };
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let leaf_str = leaf.to_str().ok_or_else(|| {
+        SandboxError::PathEscape(format!("non-UTF-8 file name: {}", path.display()))
+    })?;
+    write_confined_file(parent_dir, leaf_str, bytes, max_bytes)
+}
+
+/// Opens (or creates) a regular append-only log file at `path` with mode `0o600`.
+///
+/// Opens the parent via [`open_confined_dir`], opens the leaf via `openat2`
+/// (`O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NONBLOCK`, `0o600`,
+/// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`), verifies
+/// `S_ISREG` and `uid == geteuid()` before calling `fchmod(fd, 0o600)`, and clears
+/// `O_NONBLOCK` before returning the `File`.
+pub fn open_log_file_0600_append(path: &Path) -> Result<File, SandboxError> {
+    if path.as_os_str().is_empty() {
+        return Err(SandboxError::PathEscape("log path is empty".to_string()));
+    }
+    let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) else {
+        return Err(SandboxError::PathEscape(format!(
+            "invalid log file path: {}",
+            path.display()
+        )));
+    };
+    let parent_dir = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let parent_fd = open_confined_dir(parent_dir)?;
+    let c_leaf = os_str_to_cstring(leaf)?;
+    let how = OpenHow {
+        flags: (libc::O_WRONLY
+            | libc::O_CREAT
+            | libc::O_APPEND
+            | libc::O_CLOEXEC
+            | libc::O_NONBLOCK) as u64,
+        mode: 0o600,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    let fd = sys_openat2(parent_fd.as_raw_fd(), &c_leaf, &how).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ENXIO) {
+            SandboxError::NonRegularFile(format!(
+                "refusing to open FIFO/non-regular log file: {}",
+                path.display()
+            ))
+        } else {
+            map_errno(&e, &path.display().to_string())
+        }
+    })?;
+    let st = fstat_fd(fd.as_raw_fd(), &path.display().to_string())?;
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(SandboxError::NonRegularFile(path.display().to_string()));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if st.st_uid != euid {
+        return Err(SandboxError::PermissionDenied(format!(
+            "log file {} must be owned by uid {euid} (found {})",
+            path.display(),
+            st.st_uid
+        )));
+    }
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o600) } != 0 {
+        return Err(map_errno(
+            &std::io::Error::last_os_error(),
+            &path.display().to_string(),
+        ));
+    }
+    let cur_flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if cur_flags < 0 {
+        return Err(map_errno(
+            &std::io::Error::last_os_error(),
+            &path.display().to_string(),
+        ));
+    }
+    if (cur_flags & libc::O_NONBLOCK) != 0
+        && unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, cur_flags & !libc::O_NONBLOCK) } < 0
+    {
+        return Err(map_errno(
+            &std::io::Error::last_os_error(),
+            &path.display().to_string(),
+        ));
+    }
+    Ok(File::from(fd))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +972,115 @@ mod tests {
             .unwrap()
             .expect("lock after drop should succeed");
         drop(lock3);
+    }
+
+    #[test]
+    fn ensure_private_dir_0700_and_private_file_helpers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let nested = dir.path().join("a/b/c");
+        ensure_private_dir_0700(&nested).unwrap();
+        for p in [dir.path().join("a"), dir.path().join("a/b"), nested.clone()] {
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0o700 for {}", p.display());
+        }
+
+        // Insecure existing dir rejected.
+        let loose = dir.path().join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            ensure_private_dir_0700(&loose),
+            Err(SandboxError::PermissionDenied(_))
+        ));
+
+        // Symlinked dir rejected.
+        let link_dir = dir.path().join("link_dir");
+        symlink(&nested, &link_dir).unwrap();
+        assert!(matches!(
+            ensure_private_dir_0700(&link_dir),
+            Err(SandboxError::PathEscape(_))
+        ));
+
+        // Missing parent fails with NotFound on atomic write.
+        let missing_parent_file = dir.path().join("does-not-exist/file.json");
+        assert!(matches!(
+            write_private_file_0600_atomic(&missing_parent_file, b"{}", 64),
+            Err(SandboxError::NotFound(_))
+        ));
+
+        // Atomic write creates 0o600 file readable by read_owned_private_file.
+        let cfg = nested.join("config.json");
+        write_private_file_0600_atomic(&cfg, br#"{"ok":true}"#, 64).unwrap();
+        let mode = std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            read_owned_private_file(&cfg, 64, true).unwrap(),
+            br#"{"ok":true}"#
+        );
+
+        // 0o400 rejected when require_exact_0600=true, accepted when false.
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(matches!(
+            read_owned_private_file(&cfg, 64, true),
+            Err(SandboxError::PermissionDenied(_))
+        ));
+        assert_eq!(
+            read_owned_private_file(&cfg, 64, false).unwrap(),
+            br#"{"ok":true}"#
+        );
+
+        // 0o644 rejected in both modes.
+        std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            read_owned_private_file(&cfg, 64, false),
+            Err(SandboxError::PermissionDenied(_))
+        ));
+
+        // Symlinked parent rejected on read_owned_private_file.
+        assert!(matches!(
+            read_owned_private_file(&link_dir.join("config.json"), 64, false),
+            Err(SandboxError::PathEscape(_))
+        ));
+
+        // FIFO rejected without blocking on open_log_file_0600_append and read_owned_private_file.
+        let fifo = nested.join("log.fifo");
+        let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            open_log_file_0600_append(&fifo),
+            Err(SandboxError::NonRegularFile(_))
+        ));
+        assert!(matches!(
+            read_owned_private_file(&fifo, 64, false),
+            Err(SandboxError::NonRegularFile(_))
+        ));
+
+        // Regular log file created with 0o600 and tightened if previously 0o644.
+        let log_path = nested.join("aetherd.log");
+        {
+            use std::io::Write;
+            let mut f = open_log_file_0600_append(&log_path).unwrap();
+            f.write_all(b"line1\n").unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        {
+            use std::io::Write;
+            let mut f = open_log_file_0600_append(&log_path).unwrap();
+            f.write_all(b"line2\n").unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            "line1\nline2\n"
+        );
     }
 }

@@ -73,8 +73,8 @@ aether daemon shutdown
 
 | Crate | Contains | Uses |
 |---|---|---|
-| `aether-proto` | Wire types, framing, protocol version | |
-| `aether-sandbox` | `openat2` file access, bubblewrap, seccomp, cgroups | |
+| `aether-proto` | Wire types, framing, protocol version, `config.rs` (`FileConfig`, validators, strict `env` parser) | |
+| `aether-sandbox` | `openat2` file/private-file access, bubblewrap, seccomp, cgroups, `daemon_ctl.rs`, `tty.rs` | |
 | `aether-kernel` | Policy: capabilities, budgets, scheduling, VCM, swarms, triggers, secret scrubbing | `aether-proto` |
 | `aetherd` | The daemon: socket, SQLite, model providers, HTTP, running sandboxes | the three above |
 | `aether-cli` | The `aether` binary | `aether-proto`, `aether-sandbox` |
@@ -120,7 +120,7 @@ Apply before you audit. In the other order, a failed audit write returns early a
 
 - Audit every refusal. Pass the error to `audit_if_sandbox_denied(…)` before you return it, including errors from path canonicalization. A bare `?` skips the audit. The function can lock the kernel, so don't call it while holding that lock.
 - A secret's value must never reach a response, the audit log, an event, a log line, an approval summary, `Debug` output, a prompt or a command line. Scrub text before truncating it, or a secret cut in half gets through.
-- No capability may overlap the state directory or the `auth_home` of a CLI profile, or allow writing to a directory that contains the daemon's config file or a program that it runs itself. Besides the grant, `verify_agent_cap` and `resolve_tool_cap_with_approval` check that on every use, so get a capability through one of them before you act on its paths. A path that comes without a capability, as in `SemFsIndex` and `DaemonBackup`, goes through `protected_paths().check(…)`.
+- No capability may overlap the state directory, active or sibling `env` files, or the `auth_home` of a CLI profile, or allow writing to a directory that contains the daemon's config file or a program that it runs itself. Besides the grant, `verify_agent_cap` and `resolve_tool_cap_with_approval` check that on every use, so get a capability through one of them before you act on its paths. A path that comes without a capability, as in `SemFsIndex` and `DaemonBackup`, goes through `protected_paths().check(…)`.
 - If the daemon runs another program outside the agents' sandbox, or reads another file that decides what it runs, add it to `guarded_paths` in `daemon/mod.rs`. Otherwise an agent that may write there can replace it. For the same reason, pass a file to a CLI sandbox with `CliSandboxSpec::files`, not through `/tmp`.
 - A vendor CLI may replace `@path` in its prompt with that file, even its own login and even with its tools switched off. `encode_stdin` escapes every `@`, so untrusted text must reach a CLI only through it.
 - The tools of `codex` are on by default. `CODEX_ARGS` and the list of models from `codex_models` leave it none. Before you support a newer version, compare `codex features list`, and check with a mock backend that its requests offer no tools. Use a made-up ChatGPT login for that: with an API key, it never offers the apps of a ChatGPT account.
@@ -163,7 +163,7 @@ A new variant or field breaks every exhaustive `match` and constructor, and the 
 1. Describe it in `ask_tool_definitions` (`daemon/tools.rs`).
 2. Normalize and check its arguments in the `match` at the top of `run_ask_tool`.
 3. Map it to a scope in the kernel's `resolve_tool_cap_with_approval`. Until then it's refused as an unknown tool.
-4. Write the summary an approver sees, in `canon_summary_args` and `format_redacted_summary`. Without it they see only the tool's name. Show paths, sizes and counts, never contents.
+4. Write the summary an approver sees, in `build_canon_summary_args` (`daemon/tools.rs`), `format_redacted_summary_raw`, and `scrub_and_clamp_summary` (`daemon/approval.rs`). Without it they see only the tool's name. Show paths, sizes and counts, never contents.
 5. Add its execution arm. Audit the run as `ToolExec` and count it in `tools_executed`, as `execute_fs_read` does. `run_ask_tool` has already charged its rate limits by then, unless you exempt it in `charge_here` because its executor charges them.
 6. Return failures to the model with `format_tool_error`.
 

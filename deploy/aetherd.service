@@ -1,30 +1,25 @@
-# AetherOS v5.0 hardened systemd --user service unit
+# AetherOS v6.0 hardened systemd --user service unit
 # Install:
 #   mkdir -p ~/.config/systemd/user ~/.config/aetheros
 #   cp deploy/aetherd.service ~/.config/systemd/user/aetherd.service
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now aetherd.service
-# Optional config/secrets env (chmod 0600 ~/.config/aetheros/env):
-#   # Preferred v5.0 multi-provider config (file must be 0600):
-#   AETHER_CONFIG=/path/to/config.json
-#   # Referenced by ProviderProfileConfig.api_key_env in config.json:
-#   # OPENAI_API_KEY=...
-#   # Or legacy single-provider settings:
-#   AETHER_LLM_BASE_URL=https://api.example.com/v1
-#   AETHER_LLM_API_KEY=...
-#   AETHER_LLM_MODEL=gpt-4o-mini
-#   # Only for a model that thinks before it answers:
-#   AETHER_LLM_EFFORT=medium
+# Configuration & secrets (both must be mode 0600 inside 0700 ~/.config/aetheros):
+#   aetherd auto-discovers ~/.config/aetheros/config.json and sibling
+#   ~/.config/aetheros/env directly into its provider env_lookup closure
+#   (never exposed in /proc/<pid>/environ and never via EnvironmentFile=).
+#   Do NOT put AETHER_CONFIG=, AETHER_STATE_DIR=, AETHER_SOCKET=, or
+#   AETHER_ENV_FILE= inside the env file (parse_env_file forbids them).
+#   To override the config path, pass --config /path/to/config.json on ExecStart=.
 
 [Unit]
-Description=AetherOS v5.0 User-Space AI Kernel Daemon
+Description=AetherOS v6.0 User-Space AI Kernel Daemon
 Documentation=https://github.com/Jitheswar/aether-os
 After=default.target
 
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/aetherd --log-format json
-EnvironmentFile=-%h/.config/aetheros/env
 UMask=0077
 Restart=on-failure
 RestartSec=3

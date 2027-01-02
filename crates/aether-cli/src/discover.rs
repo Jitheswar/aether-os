@@ -152,7 +152,7 @@ pub fn discover_with(env: &DiscoverEnv) -> DiscoveryReport {
     }
 }
 
-fn is_omarchy_shim_dir(path: &Path) -> bool {
+pub(crate) fn is_omarchy_shim_dir(path: &Path) -> bool {
     let comps: Vec<&str> = path
         .components()
         .filter_map(|c| match c {
@@ -178,7 +178,7 @@ fn has_parent_dir_component(path: &Path) -> bool {
 
 /// Classifies a candidate binary after following symlinks to a real regular file.
 /// Returns `None` for non-executables, missing files, Omarchy shims, or non-regular files.
-fn probe_candidate_binary(candidate: &Path) -> Option<(PathBuf, &'static str)> {
+pub(crate) fn probe_candidate_binary(candidate: &Path) -> Option<(PathBuf, &'static str)> {
     if is_omarchy_shim_dir(candidate) {
         return None;
     }
@@ -259,7 +259,7 @@ fn discover_binaries(env: &DiscoverEnv) -> Vec<DiscoveredBinary> {
 /// Validates a candidate `auth_home` directory strictly read-only without `libc`:
 /// must be absolute, no `..` or `.pending`, not `/` or exact `$HOME`, symlink-free
 /// along all path components (`open_confined_dir`), a real directory, and mode `<= 0o700`.
-fn validate_candidate_auth_home(path: &Path, home: Option<&Path>) -> Result<(), String> {
+pub(crate) fn validate_candidate_auth_home(path: &Path, home: Option<&Path>) -> Result<(), String> {
     if !path.is_absolute() {
         return Err("path is not absolute".to_string());
     }
@@ -448,6 +448,20 @@ fn sanitize_profile_suffix(raw: &str) -> String {
             }
         })
         .collect()
+}
+
+/// Returns the relative login token file inside `auth_home` for a vendor CLI preset.
+pub(crate) fn login_file_for_preset(preset: &str) -> Option<&'static str> {
+    LOGIN_FILES
+        .iter()
+        .find(|(p, _, _)| p.eq_ignore_ascii_case(preset))
+        .map(|(_, _, file)| *file)
+}
+
+/// Checks whether a login file exists using `symlink_metadata` (never opening credentials).
+pub(crate) fn login_file_exists(auth_home: &Path, preset: &str) -> Option<bool> {
+    let rel = login_file_for_preset(preset)?;
+    Some(fs::symlink_metadata(auth_home.join(rel)).is_ok())
 }
 
 /// Warns if there is no login file. Only looks whether it exists.

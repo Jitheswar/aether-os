@@ -1,5 +1,14 @@
+mod chat;
+mod config_edit;
+mod daemon_ctl;
 mod discover;
 mod format;
+mod init;
+mod presets;
+mod provider_ctl;
+mod resolve;
+mod status;
+mod tui;
 
 use aether_proto::{
     read_frame, write_frame, AgentId, AgentRole, ApprovalDecision, ApprovalId, ApprovalStatus,
@@ -11,7 +20,7 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use tokio::net::UnixStream;
 use tokio::signal::unix::{signal, SignalKind};
@@ -44,6 +53,13 @@ struct Cli {
 enum Command {
     /// Check daemon health and status
     Ping,
+    /// Interactive onboarding wizard for config.json and 0600 env setup
+    Init(init::InitArgs),
+    /// Single-glance dashboard over daemon health, providers, agents, and approvals
+    Status,
+    /// Interactive chat shell (alias: shell)
+    #[command(visible_alias = "shell")]
+    Chat(chat::ChatArgs),
     /// Run host sandbox and optional live daemon diagnostics
     Doctor {
         /// Override bubblewrap binary path for host probe
@@ -60,7 +76,7 @@ enum Command {
     },
     /// Send a prompt turn to an agent
     Ask {
-        agent_id: Uuid,
+        agent_id: String,
         prompt: String,
         #[arg(long)]
         max_steps: Option<u32>,
@@ -93,7 +109,7 @@ enum Command {
     },
     /// Execute a sandboxed subprocess with a capability
     Exec {
-        agent_id: Uuid,
+        agent_id: String,
         #[arg(long)]
         cap: Uuid,
         #[arg(long)]
@@ -159,48 +175,48 @@ enum AgentCommand {
     Spawn(AgentSpawnArgs),
     List,
     Inspect {
-        agent_id: Uuid,
+        agent_id: String,
     },
     Pause {
-        agent_id: Uuid,
+        agent_id: String,
     },
     Resume {
-        agent_id: Uuid,
+        agent_id: String,
     },
     Kill {
-        agent_id: Uuid,
+        agent_id: String,
     },
     /// Create a checkpoint of an agent's resident VCM state
     Checkpoint {
-        agent_id: Uuid,
+        agent_id: String,
         #[arg(long)]
         label: String,
     },
     /// List checkpoints for an agent
     Checkpoints {
-        agent_id: Uuid,
+        agent_id: String,
     },
     /// Delete a checkpoint for an agent
     CheckpointDelete {
-        agent_id: Uuid,
-        checkpoint_id: Uuid,
+        agent_id: String,
+        checkpoint_id: String,
     },
     /// Rewind an agent linearly to a checkpoint
     Rewind {
-        agent_id: Uuid,
-        checkpoint_id: Uuid,
+        agent_id: String,
+        checkpoint_id: String,
     },
     /// Fork an independent root Elephant from an agent or checkpoint
     Fork(AgentForkArgs),
     /// Change the model or the effort of an agent, from its next turn on
     SetModel {
-        agent_id: Uuid,
+        agent_id: String,
         #[command(flatten)]
         choice: ModelArgs,
     },
     /// Increase a quiescent root Elephant's token budget (optionally reviving Preempted -> Ready)
     TopUp {
-        agent_id: Uuid,
+        agent_id: String,
         #[arg(long)]
         add_tokens: u64,
         #[arg(long)]
@@ -215,7 +231,7 @@ enum AgentCommand {
     },
     /// Atomically delegate a task to an ephemeral read-only Goldfish child
     Delegate {
-        parent_id: Uuid,
+        parent_id: String,
         #[arg(long)]
         cap: Option<Uuid>,
         #[arg(long)]
@@ -242,7 +258,7 @@ enum AgentCommand {
     #[command(group(ArgGroup::new("tasks_input").required(true).multiple(false)))]
     DelegateSwarm {
         #[arg(long)]
-        parent: Uuid,
+        parent: String,
         #[arg(long)]
         swarm: Option<Uuid>,
         #[arg(long)]
@@ -446,16 +462,24 @@ impl ScopeFlags {
 struct AgentSpawnArgs {
     #[arg(long)]
     name: String,
-    #[arg(long, value_enum)]
-    role: RoleArg,
+    #[arg(long, value_enum, required_unless_present = "preset")]
+    role: Option<RoleArg>,
+    #[arg(long, value_enum, conflicts_with = "role")]
+    preset: Option<presets::PresetKind>,
     #[arg(long)]
-    parent: Option<Uuid>,
+    workspace: Option<PathBuf>,
+    #[arg(long)]
+    no_approval: bool,
+    #[arg(long = "exec-bin")]
+    exec_bin: Vec<PathBuf>,
+    #[arg(long)]
+    parent: Option<String>,
     #[arg(long, default_value = "")]
     system_prompt: String,
-    #[arg(long, default_value_t = 4096)]
-    token_budget: u64,
-    #[arg(long, default_value_t = 8192)]
-    max_context: u32,
+    #[arg(long)]
+    token_budget: Option<u64>,
+    #[arg(long)]
+    max_context: Option<u32>,
     #[arg(long, default_value_t = 100)]
     priority: u8,
     #[arg(long, default_value_t = 3600)]
@@ -474,9 +498,9 @@ struct AgentSpawnArgs {
 
 #[derive(Debug, Args)]
 struct AgentForkArgs {
-    source_agent_id: Uuid,
+    source_agent_id: String,
     #[arg(long)]
-    checkpoint: Option<Uuid>,
+    checkpoint: Option<String>,
     #[arg(long)]
     name: String,
     #[arg(long)]
@@ -740,7 +764,7 @@ impl SingleScopeArgs {
 #[derive(Debug, Subcommand)]
 enum CapCommand {
     Grant {
-        agent_id: Uuid,
+        agent_id: String,
         #[command(flatten)]
         scope: SingleScopeArgs,
         #[arg(long)]
@@ -753,7 +777,7 @@ enum CapCommand {
     Attenuate {
         parent_cap_id: Uuid,
         #[arg(long)]
-        to: Uuid,
+        to: String,
         #[command(flatten)]
         scope: SingleScopeArgs,
         #[arg(long)]
@@ -768,20 +792,20 @@ enum CapCommand {
     },
     List {
         #[arg(long)]
-        agent: Option<Uuid>,
+        agent: Option<String>,
     },
 }
 
 #[derive(Debug, Subcommand)]
 enum FsCommand {
     Read {
-        agent_id: Uuid,
+        agent_id: String,
         #[arg(long)]
         cap: Uuid,
         rel_path: String,
     },
     Write {
-        agent_id: Uuid,
+        agent_id: String,
         #[arg(long)]
         cap: Uuid,
         rel_path: String,
@@ -793,7 +817,7 @@ enum FsCommand {
 #[derive(Debug, Subcommand)]
 enum NetCommand {
     Fetch {
-        agent_id: Uuid,
+        agent_id: String,
         #[arg(long)]
         cap: Uuid,
         #[arg(long, value_enum, default_value_t = HttpMethodArg::Get)]
@@ -816,7 +840,7 @@ enum SwarmCommand {
         #[arg(long)]
         name: String,
         #[arg(long)]
-        coordinator: Uuid,
+        coordinator: String,
         #[arg(long)]
         max_members: Option<u32>,
         #[arg(long)]
@@ -828,7 +852,7 @@ enum SwarmCommand {
         #[arg(long)]
         swarm: Uuid,
         #[arg(long)]
-        agent: Uuid,
+        agent: String,
         #[arg(long)]
         role_label: Option<String>,
     },
@@ -836,7 +860,7 @@ enum SwarmCommand {
         #[arg(long)]
         swarm: Uuid,
         #[arg(long)]
-        agent: Uuid,
+        agent: String,
     },
     List,
     Inspect {
@@ -846,7 +870,7 @@ enum SwarmCommand {
         #[arg(long)]
         swarm: Uuid,
         #[arg(long)]
-        agent: Uuid,
+        agent: String,
         #[arg(long)]
         body: String,
         #[arg(long)]
@@ -858,7 +882,7 @@ enum SwarmCommand {
         #[arg(long)]
         swarm: Uuid,
         #[arg(long)]
-        agent: Option<Uuid>,
+        agent: Option<String>,
         #[arg(long)]
         cap: Option<Uuid>,
         #[arg(long, default_value_t = 0)]
@@ -873,7 +897,7 @@ enum SwarmCommand {
     Close {
         swarm_id: Uuid,
         #[arg(long)]
-        agent: Option<Uuid>,
+        agent: Option<String>,
     },
 }
 
@@ -892,7 +916,7 @@ enum SemfsCommand {
         root_path: PathBuf,
     },
     Query {
-        agent_id: Uuid,
+        agent_id: String,
         query: String,
         #[arg(long, default_value_t = 10)]
         top_k: usize,
@@ -902,14 +926,14 @@ enum SemfsCommand {
 #[derive(Debug, Subcommand)]
 enum VcmCommand {
     Inspect {
-        agent_id: Uuid,
+        agent_id: String,
     },
     FaultIn {
-        agent_id: Uuid,
+        agent_id: String,
         page_id: Uuid,
     },
     Compact {
-        agent_id: Uuid,
+        agent_id: String,
         #[arg(long)]
         preserve_recent: Option<usize>,
         #[arg(long)]
@@ -923,17 +947,17 @@ enum VcmCommand {
 enum ApprovalCommand {
     List {
         #[arg(long)]
-        agent: Option<Uuid>,
+        agent: Option<String>,
         #[arg(long, value_enum)]
         status: Option<ApprovalStatusArg>,
     },
     Approve {
-        approval_id: Uuid,
+        approval_id: String,
         #[arg(long)]
         note: Option<String>,
     },
     Deny {
-        approval_id: Uuid,
+        approval_id: String,
         #[arg(long)]
         note: Option<String>,
     },
@@ -944,7 +968,7 @@ enum TriggerCommand {
     Create(TriggerCreateArgs),
     List {
         #[arg(long)]
-        agent: Option<Uuid>,
+        agent: Option<String>,
     },
     Pause {
         trigger_id: Uuid,
@@ -961,7 +985,7 @@ enum TriggerCommand {
 #[command(group(ArgGroup::new("trigger_kind").required(true).multiple(false)))]
 struct TriggerCreateArgs {
     #[arg(long)]
-    agent: Uuid,
+    agent: String,
     #[arg(long)]
     name: String,
     #[arg(long, group = "trigger_kind")]
@@ -1001,7 +1025,7 @@ enum AuditCommand {
     /// Filtered read-only query against audit.db
     Query {
         #[arg(long)]
-        agent: Option<Uuid>,
+        agent: Option<String>,
         #[arg(long)]
         event_type: Option<String>,
         #[arg(long)]
@@ -1046,10 +1070,103 @@ enum ProviderCommand {
     List,
     /// Find installed vendor CLIs and their logins, and suggest a config.json (changes nothing)
     Discover,
+    /// Add or update a provider profile in 0600 config.json
+    Add {
+        name: String,
+        #[arg(long)]
+        kind: String,
+        #[command(flatten)]
+        profile: Box<provider_ctl::ProviderProfileArgs>,
+        #[arg(long, conflicts_with_all = ["api_key_stdin", "api_key_from_env"])]
+        api_key_prompt: bool,
+        #[arg(long)]
+        fallback_provider: Option<String>,
+        #[arg(long)]
+        fallback_model: Option<String>,
+        #[arg(long)]
+        set_default: bool,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+    },
+    /// Remove a provider profile from 0600 config.json
+    Remove {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        new_default: Option<String>,
+    },
+    /// Switch default_provider in 0600 config.json
+    Default {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Run interactive vendor CLI login inside dedicated 0700 auth_home
+    Login {
+        name: String,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Validate provider configuration (zero inference quota unless --live)
+    Test {
+        name: Option<String>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        live: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 enum DaemonCommand {
+    /// Start aetherd (detached by default)
+    Start {
+        #[arg(long, conflicts_with = "no_config")]
+        config: Option<PathBuf>,
+        #[arg(long, conflicts_with = "no_config")]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        no_config: bool,
+        #[arg(long)]
+        foreground: bool,
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[arg(long)]
+        aetherd_bin: Option<PathBuf>,
+    },
+    /// Stop a running aetherd (RPC shutdown first, optional --force pidfd signal)
+    Stop {
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Probe local aetherd service status (exit 0 if running+healthy, 1 otherwise)
+    Status,
+    /// Stop and restart aetherd
+    Restart {
+        #[arg(long, conflicts_with = "no_config")]
+        config: Option<PathBuf>,
+        #[arg(long, conflicts_with = "no_config")]
+        env_file: Option<PathBuf>,
+        #[arg(long)]
+        no_config: bool,
+        #[arg(long)]
+        timeout_ms: Option<u64>,
+        #[arg(long)]
+        force: bool,
+        #[arg(long)]
+        aetherd_bin: Option<PathBuf>,
+    },
     Health,
     Metrics {
         #[arg(long)]
@@ -1081,17 +1198,7 @@ impl CliError {
     fn format(&self, json: bool) -> String {
         match self {
             Self::Protocol(err) => format::format_error(err, json),
-            Self::Connect(msg) => {
-                if json {
-                    let proto = ProtocolError {
-                        code: ErrorCode::Internal,
-                        message: msg.clone(),
-                    };
-                    format::format_error(&proto, true)
-                } else {
-                    format!("connection error: {msg}")
-                }
-            }
+            Self::Connect(msg) => format::format_connect_error(msg, json),
         }
     }
 }
@@ -1250,38 +1357,223 @@ fn resolve_socket_path(cli: &Cli) -> Result<PathBuf, CliError> {
     )
 }
 
+fn parse_uuid_field(raw: &str, label: &str) -> Result<Uuid, CliError> {
+    Uuid::parse_str(raw).map_err(|e| {
+        CliError::Protocol(ProtocolError {
+            code: ErrorCode::InvalidRequest,
+            message: format!("invalid {label} UUID '{raw}': {e}"),
+        })
+    })
+}
+
+async fn resolve_command_targets(
+    socket_path: &Path,
+    command: &mut Command,
+) -> Result<(), CliError> {
+    match command {
+        Command::Ask { agent_id, .. }
+        | Command::Exec { agent_id, .. }
+        | Command::Semfs {
+            command: SemfsCommand::Query { agent_id, .. },
+        }
+        | Command::Vcm {
+            command:
+                VcmCommand::Inspect { agent_id }
+                | VcmCommand::FaultIn { agent_id, .. }
+                | VcmCommand::Compact { agent_id, .. },
+        }
+        | Command::Fs {
+            command: FsCommand::Read { agent_id, .. } | FsCommand::Write { agent_id, .. },
+        }
+        | Command::Net {
+            command: NetCommand::Fetch { agent_id, .. },
+        }
+        | Command::Cap {
+            command: CapCommand::Grant { agent_id, .. },
+        } => {
+            resolve::resolve_agent_in_place(socket_path, agent_id, true).await?;
+        }
+        Command::Cap {
+            command: CapCommand::Attenuate { to, .. },
+        } => {
+            resolve::resolve_agent_in_place(socket_path, to, true).await?;
+        }
+        Command::Cap {
+            command: CapCommand::List { agent },
+        }
+        | Command::Approval {
+            command: ApprovalCommand::List { agent, .. },
+        }
+        | Command::Trigger {
+            command: TriggerCommand::List { agent },
+        }
+        | Command::Audit {
+            command: AuditCommand::Query { agent, .. },
+        } => {
+            resolve::resolve_opt_agent(socket_path, agent, false).await?;
+        }
+        Command::Approval {
+            command:
+                ApprovalCommand::Approve { approval_id, .. } | ApprovalCommand::Deny { approval_id, .. },
+        } => {
+            let id = resolve::resolve_approval(socket_path, approval_id, true).await?;
+            *approval_id = id.0.to_string();
+        }
+        Command::Trigger {
+            command: TriggerCommand::Create(args),
+        } => {
+            resolve::resolve_agent_in_place(socket_path, &mut args.agent, true).await?;
+        }
+        Command::Swarm { command } => match command {
+            SwarmCommand::Create { coordinator, .. } => {
+                resolve::resolve_agent_in_place(socket_path, coordinator, true).await?;
+            }
+            SwarmCommand::Join { agent, .. }
+            | SwarmCommand::Leave { agent, .. }
+            | SwarmCommand::Post { agent, .. } => {
+                resolve::resolve_agent_in_place(socket_path, agent, true).await?;
+            }
+            SwarmCommand::Read { agent, .. } | SwarmCommand::Close { agent, .. } => {
+                resolve::resolve_opt_agent(socket_path, agent, false).await?;
+            }
+            SwarmCommand::List | SwarmCommand::Inspect { .. } => {}
+        },
+        Command::Agent { command } => match command {
+            AgentCommand::Spawn(args) => {
+                resolve::resolve_opt_agent(socket_path, &mut args.parent, true).await?;
+            }
+            AgentCommand::Inspect { agent_id } | AgentCommand::Checkpoints { agent_id } => {
+                resolve::resolve_agent_in_place(socket_path, agent_id, false).await?;
+            }
+            AgentCommand::Pause { agent_id }
+            | AgentCommand::Resume { agent_id }
+            | AgentCommand::Kill { agent_id }
+            | AgentCommand::Checkpoint { agent_id, .. }
+            | AgentCommand::SetModel { agent_id, .. }
+            | AgentCommand::TopUp { agent_id, .. } => {
+                resolve::resolve_agent_in_place(socket_path, agent_id, true).await?;
+            }
+            AgentCommand::CheckpointDelete {
+                agent_id,
+                checkpoint_id,
+            }
+            | AgentCommand::Rewind {
+                agent_id,
+                checkpoint_id,
+            } => {
+                resolve::resolve_agent_in_place(socket_path, agent_id, true).await?;
+                let aid = AgentId(parse_uuid_field(agent_id, "agent")?);
+                let cp = resolve::resolve_checkpoint(socket_path, aid, checkpoint_id).await?;
+                *checkpoint_id = cp.0.to_string();
+            }
+            AgentCommand::Fork(args) => {
+                resolve::resolve_agent_in_place(socket_path, &mut args.source_agent_id, true)
+                    .await?;
+                if let Some(ref mut cp_raw) = args.checkpoint {
+                    let aid = AgentId(parse_uuid_field(&args.source_agent_id, "source agent")?);
+                    let cp = resolve::resolve_checkpoint(socket_path, aid, cp_raw).await?;
+                    *cp_raw = cp.0.to_string();
+                }
+            }
+            AgentCommand::Delegate { parent_id, .. } => {
+                resolve::resolve_agent_in_place(socket_path, parent_id, true).await?;
+            }
+            AgentCommand::DelegateSwarm { parent, .. } => {
+                resolve::resolve_agent_in_place(socket_path, parent, true).await?;
+            }
+            AgentCommand::List | AgentCommand::Prune { .. } => {}
+        },
+        _ => {}
+    }
+    Ok(())
+}
+
 fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
     let req = match command {
         Command::Ping => SyscallRequest::Ping,
-        Command::Doctor { .. } => {
+        Command::Init(_) | Command::Status | Command::Chat(_) | Command::Doctor { .. } => {
             return Err(CliError::Protocol(ProtocolError {
                 code: ErrorCode::InvalidRequest,
-                message: "doctor is executed locally, not as a single syscall".to_string(),
+                message: "command is executed locally, not as a single syscall".to_string(),
             }));
         }
         Command::Agent { command } => match command {
             AgentCommand::Spawn(args) => {
-                let initial_scopes = args.scopes.into_scopes().map_err(CliError::Protocol)?;
-                let path_bounds = if args.path_bound.is_empty() {
-                    None
+                let parent_id = args
+                    .parent
+                    .as_deref()
+                    .map(|s| parse_uuid_field(s, "parent").map(AgentId))
+                    .transpose()?;
+                let extra_scopes = args.scopes.into_scopes().map_err(CliError::Protocol)?;
+                if let Some(preset) = args.preset {
+                    let expanded = presets::expand_preset(presets::PresetInput {
+                        preset,
+                        workspace: args.workspace,
+                        parent_id,
+                        no_approval: args.no_approval,
+                        require_approval: args.require_approval,
+                        exec_bins: args.exec_bin,
+                        token_budget: args.token_budget,
+                        max_context_tokens: args.max_context,
+                        max_calls_per_minute: args.max_calls_per_minute,
+                        extra_scopes,
+                        extra_path_bounds: args.path_bound,
+                    })
+                    .map_err(CliError::Protocol)?;
+                    for w in &expanded.warnings {
+                        eprintln!("{w}");
+                    }
+                    presets::build_preset_spawn_request(
+                        args.name,
+                        parent_id,
+                        args.system_prompt,
+                        args.priority,
+                        args.ttl_secs,
+                        args.choice.model,
+                        args.choice.effort,
+                        expanded,
+                    )
                 } else {
-                    Some(args.path_bound)
-                };
-                SyscallRequest::SpawnAgent {
-                    name: args.name,
-                    role: args.role.into(),
-                    parent_id: args.parent.map(AgentId),
-                    system_prompt: args.system_prompt,
-                    token_budget: args.token_budget,
-                    max_context_tokens: Some(args.max_context),
-                    priority: Some(args.priority),
-                    initial_scopes,
-                    path_bounds,
-                    ttl_secs: Some(args.ttl_secs),
-                    require_approval: args.require_approval,
-                    model: args.choice.model,
-                    effort: args.choice.effort,
-                    max_calls_per_minute: args.max_calls_per_minute,
+                    if args.no_approval {
+                        return Err(CliError::Protocol(ProtocolError {
+                            code: ErrorCode::InvalidRequest,
+                            message: "--no-approval is only valid with --preset coder".to_string(),
+                        }));
+                    }
+                    if !args.exec_bin.is_empty() {
+                        return Err(CliError::Protocol(ProtocolError {
+                            code: ErrorCode::InvalidRequest,
+                            message: "--exec-bin is only valid with --preset coder".to_string(),
+                        }));
+                    }
+                    let role = args.role.ok_or_else(|| {
+                        CliError::Protocol(ProtocolError {
+                            code: ErrorCode::InvalidRequest,
+                            message: "--role or --preset is required".to_string(),
+                        })
+                    })?;
+                    let path_bounds = if args.path_bound.is_empty() {
+                        None
+                    } else {
+                        Some(args.path_bound)
+                    };
+                    SyscallRequest::SpawnAgent {
+                        name: args.name,
+                        role: role.into(),
+                        parent_id,
+                        system_prompt: args.system_prompt,
+                        token_budget: args.token_budget.unwrap_or(4096),
+                        max_context_tokens: Some(args.max_context.unwrap_or(8192)),
+                        priority: Some(args.priority),
+                        initial_scopes: extra_scopes,
+                        approval_scopes: vec![],
+                        path_bounds,
+                        ttl_secs: Some(args.ttl_secs),
+                        require_approval: args.require_approval,
+                        model: args.choice.model,
+                        effort: args.choice.effort,
+                        max_calls_per_minute: args.max_calls_per_minute,
+                    }
                 }
             }
             AgentCommand::DelegateSwarm {
@@ -1293,6 +1585,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 tasks_file,
                 task_json,
             } => {
+                let parent_uuid = parse_uuid_field(&parent, "parent")?;
                 let mut tasks: Vec<SwarmTaskSpec> = Vec::new();
                 if let Some(tf) = tasks_file {
                     let raw = std::fs::read_to_string(&tf).map_err(|e| {
@@ -1319,7 +1612,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     tasks.push(spec);
                 }
                 SyscallRequest::DelegateSwarm {
-                    parent_agent_id: AgentId(parent),
+                    parent_agent_id: AgentId(parent_uuid),
                     cap_id: cap.map(CapId),
                     swarm_id: swarm.map(SwarmId),
                     workers_can_read,
@@ -1329,43 +1622,49 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             }
             AgentCommand::List => SyscallRequest::ListAgents,
             AgentCommand::Inspect { agent_id } => SyscallRequest::InspectAgent {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
             },
             AgentCommand::Pause { agent_id } => SyscallRequest::PauseAgent {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
             },
             AgentCommand::Resume { agent_id } => SyscallRequest::ResumeAgent {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
             },
             AgentCommand::Kill { agent_id } => SyscallRequest::KillAgent {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
             },
             AgentCommand::Checkpoint { agent_id, label } => SyscallRequest::AgentCheckpoint {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 label,
             },
             AgentCommand::Checkpoints { agent_id } => SyscallRequest::AgentCheckpointList {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
             },
             AgentCommand::CheckpointDelete {
                 agent_id,
                 checkpoint_id,
             } => SyscallRequest::AgentCheckpointDelete {
-                agent_id: AgentId(agent_id),
-                checkpoint_id: CheckpointId(checkpoint_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
+                checkpoint_id: CheckpointId(parse_uuid_field(&checkpoint_id, "checkpoint")?),
             },
             AgentCommand::Rewind {
                 agent_id,
                 checkpoint_id,
             } => SyscallRequest::AgentRewind {
-                agent_id: AgentId(agent_id),
-                checkpoint_id: CheckpointId(checkpoint_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
+                checkpoint_id: CheckpointId(parse_uuid_field(&checkpoint_id, "checkpoint")?),
             },
             AgentCommand::Fork(args) => {
+                let source_uuid = parse_uuid_field(&args.source_agent_id, "source agent")?;
+                let cp_uuid = args
+                    .checkpoint
+                    .as_deref()
+                    .map(|s| parse_uuid_field(s, "checkpoint").map(CheckpointId))
+                    .transpose()?;
                 let initial_scopes = args.scopes.into_scopes().map_err(CliError::Protocol)?;
                 SyscallRequest::AgentFork {
-                    source_agent_id: AgentId(args.source_agent_id),
-                    checkpoint_id: args.checkpoint.map(CheckpointId),
+                    source_agent_id: AgentId(source_uuid),
+                    checkpoint_id: cp_uuid,
                     name: args.name,
                     token_budget: args.token_budget,
                     priority: args.priority,
@@ -1378,7 +1677,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 }
             }
             AgentCommand::SetModel { agent_id, choice } => SyscallRequest::AgentSetModel {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 model: choice.model,
                 effort: choice.effort,
             },
@@ -1387,7 +1686,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 add_tokens,
                 resume_if_preempted,
             } => SyscallRequest::AgentTopUpBudget {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 add_tokens,
                 resume_if_preempted,
             },
@@ -1412,7 +1711,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 choice,
                 prompt,
             } => SyscallRequest::DelegateGoldfish {
-                parent_agent_id: AgentId(parent_id),
+                parent_agent_id: AgentId(parse_uuid_field(&parent_id, "parent")?),
                 cap_id: cap.map(CapId),
                 name,
                 system_prompt,
@@ -1439,7 +1738,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             recall_k,
             choice,
         } => SyscallRequest::Ask {
-            agent_id: AgentId(agent_id),
+            agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
             prompt,
             max_steps,
             recall_query,
@@ -1455,7 +1754,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 require_approval,
                 max_calls_per_minute,
             } => SyscallRequest::CapGrant {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 scope: scope.into_scope().map_err(CliError::Protocol)?,
                 ttl_secs,
                 require_approval,
@@ -1470,7 +1769,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 max_calls_per_minute,
             } => SyscallRequest::CapAttenuate {
                 parent_cap_id: CapId(parent_cap_id),
-                target_agent_id: AgentId(to),
+                target_agent_id: AgentId(parse_uuid_field(&to, "target agent")?),
                 scope: scope.into_scope().map_err(CliError::Protocol)?,
                 ttl_secs,
                 require_approval,
@@ -1480,7 +1779,10 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 cap_id: CapId(cap_id),
             },
             CapCommand::List { agent } => SyscallRequest::CapList {
-                agent_id: agent.map(AgentId),
+                agent_id: agent
+                    .as_deref()
+                    .map(|s| parse_uuid_field(s, "agent").map(AgentId))
+                    .transpose()?,
             },
         },
         Command::Fs { command } => match command {
@@ -1489,7 +1791,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 cap,
                 rel_path,
             } => SyscallRequest::FsRead {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 cap_id: CapId(cap),
                 rel_path,
             },
@@ -1512,7 +1814,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     buf
                 };
                 SyscallRequest::FsWrite {
-                    agent_id: AgentId(agent_id),
+                    agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                     cap_id: CapId(cap),
                     rel_path,
                     content_utf8,
@@ -1536,7 +1838,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(CliError::Protocol)?;
                 SyscallRequest::HttpFetch {
-                    agent_id: AgentId(agent_id),
+                    agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                     cap_id: CapId(cap),
                     method: method.into(),
                     url,
@@ -1556,7 +1858,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 ttl_secs,
             } => SyscallRequest::SwarmCreate {
                 name,
-                coordinator_id: AgentId(coordinator),
+                coordinator_id: AgentId(parse_uuid_field(&coordinator, "coordinator")?),
                 max_members,
                 max_posts,
                 ttl_secs,
@@ -1567,12 +1869,12 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 role_label,
             } => SyscallRequest::SwarmJoin {
                 swarm_id: SwarmId(swarm),
-                agent_id: AgentId(agent),
+                agent_id: AgentId(parse_uuid_field(&agent, "agent")?),
                 role_label,
             },
             SwarmCommand::Leave { swarm, agent } => SyscallRequest::SwarmLeave {
                 swarm_id: SwarmId(swarm),
-                agent_id: AgentId(agent),
+                agent_id: AgentId(parse_uuid_field(&agent, "agent")?),
             },
             SwarmCommand::List => SyscallRequest::SwarmList,
             SwarmCommand::Inspect { swarm_id } => SyscallRequest::SwarmInspect {
@@ -1586,7 +1888,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 mentions,
             } => SyscallRequest::SwarmPost {
                 swarm_id: SwarmId(swarm),
-                agent_id: AgentId(agent),
+                agent_id: AgentId(parse_uuid_field(&agent, "agent")?),
                 cap_id: cap.map(CapId),
                 body,
                 mentions: if mentions.is_empty() {
@@ -1605,7 +1907,10 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 follow: _,
             } => SyscallRequest::SwarmRead {
                 swarm_id: SwarmId(swarm),
-                agent_id: agent.map(AgentId),
+                agent_id: agent
+                    .as_deref()
+                    .map(|s| parse_uuid_field(s, "agent").map(AgentId))
+                    .transpose()?,
                 cap_id: cap.map(CapId),
                 after_seq,
                 limit,
@@ -1613,7 +1918,10 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             },
             SwarmCommand::Close { swarm_id, agent } => SyscallRequest::SwarmClose {
                 swarm_id: SwarmId(swarm_id),
-                agent_id: agent.map(AgentId),
+                agent_id: agent
+                    .as_deref()
+                    .map(|s| parse_uuid_field(s, "agent").map(AgentId))
+                    .transpose()?,
             },
         },
         Command::Exec {
@@ -1631,7 +1939,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
             })?;
             let args = iter.collect();
             SyscallRequest::Exec {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 cap_id: CapId(cap),
                 bin,
                 args,
@@ -1645,17 +1953,17 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 query,
                 top_k,
             } => SyscallRequest::SemFsQuery {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 query,
                 top_k: Some(top_k),
             },
         },
         Command::Vcm { command } => match command {
             VcmCommand::Inspect { agent_id } => SyscallRequest::VcmInspect {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
             },
             VcmCommand::FaultIn { agent_id, page_id } => SyscallRequest::VcmFaultIn {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 page_id: PageId(page_id),
             },
             VcmCommand::Compact {
@@ -1664,7 +1972,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 max_summary_tokens,
                 choice,
             } => SyscallRequest::VcmCompact {
-                agent_id: AgentId(agent_id),
+                agent_id: AgentId(parse_uuid_field(&agent_id, "agent")?),
                 preserve_recent_pages: preserve_recent,
                 max_summary_tokens,
                 model: choice.model,
@@ -1673,16 +1981,19 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
         },
         Command::Approval { command } => match command {
             ApprovalCommand::List { agent, status } => SyscallRequest::ApprovalList {
-                agent_id: agent.map(AgentId),
+                agent_id: agent
+                    .as_deref()
+                    .map(|s| parse_uuid_field(s, "agent").map(AgentId))
+                    .transpose()?,
                 status: status.map(Into::into),
             },
             ApprovalCommand::Approve { approval_id, note } => SyscallRequest::ApprovalDecide {
-                approval_id: ApprovalId(approval_id),
+                approval_id: ApprovalId(parse_uuid_field(&approval_id, "approval")?),
                 decision: ApprovalDecision::Approved,
                 note,
             },
             ApprovalCommand::Deny { approval_id, note } => SyscallRequest::ApprovalDecide {
-                approval_id: ApprovalId(approval_id),
+                approval_id: ApprovalId(parse_uuid_field(&approval_id, "approval")?),
                 decision: ApprovalDecision::Denied,
                 note,
             },
@@ -1702,7 +2013,7 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                     }));
                 };
                 SyscallRequest::TriggerCreate {
-                    agent_id: AgentId(args.agent),
+                    agent_id: AgentId(parse_uuid_field(&args.agent, "agent")?),
                     name: args.name,
                     kind,
                     prompt: args.prompt,
@@ -1712,7 +2023,10 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 }
             }
             TriggerCommand::List { agent } => SyscallRequest::TriggerList {
-                agent_id: agent.map(AgentId),
+                agent_id: agent
+                    .as_deref()
+                    .map(|s| parse_uuid_field(s, "agent").map(AgentId))
+                    .transpose()?,
             },
             TriggerCommand::Pause { trigger_id } => SyscallRequest::TriggerSetState {
                 trigger_id: TriggerId(trigger_id),
@@ -1761,7 +2075,10 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 after_seq,
                 limit,
             } => SyscallRequest::AuditQuery {
-                agent_id: agent.map(AgentId),
+                agent_id: agent
+                    .as_deref()
+                    .map(|s| parse_uuid_field(s, "agent").map(AgentId))
+                    .transpose()?,
                 event_type,
                 since_ms,
                 until_ms,
@@ -1800,10 +2117,11 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
         },
         Command::Provider { command } => match command {
             ProviderCommand::List => SyscallRequest::ProviderList,
-            ProviderCommand::Discover => {
+            _ => {
                 return Err(CliError::Protocol(ProtocolError {
                     code: ErrorCode::InvalidRequest,
-                    message: "provider discover is executed locally, not as a syscall".to_string(),
+                    message: "provider subcommand is executed locally, not as a syscall"
+                        .to_string(),
                 }));
             }
         },
@@ -1815,13 +2133,20 @@ fn build_request(command: Command) -> Result<SyscallRequest, CliError> {
                 SyscallRequest::DaemonVerifyBackup { target_dir }
             }
             DaemonCommand::Shutdown => SyscallRequest::DaemonShutdown,
+            _ => {
+                return Err(CliError::Protocol(ProtocolError {
+                    code: ErrorCode::InvalidRequest,
+                    message: "daemon lifecycle command is executed locally, not as a syscall"
+                        .to_string(),
+                }));
+            }
         },
     };
     Ok(req)
 }
 
 async fn send_request(
-    socket_path: &PathBuf,
+    socket_path: &Path,
     syscall: SyscallRequest,
 ) -> Result<ResponsePayload, CliError> {
     let mut stream = UnixStream::connect(socket_path).await.map_err(|e| {
@@ -1930,7 +2255,7 @@ async fn run_doctor(
 }
 
 async fn run_events_follow(
-    socket_path: &PathBuf,
+    socket_path: &Path,
     mut after_seq: u64,
     limit: usize,
     wait_ms: u64,
@@ -1982,7 +2307,7 @@ async fn run_events_follow(
 
 #[allow(clippy::too_many_arguments)]
 async fn run_swarm_follow(
-    socket_path: &PathBuf,
+    socket_path: &Path,
     swarm_id: SwarmId,
     agent_id: Option<AgentId>,
     cap_id: Option<CapId>,
@@ -2042,7 +2367,7 @@ async fn run_swarm_follow(
     }
 }
 
-async fn run(cli: Cli) -> Result<u8, CliError> {
+async fn run(mut cli: Cli) -> Result<u8, CliError> {
     if let Command::Doctor {
         bwrap_bin,
         systemd_run_bin,
@@ -2051,17 +2376,197 @@ async fn run(cli: Cli) -> Result<u8, CliError> {
         return run_doctor(&cli, bwrap_bin.clone(), systemd_run_bin.clone()).await;
     }
 
-    if let Command::Provider {
-        command: ProviderCommand::Discover,
-    } = &cli.command
-    {
-        let report = discover::discover_from_env();
-        println!("{}", report.format(cli.json));
-        return Ok(0);
+    if let Command::Init(args) = cli.command {
+        return init::run_init(args, cli.socket, cli.state_dir, cli.json).await;
+    }
+
+    if let Command::Provider { command } = cli.command {
+        return match command {
+            ProviderCommand::Discover => {
+                let report = discover::discover_from_env();
+                println!("{}", report.format(cli.json));
+                Ok(0)
+            }
+            ProviderCommand::Add {
+                name,
+                kind,
+                profile,
+                api_key_prompt,
+                fallback_provider,
+                fallback_model,
+                set_default,
+                config,
+                env_file,
+            } => provider_ctl::run_provider_add(
+                name,
+                kind,
+                *profile,
+                api_key_prompt,
+                fallback_provider,
+                fallback_model,
+                set_default,
+                config,
+                env_file,
+                cli.socket,
+                cli.state_dir,
+                cli.json,
+            ),
+            ProviderCommand::Remove {
+                name,
+                config,
+                new_default,
+            } => provider_ctl::run_provider_remove(name, new_default, config, cli.json),
+            ProviderCommand::Default { name, config } => {
+                provider_ctl::run_provider_default(name, config, cli.json)
+            }
+            ProviderCommand::Login {
+                name,
+                config,
+                no_browser,
+            } => provider_ctl::run_provider_login(
+                name,
+                config,
+                no_browser,
+                cli.socket,
+                cli.state_dir,
+            ),
+            ProviderCommand::Test {
+                name,
+                config,
+                env_file,
+                live,
+            } => {
+                provider_ctl::run_provider_test(
+                    name,
+                    config,
+                    env_file,
+                    live,
+                    cli.socket,
+                    cli.state_dir,
+                    cli.json,
+                )
+                .await
+            }
+            ProviderCommand::List => {
+                let socket_path = resolve_socket_path_with(
+                    cli.socket,
+                    cli.state_dir,
+                    env_path_non_empty("AETHER_SOCKET"),
+                    env_path_non_empty("AETHER_STATE_DIR"),
+                    env_path_non_empty("XDG_STATE_HOME"),
+                    env_path_non_empty("HOME"),
+                )?;
+                let payload = send_request(&socket_path, SyscallRequest::ProviderList).await?;
+                println!("{}", format::format_response(&payload, cli.json));
+                Ok(0)
+            }
+        };
+    }
+
+    if let Command::Daemon { command } = cli.command {
+        return match command {
+            DaemonCommand::Start {
+                config,
+                env_file,
+                no_config,
+                foreground,
+                log_file,
+                timeout_ms,
+                aetherd_bin,
+            } => {
+                daemon_ctl::run_daemon_start(daemon_ctl::DaemonStartOpts {
+                    cli_socket: cli.socket,
+                    cli_state_dir: cli.state_dir,
+                    config,
+                    env_file,
+                    no_config,
+                    foreground,
+                    log_file,
+                    timeout_ms,
+                    aetherd_bin,
+                    json: cli.json,
+                })
+                .await
+            }
+            DaemonCommand::Stop { timeout_ms, force } => {
+                daemon_ctl::run_daemon_stop(cli.socket, cli.state_dir, timeout_ms, force, cli.json)
+                    .await
+            }
+            DaemonCommand::Status => {
+                daemon_ctl::run_daemon_status(cli.socket, cli.state_dir, cli.json).await
+            }
+            DaemonCommand::Restart {
+                config,
+                env_file,
+                no_config,
+                timeout_ms,
+                force,
+                aetherd_bin,
+            } => {
+                daemon_ctl::run_daemon_restart(
+                    daemon_ctl::DaemonStartOpts {
+                        cli_socket: cli.socket,
+                        cli_state_dir: cli.state_dir,
+                        config,
+                        env_file,
+                        no_config,
+                        foreground: false,
+                        log_file: None,
+                        timeout_ms,
+                        aetherd_bin,
+                        json: cli.json,
+                    },
+                    force,
+                )
+                .await
+            }
+            other => {
+                let socket_path = resolve_socket_path_with(
+                    cli.socket,
+                    cli.state_dir,
+                    env_path_non_empty("AETHER_SOCKET"),
+                    env_path_non_empty("AETHER_STATE_DIR"),
+                    env_path_non_empty("XDG_STATE_HOME"),
+                    env_path_non_empty("HOME"),
+                )?;
+                let prometheus = matches!(other, DaemonCommand::Metrics { prometheus: true });
+                let syscall = build_request(Command::Daemon { command: other })?;
+                let payload = send_request(&socket_path, syscall).await?;
+                let exit_code = match &payload {
+                    ResponsePayload::Health(h) if !h.healthy => 1,
+                    ResponsePayload::BackupVerified(v) if !v.valid => 1,
+                    _ => 0,
+                };
+                if prometheus {
+                    if let ResponsePayload::Metrics(ref m) = payload {
+                        println!("{}", format::format_metrics_prometheus(m));
+                        return Ok(exit_code);
+                    }
+                }
+                println!("{}", format::format_response(&payload, cli.json));
+                Ok(exit_code)
+            }
+        };
     }
 
     let socket_path = resolve_socket_path(&cli)?;
     let json = cli.json;
+
+    if matches!(cli.command, Command::Status) {
+        return status::run_status(&socket_path, json).await;
+    }
+
+    if let Command::Chat(chat_args) = cli.command {
+        let paths = daemon_ctl::effective_daemon_paths(
+            cli.socket.clone(),
+            cli.state_dir.clone(),
+            None,
+            false,
+        )?;
+        return chat::run_chat(&paths.socket_path, cli.socket, cli.state_dir, chat_args).await;
+    }
+
+    resolve_command_targets(&socket_path, &mut cli.command).await?;
 
     if let Command::Swarm {
         command:
@@ -2076,10 +2581,14 @@ async fn run(cli: Cli) -> Result<u8, CliError> {
             },
     } = cli.command
     {
+        let agent_id = agent
+            .as_deref()
+            .map(|s| parse_uuid_field(s, "agent").map(AgentId))
+            .transpose()?;
         return run_swarm_follow(
             &socket_path,
             SwarmId(swarm),
-            agent.map(AgentId),
+            agent_id,
             cap.map(CapId),
             after_seq,
             limit,
@@ -2324,6 +2833,7 @@ mod tests {
                 max_context_tokens,
                 priority,
                 initial_scopes,
+                approval_scopes,
                 path_bounds,
                 ttl_secs,
                 require_approval,
@@ -2331,6 +2841,7 @@ mod tests {
                 effort,
                 max_calls_per_minute,
             } => {
+                assert!(approval_scopes.is_empty());
                 assert!(!require_approval);
                 assert_eq!((model, effort), (None, None));
                 assert_eq!(max_calls_per_minute, None);

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -135,11 +136,11 @@ fn clamp_summary(mut s: String) -> String {
     s
 }
 
-/// Strict secret-redaction allowlist for `pending_approvals.action_summary` (`<= 512` B).
-/// Never includes file contents, exec args, HTTP headers/bodies/queries/fragments,
-/// board post bodies, delegation prompts, or search query text.
-pub(crate) fn format_redacted_summary(tool_name: &str, canonical_args: &Value) -> String {
-    let s = match tool_name {
+/// Strict secret-redaction allowlist (unclamped) for `pending_approvals.action_summary`,
+/// `ToolStarted`, and `ToolCompleted`. Always pass through [`scrub_and_clamp_summary`]
+/// before emitting or persisting so stored secrets are scrubbed BEFORE `512` B truncation.
+pub(crate) fn format_redacted_summary_raw(tool_name: &str, canonical_args: &Value) -> String {
+    match tool_name {
         "fs_write" => {
             let path = canonical_args
                 .get("rel_path")
@@ -308,8 +309,54 @@ pub(crate) fn format_redacted_summary(tool_name: &str, canonical_args: &Value) -
             format!("{summary} turn={turn} max_tokens={max_tokens}")
         }
         other => other.to_string(),
-    };
-    clamp_summary(s)
+    }
+}
+
+/// Strict secret-redaction allowlist for `pending_approvals.action_summary` (`<= 512` B).
+/// Never includes file contents, exec args, HTTP headers/bodies/queries/fragments,
+/// board post bodies, delegation prompts, or search query text.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn format_redacted_summary(tool_name: &str, canonical_args: &Value) -> String {
+    clamp_summary(format_redacted_summary_raw(tool_name, canonical_args))
+}
+
+/// Redacted placeholder returned if `load_all_secret_values()` fails while secrets exist.
+pub(crate) const SUMMARY_REDACT_FALLBACK: &str = "[summary redacted: secret vault read failed]";
+
+fn scrub_and_clamp_with_secrets(
+    secrets_res: Result<Vec<aether_proto::SecretString>, String>,
+    mut raw_summary: String,
+) -> String {
+    match secrets_res {
+        Ok(secrets) => {
+            for sec in secrets {
+                raw_summary = aether_kernel::secret::scrub_secret_text(&raw_summary, sec.as_str());
+            }
+            clamp_summary(raw_summary)
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "failed to load stored secrets for summary scrubbing");
+            SUMMARY_REDACT_FALLBACK.to_string()
+        }
+    }
+}
+
+/// Scrubs all stored secret values from `raw_summary` BEFORE truncating to
+/// `MAX_ACTION_SUMMARY_BYTES` (512 B) on a UTF-8 boundary, preventing partial
+/// secrets from surviving truncation. Fails closed with [`SUMMARY_REDACT_FALLBACK`]
+/// if reading stored secrets fails while `secrets_stored > 0`.
+pub(crate) async fn scrub_and_clamp_summary(ctx: &DaemonCtx, raw_summary: String) -> String {
+    if ctx.metrics.secrets_stored.load(Ordering::Relaxed) > 0 {
+        let st = ctx.state.clone();
+        let secrets_res =
+            match tokio::task::spawn_blocking(move || st.load_all_secret_values()).await {
+                Ok(Ok(secrets)) => Ok(secrets),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+        return scrub_and_clamp_with_secrets(secrets_res, raw_summary);
+    }
+    clamp_summary(raw_summary)
 }
 
 /// Drops any pending oneshot waiters for the given approval IDs (e.g. after pause/kill/revoke).
@@ -376,7 +423,11 @@ pub(crate) async fn request_and_wait_approval(
         req.turn_gen,
         &req.canonical_args,
     );
-    let action_summary = format_redacted_summary(req.tool_name, &req.canonical_args);
+    let action_summary = scrub_and_clamp_summary(
+        ctx,
+        format_redacted_summary_raw(req.tool_name, &req.canonical_args),
+    )
+    .await;
 
     let record = PendingApprovalRecord {
         approval_id,
@@ -1010,5 +1061,22 @@ mod tests {
         assert_eq!(h1, h2);
         assert_ne!(h1, h3);
         assert_eq!(h1.len(), 64);
+    }
+
+    #[test]
+    fn scrub_and_clamp_fails_closed_on_secret_load_error() {
+        let raw = "fs_write path=tok_secret_value_12345678.txt bytes=10".to_string();
+        let redacted = scrub_and_clamp_with_secrets(Err("sqlite busy".into()), raw.clone());
+        assert_eq!(redacted, SUMMARY_REDACT_FALLBACK);
+        assert!(!redacted.contains("tok_secret_value_12345678"));
+
+        let ok = scrub_and_clamp_with_secrets(
+            Ok(vec![aether_proto::SecretString::new(
+                "tok_secret_value_12345678",
+            )]),
+            raw,
+        );
+        assert!(!ok.contains("tok_secret_value_12345678"));
+        assert!(ok.contains("[REDACTED_SECRET]"));
     }
 }

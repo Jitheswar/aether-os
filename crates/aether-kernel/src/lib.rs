@@ -167,6 +167,7 @@ pub struct SpawnAgentParams {
     pub max_context_tokens: u32,
     pub priority: u8,
     pub initial_scopes: Vec<CapabilityScope>,
+    pub approval_scopes: Vec<CapabilityScope>,
     pub path_bounds: Option<Vec<PathBuf>>,
     pub ttl_secs: Option<u64>,
     pub require_approval: bool,
@@ -328,6 +329,9 @@ impl Kernel {
         for scope in &params.initial_scopes {
             self.validate_scope(scope)?;
         }
+        for scope in &params.approval_scopes {
+            self.validate_scope(scope)?;
+        }
         if let Some(bounds) = &params.path_bounds {
             for b in bounds {
                 self.validate_protected_path(b)?;
@@ -354,7 +358,14 @@ impl Kernel {
                 params
                     .initial_scopes
                     .into_iter()
-                    .map(|scope| CapabilityRecord {
+                    .map(|scope| (scope, params.require_approval))
+                    .chain(
+                        params
+                            .approval_scopes
+                            .into_iter()
+                            .map(|scope| (scope, true)),
+                    )
+                    .map(|(scope, require_approval)| CapabilityRecord {
                         cap_id: CapId::new(),
                         owner_agent_id: agent_id,
                         parent_cap_id: None,
@@ -362,7 +373,7 @@ impl Kernel {
                         expires_at_ms,
                         revoked: false,
                         created_at_ms: now_ms,
-                        require_approval: params.require_approval,
+                        require_approval,
                         max_calls_per_minute: params.max_calls_per_minute,
                     })
                     .collect()
@@ -370,8 +381,19 @@ impl Kernel {
             (AgentRole::Elephant, Some(pid)) => {
                 let parent_active = self.cap.active_for_agent(pid, now_ms);
                 let ttl_deadline = now_ms.saturating_add(ttl_ms);
-                let mut derived = Vec::with_capacity(params.initial_scopes.len());
-                for scope in params.initial_scopes {
+                let mut derived =
+                    Vec::with_capacity(params.initial_scopes.len() + params.approval_scopes.len());
+                for (scope, force_approval) in params
+                    .initial_scopes
+                    .into_iter()
+                    .map(|scope| (scope, params.require_approval))
+                    .chain(
+                        params
+                            .approval_scopes
+                            .into_iter()
+                            .map(|scope| (scope, true)),
+                    )
+                {
                     let covering: Vec<&&CapabilityRecord> = parent_active
                         .iter()
                         .filter(|pc| scope_is_subset(&scope, &pc.scope))
@@ -411,7 +433,7 @@ impl Kernel {
                         expires_at_ms: parent_cap.expires_at_ms.min(ttl_deadline),
                         revoked: false,
                         created_at_ms: now_ms,
-                        require_approval: params.require_approval || any_gated,
+                        require_approval: force_approval || any_gated,
                         max_calls_per_minute: eff_rpm,
                     });
                 }
@@ -423,7 +445,7 @@ impl Kernel {
                 ));
             }
             (AgentRole::Goldfish, Some(pid)) => {
-                if params.initial_scopes.is_empty() {
+                if params.initial_scopes.is_empty() && params.approval_scopes.is_empty() {
                     let parent_caps = self.cap.list_for_agent(pid);
                     let mut derived = Vec::new();
                     for d in attenuate_goldfish_readonly(
@@ -460,8 +482,20 @@ impl Kernel {
                 } else {
                     let parent_active = self.cap.active_for_agent(pid, now_ms);
                     let ttl_deadline = now_ms.saturating_add(ttl_ms);
-                    let mut derived = Vec::with_capacity(params.initial_scopes.len());
-                    for scope in params.initial_scopes {
+                    let mut derived = Vec::with_capacity(
+                        params.initial_scopes.len() + params.approval_scopes.len(),
+                    );
+                    for (scope, force_approval) in params
+                        .initial_scopes
+                        .into_iter()
+                        .map(|scope| (scope, params.require_approval))
+                        .chain(
+                            params
+                                .approval_scopes
+                                .into_iter()
+                                .map(|scope| (scope, true)),
+                        )
+                    {
                         if !is_goldfish_allowed_scope(&scope) {
                             return Err(KernelError::AttenuationViolation(
                                 "Goldfish agents may only hold FsRead, SemFsQuery, Infer, read-only Net, or BoardAccess capabilities"
@@ -515,7 +549,7 @@ impl Kernel {
                             expires_at_ms: parent_cap.expires_at_ms.min(ttl_deadline),
                             revoked: false,
                             created_at_ms: now_ms,
-                            require_approval: params.require_approval || any_gated,
+                            require_approval: force_approval || any_gated,
                             max_calls_per_minute: eff_rpm,
                         });
                     }
@@ -1628,6 +1662,7 @@ mod tests {
             max_context_tokens: 1024,
             priority: 100,
             initial_scopes: scopes,
+            approval_scopes: vec![],
             path_bounds,
             ttl_secs: Some(3600),
             require_approval: false,
@@ -2451,5 +2486,119 @@ mod tests {
             .all(|m| m.agent_id != gf.agent_id));
         let (evs2, _) = kernel.events_after(0, 50);
         assert!(evs2.iter().any(|e| e.kind == "AgentsPruned"));
+    }
+
+    #[test]
+    fn spawn_approval_scopes_atomic_and_goldfish_enforced() {
+        let mut kernel = Kernel::new(vec![PathBuf::from("/tmp/protected")]);
+        kernel.write_protect(vec![PathBuf::from("/tmp/cfg/config.json")]);
+        let now = 1_000;
+
+        // Mixed initial_scopes (false) and approval_scopes (true) on root Elephant.
+        let mut params = mk_spawn(
+            "coder",
+            AgentRole::Elephant,
+            None,
+            10_000,
+            vec![CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/ws"),
+            }],
+            None,
+        );
+        params.approval_scopes = vec![CapabilityScope::FsWrite {
+            root: PathBuf::from("/tmp/ws"),
+        }];
+        let (parent, caps) = kernel.spawn_agent(params, now).unwrap();
+        assert_eq!(caps.len(), 2);
+        let read_cap = caps
+            .iter()
+            .find(|c| matches!(c.scope, CapabilityScope::FsRead { .. }))
+            .unwrap();
+        let write_cap = caps
+            .iter()
+            .find(|c| matches!(c.scope, CapabilityScope::FsWrite { .. }))
+            .unwrap();
+        assert!(!read_cap.require_approval);
+        assert!(write_cap.require_approval);
+
+        // Atomic rejection when an approval_scopes entry hits write_protect.
+        let mut bad_cfg = mk_spawn(
+            "bad-cfg",
+            AgentRole::Elephant,
+            None,
+            1_000,
+            vec![CapabilityScope::FsRead {
+                root: PathBuf::from("/tmp/cfg"),
+            }],
+            None,
+        );
+        bad_cfg.approval_scopes = vec![CapabilityScope::FsWrite {
+            root: PathBuf::from("/tmp/cfg"),
+        }];
+        assert!(matches!(
+            kernel.spawn_agent(bad_cfg, now),
+            Err(KernelError::SandboxDenied(_))
+        ));
+        assert_eq!(kernel.list_agents().len(), 1);
+
+        // Atomic rejection when an approval_scopes entry hits protected_paths.
+        let mut bad_prot = mk_spawn("bad-prot", AgentRole::Elephant, None, 1_000, vec![], None);
+        bad_prot.approval_scopes = vec![CapabilityScope::FsRead {
+            root: PathBuf::from("/tmp/protected"),
+        }];
+        assert!(matches!(
+            kernel.spawn_agent(bad_prot, now),
+            Err(KernelError::SandboxDenied(_))
+        ));
+        assert_eq!(kernel.list_agents().len(), 1);
+
+        // Child Elephant inherits attenuation and forces require_approval=true on approval_scopes.
+        let mut child_ele = mk_spawn(
+            "child-ele",
+            AgentRole::Elephant,
+            Some(parent.agent_id),
+            1_000,
+            vec![],
+            None,
+        );
+        child_ele.approval_scopes = vec![CapabilityScope::FsRead {
+            root: PathBuf::from("/tmp/ws/sub"),
+        }];
+        let (_, child_caps) = kernel.spawn_agent(child_ele, now).unwrap();
+        assert_eq!(child_caps.len(), 1);
+        assert!(child_caps[0].require_approval);
+
+        // Goldfish rejects FsWrite in approval_scopes.
+        let mut bad_gf = mk_spawn(
+            "bad-gf",
+            AgentRole::Goldfish,
+            Some(parent.agent_id),
+            500,
+            vec![],
+            Some(vec![PathBuf::from("/tmp/ws")]),
+        );
+        bad_gf.approval_scopes = vec![CapabilityScope::FsWrite {
+            root: PathBuf::from("/tmp/ws"),
+        }];
+        assert!(matches!(
+            kernel.spawn_agent(bad_gf, now),
+            Err(KernelError::AttenuationViolation(_))
+        ));
+
+        // Goldfish allows read-only approval_scopes within path_bounds and sets require_approval=true.
+        let mut ok_gf = mk_spawn(
+            "ok-gf",
+            AgentRole::Goldfish,
+            Some(parent.agent_id),
+            500,
+            vec![],
+            Some(vec![PathBuf::from("/tmp/ws")]),
+        );
+        ok_gf.approval_scopes = vec![CapabilityScope::FsRead {
+            root: PathBuf::from("/tmp/ws"),
+        }];
+        let (_, gf_caps) = kernel.spawn_agent(ok_gf, now).unwrap();
+        assert_eq!(gf_caps.len(), 1);
+        assert!(gf_caps[0].require_approval);
     }
 }

@@ -719,6 +719,7 @@ pub(crate) async fn dispatch_syscall(
             max_context_tokens,
             priority,
             initial_scopes,
+            approval_scopes,
             path_bounds,
             ttl_secs,
             require_approval,
@@ -737,6 +738,16 @@ pub(crate) async fn dispatch_syscall(
             for scope in initial_scopes {
                 match canonicalize_scope_blocking(scope).await {
                     Ok(cs) => canon_scopes.push(cs),
+                    Err(pe) => {
+                        audit_if_sandbox_denied(ctx, actor_uid, parent_id, "SpawnAgent", &pe).await;
+                        return Err(pe);
+                    }
+                }
+            }
+            let mut canon_approval_scopes = Vec::with_capacity(approval_scopes.len());
+            for scope in approval_scopes {
+                match canonicalize_scope_blocking(scope).await {
+                    Ok(cs) => canon_approval_scopes.push(cs),
                     Err(pe) => {
                         audit_if_sandbox_denied(ctx, actor_uid, parent_id, "SpawnAgent", &pe).await;
                         return Err(pe);
@@ -782,6 +793,7 @@ pub(crate) async fn dispatch_syscall(
                 max_context_tokens: max_context_tokens.unwrap_or(DEFAULT_MAX_CONTEXT_TOKENS),
                 priority: priority.unwrap_or(DEFAULT_PRIORITY),
                 initial_scopes: canon_scopes,
+                approval_scopes: canon_approval_scopes,
                 path_bounds: canon_bounds,
                 ttl_secs,
                 require_approval,

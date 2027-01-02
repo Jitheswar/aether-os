@@ -69,45 +69,7 @@ pub const CLI_TOOLS_SCHEMA_JSON: &str = r#"{"type":"object","additionalPropertie
 /// Verbatim JSON Schema for `text_only` mode (`aether-cli-v1`).
 pub const CLI_TEXT_ONLY_SCHEMA_JSON: &str = r#"{"type":"object","additionalProperties":false,"required":["content","tool_calls"],"properties":{"content":{"type":"string"},"tool_calls":{"type":"array","maxItems":0,"items":{"type":"object","additionalProperties":false}}}}"#;
 
-/// Supported vendor CLI presets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CliPreset {
-    Claude,
-    Codex,
-    Agy,
-    Custom,
-}
-
-impl CliPreset {
-    /// Parses a preset string from configuration.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "agy" => Ok(Self::Agy),
-            "custom" => Ok(Self::Custom),
-            other => Err(format!(
-                "unsupported CLI preset '{other}' (expected 'claude', 'codex', 'agy', or 'custom')"
-            )),
-        }
-    }
-
-    /// Lowercase preset identifier used in logs, audits, and configs.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::Agy => "agy",
-            Self::Custom => "custom",
-        }
-    }
-
-    /// Whether this preset lacks a verified hard zero-tool flag and requires
-    /// `allow_unverified_tool_isolation: true`.
-    pub fn requires_unverified_isolation(self) -> bool {
-        !matches!(self, Self::Claude)
-    }
-}
+pub use aether_proto::config::CliPreset;
 
 /// Validated runtime configuration for a `kind: "cli"` provider profile.
 #[derive(Clone)]
@@ -172,14 +134,7 @@ impl CliProviderConfig {
     /// The levels of effort that the CLI knows. Not every model has all of them, which the CLI or its
     /// vendor deals with. But `claude` ignores a level that it doesn't know at all.
     pub fn efforts(&self) -> &'static [Effort] {
-        use Effort::{High, Low, Max, Medium, Off, Xhigh};
-        match self.preset {
-            CliPreset::Claude => &[Low, Medium, High, Xhigh, Max],
-            CliPreset::Codex => &Effort::ALL,
-            CliPreset::Agy => &[Off, Low, Medium, High, Xhigh, Max],
-            CliPreset::Custom if self.args.iter().any(|arg| arg == "{effort}") => &Effort::ALL,
-            CliPreset::Custom => &[],
-        }
+        self.preset.efforts(&self.args)
     }
 
     /// Checks every rule that needs no filesystem access. Errors read as the end of a sentence

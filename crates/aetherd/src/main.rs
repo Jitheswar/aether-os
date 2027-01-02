@@ -1,8 +1,10 @@
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use aether_kernel::infer::CassetteMode;
+use aether_proto::config::{parse_env_file, MAX_ENV_FILE_BYTES};
 use aether_proto::Effort;
-use aether_sandbox::{CgroupMode, ResourceLimits, SeccompMode};
+use aether_sandbox::{read_owned_private_file, CgroupMode, ResourceLimits, SeccompMode};
 use aetherd::backup::{restore_backup_dir, verify_backup_dir};
 use aetherd::config::{
     file_config_to_registry_config, init_logging, load_config_file, read_private_file_0600,
@@ -45,10 +47,18 @@ enum CgroupModeArg {
 }
 
 #[derive(Debug, Parser)]
-#[command(name = "aetherd", version, about = "AetherOS v5.0 kernel daemon")]
+#[command(name = "aetherd", version, about = "AetherOS v6.0 kernel daemon")]
 struct Cli {
-    #[arg(long)]
+    #[arg(long, conflicts_with = "no_config")]
     config: Option<PathBuf>,
+
+    /// Disable default config.json and sibling env auto-discovery.
+    #[arg(long, conflicts_with_all = ["config", "env_file"])]
+    no_config: bool,
+
+    /// Path to a strict 0600 KEY=VALUE env file loaded only into provider env_lookup.
+    #[arg(long, conflicts_with = "no_config")]
+    env_file: Option<PathBuf>,
 
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -120,6 +130,103 @@ fn default_state_dir() -> PathBuf {
         return PathBuf::from(home).join(".local/state/aetheros");
     }
     PathBuf::from("/tmp/aetheros")
+}
+
+fn default_config_path(xdg_config_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_config_home.filter(|s| !s.trim().is_empty()) {
+        let p = Path::new(xdg);
+        if p.is_absolute() {
+            return Some(p.join("aetheros/config.json"));
+        }
+    }
+    home.filter(|s| !s.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".config/aetheros/config.json"))
+}
+
+#[derive(Debug, Clone, Default)]
+struct ConfigResolutionInputs<'a> {
+    cli_config: Option<PathBuf>,
+    env_config: Option<PathBuf>,
+    cli_env_file: Option<PathBuf>,
+    env_env_file: Option<PathBuf>,
+    no_config: bool,
+    has_state_dir_override: bool,
+    has_socket_override: bool,
+    has_provider_override: bool,
+    has_llm_url_override: bool,
+    is_offline_backup_mode: bool,
+    xdg_config_home: Option<&'a str>,
+    home: Option<&'a str>,
+}
+
+fn absolutize_path(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::path::absolute(&path).unwrap_or(path)
+    }
+}
+
+fn env_path_sibling(cfg_path: &Path) -> Option<PathBuf> {
+    let parent = cfg_path.parent()?;
+    if parent.as_os_str().is_empty() {
+        Some(PathBuf::from("env"))
+    } else {
+        Some(parent.join("env"))
+    }
+}
+
+/// Pure resolver implementing isolated default `config.json` + sibling `env` auto-discovery.
+/// Suppresses default discovery whenever any of the 10 overrides is active.
+fn resolve_config_and_env_paths_with<F>(
+    inp: ConfigResolutionInputs<'_>,
+    path_exists: F,
+) -> (Option<PathBuf>, Option<(PathBuf, bool)>)
+where
+    F: Fn(&Path) -> bool,
+{
+    let config_path = if let Some(p) = inp.cli_config {
+        Some(absolutize_path(p))
+    } else if let Some(p) = inp.env_config {
+        Some(absolutize_path(p))
+    } else if inp.no_config
+        || inp.has_state_dir_override
+        || inp.has_socket_override
+        || inp.has_provider_override
+        || inp.has_llm_url_override
+        || inp.is_offline_backup_mode
+    {
+        None
+    } else {
+        default_config_path(inp.xdg_config_home, inp.home).filter(|p| path_exists(p))
+    };
+
+    let env_file_path = if let Some(p) = inp.cli_env_file {
+        Some((absolutize_path(p), true))
+    } else if let Some(p) = inp.env_env_file {
+        Some((absolutize_path(p), true))
+    } else if let Some(ref cfg_p) = config_path {
+        env_path_sibling(cfg_p)
+            .filter(|p| path_exists(p))
+            .map(|p| (p, false))
+    } else {
+        None
+    };
+
+    (config_path, env_file_path)
+}
+
+fn load_env_file_map(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let bytes = read_owned_private_file(path, MAX_ENV_FILE_BYTES, false).map_err(|e| {
+        format!(
+            "env file security check failed for {}: {e} (fix: chmod 600 {} or pass --no-config)",
+            path.display(),
+            path.display()
+        )
+    })?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| format!("env file {} must be valid UTF-8", path.display()))?;
+    parse_env_file(&text).map_err(|e| format!("invalid env file {}: {e}", path.display()))
 }
 
 fn parse_provider(s: &str) -> Result<ProviderArg, String> {
@@ -272,20 +379,61 @@ async fn main() {
 
     let cli = Cli::parse();
 
-    let config_path = cli
-        .config
-        .clone()
-        .or_else(|| env_nonempty("AETHER_CONFIG").map(PathBuf::from));
+    let xdg_config_home = env_nonempty("XDG_CONFIG_HOME");
+    let home_dir = env_nonempty("HOME");
+    let (config_path, env_file_path) = resolve_config_and_env_paths_with(
+        ConfigResolutionInputs {
+            cli_config: cli.config.clone(),
+            env_config: env_nonempty("AETHER_CONFIG").map(PathBuf::from),
+            cli_env_file: cli.env_file.clone(),
+            env_env_file: env_nonempty("AETHER_ENV_FILE").map(PathBuf::from),
+            no_config: cli.no_config,
+            has_state_dir_override: cli.state_dir.is_some()
+                || env_nonempty("AETHER_STATE_DIR").is_some(),
+            has_socket_override: cli.socket.is_some() || env_nonempty("AETHER_SOCKET").is_some(),
+            has_provider_override: cli.provider.is_some(),
+            has_llm_url_override: env_nonempty("AETHER_LLM_BASE_URL").is_some(),
+            is_offline_backup_mode: cli.verify_backup.is_some() || cli.restore_from.is_some(),
+            xdg_config_home: xdg_config_home.as_deref(),
+            home: home_dir.as_deref(),
+        },
+        |p| std::fs::symlink_metadata(p).is_ok(),
+    );
     let file_cfg = match config_path {
         Some(ref path) => match load_config_file(path) {
             Ok(c) => c,
             Err(err) => {
-                eprintln!("failed to load config {}: {err}", path.display());
+                eprintln!(
+                    "failed to load config {}: {err} (fix: chmod 600 {} or pass --no-config)",
+                    path.display(),
+                    path.display()
+                );
                 std::process::exit(1);
             }
         },
         None => FileConfig::default(),
     };
+    let env_map = match env_file_path {
+        Some((ref path, _explicit)) => match load_env_file_map(path) {
+            Ok(m) => m,
+            Err(msg) => {
+                eprintln!("{msg}");
+                std::process::exit(1);
+            }
+        },
+        None => BTreeMap::new(),
+    };
+    let mut protected_env_paths = Vec::new();
+    if let Some((ref path, _)) = env_file_path {
+        protected_env_paths.push(path.clone());
+    }
+    if let Some(ref cfg_path) = config_path {
+        if let Some(sibling) = env_path_sibling(cfg_path) {
+            if !protected_env_paths.contains(&sibling) {
+                protected_env_paths.push(sibling);
+            }
+        }
+    }
 
     // Strict precedence: CLI > env > config > builtin default.
     let log_format = match cli.log_format {
@@ -377,7 +525,9 @@ async fn main() {
                 }
             }
         } else if file_cfg.providers.as_ref().is_some_and(|m| !m.is_empty()) {
-            match file_config_to_registry_config(&file_cfg, &state_dir, |k| std::env::var(k).ok()) {
+            match file_config_to_registry_config(&file_cfg, &state_dir, |k| {
+                std::env::var(k).ok().or_else(|| env_map.get(k).cloned())
+            }) {
                 Ok(reg) => (ProviderConfig::Deterministic, Some(reg)),
                 Err(msg) => {
                     tracing::error!(error = %msg, "invalid multi-provider configuration");
@@ -481,6 +631,7 @@ async fn main() {
         audit_hmac_key_path: cli.audit_hmac_key.or(file_cfg.audit_hmac_key_path),
         config_path,
         file_cli_profiles,
+        protected_env_paths,
         approval_timeout_ms: 60_000,
         min_trigger_interval_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_INTERVAL_MS,
         min_trigger_cooldown_ms: aether_kernel::trigger::DEFAULT_MIN_TRIGGER_COOLDOWN_MS,
@@ -516,5 +667,124 @@ async fn main() {
     if let Err(err) = result {
         tracing::error!(error = %err, "aetherd exited with error");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_discovery_respects_all_ten_suppression_overrides() {
+        let def_cfg = PathBuf::from("/xdg/aetheros/config.json");
+        let def_env = PathBuf::from("/xdg/aetheros/env");
+        let exists = |p: &Path| p == def_cfg || p == def_env;
+
+        // Baseline: all overrides unset -> auto-discovers config.json and sibling env.
+        let (cfg, env) = resolve_config_and_env_paths_with(
+            ConfigResolutionInputs {
+                xdg_config_home: Some("/xdg"),
+                home: Some("/home/u"),
+                ..Default::default()
+            },
+            exists,
+        );
+        assert_eq!(cfg, Some(def_cfg.clone()));
+        assert_eq!(env, Some((def_env.clone(), false)));
+
+        // Relative XDG_CONFIG_HOME falls back to $HOME/.config/aetheros/config.json.
+        let home_cfg = PathBuf::from("/home/u/.config/aetheros/config.json");
+        let (cfg, env) = resolve_config_and_env_paths_with(
+            ConfigResolutionInputs {
+                xdg_config_home: Some("relative/xdg"),
+                home: Some("/home/u"),
+                ..Default::default()
+            },
+            |p| p == home_cfg,
+        );
+        assert_eq!(cfg, Some(home_cfg));
+        assert_eq!(env, None);
+
+        // Explicit --config and AETHER_CONFIG take precedence (and discover sibling env).
+        let custom_cfg = PathBuf::from("/custom/c.json");
+        let custom_env = PathBuf::from("/custom/env");
+        let (cfg, env) = resolve_config_and_env_paths_with(
+            ConfigResolutionInputs {
+                cli_config: Some(custom_cfg.clone()),
+                xdg_config_home: Some("/xdg"),
+                ..Default::default()
+            },
+            |p| p == custom_env || p == def_cfg,
+        );
+        assert_eq!(cfg, Some(custom_cfg.clone()));
+        assert_eq!(env, Some((custom_env.clone(), false)));
+
+        let (cfg, env) = resolve_config_and_env_paths_with(
+            ConfigResolutionInputs {
+                env_config: Some(custom_cfg.clone()),
+                cli_env_file: Some(PathBuf::from("/explicit/env")),
+                xdg_config_home: Some("/xdg"),
+                ..Default::default()
+            },
+            exists,
+        );
+        assert_eq!(cfg, Some(custom_cfg));
+        assert_eq!(env, Some((PathBuf::from("/explicit/env"), true)));
+
+        // Each of the 8 suppression flags/envs disables default auto-discovery.
+        let suppressors: Vec<ConfigResolutionInputs<'_>> = vec![
+            ConfigResolutionInputs {
+                no_config: true,
+                xdg_config_home: Some("/xdg"),
+                ..Default::default()
+            },
+            ConfigResolutionInputs {
+                has_state_dir_override: true,
+                xdg_config_home: Some("/xdg"),
+                ..Default::default()
+            },
+            ConfigResolutionInputs {
+                has_socket_override: true,
+                xdg_config_home: Some("/xdg"),
+                ..Default::default()
+            },
+            ConfigResolutionInputs {
+                has_provider_override: true,
+                xdg_config_home: Some("/xdg"),
+                ..Default::default()
+            },
+            ConfigResolutionInputs {
+                has_llm_url_override: true,
+                xdg_config_home: Some("/xdg"),
+                ..Default::default()
+            },
+            ConfigResolutionInputs {
+                is_offline_backup_mode: true,
+                xdg_config_home: Some("/xdg"),
+                ..Default::default()
+            },
+        ];
+        for (i, inp) in suppressors.into_iter().enumerate() {
+            let (cfg, env) = resolve_config_and_env_paths_with(inp, exists);
+            assert_eq!(
+                (cfg, env),
+                (None, None),
+                "suppressor #{i} must disable auto-discovery"
+            );
+        }
+
+        // Bare relative --config config.json resolves against cwd and discovers sibling ./env.
+        let cwd = std::env::current_dir().unwrap();
+        let rel_cfg = cwd.join("config.json");
+        let rel_env = cwd.join("env");
+        let (cfg, env) = resolve_config_and_env_paths_with(
+            ConfigResolutionInputs {
+                cli_config: Some(PathBuf::from("config.json")),
+                ..Default::default()
+            },
+            |p| p == rel_env,
+        );
+        assert_eq!(cfg, Some(rel_cfg));
+        assert_eq!(env, Some((rel_env, false)));
     }
 }

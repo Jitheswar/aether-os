@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const PROTOCOL_VERSION: u16 = 7;
 
 /// Safe-Rust wrapper for write-only secrets whose `Debug` output is redacted
 /// and whose buffer is cleared on drop (no `Display` implementation).
@@ -1002,15 +1002,16 @@ mod tests {
 
     #[test]
     fn roundtrip_v1_structs_and_legacy_defaults() {
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(PROTOCOL_VERSION, 7);
         assert!(is_supported_protocol_version(1));
         assert!(is_supported_protocol_version(2));
         assert!(is_supported_protocol_version(3));
         assert!(is_supported_protocol_version(4));
         assert!(is_supported_protocol_version(5));
         assert!(is_supported_protocol_version(6));
+        assert!(is_supported_protocol_version(7));
         assert!(!is_supported_protocol_version(0));
-        assert!(!is_supported_protocol_version(7));
+        assert!(!is_supported_protocol_version(8));
 
         // Legacy v1.0 Net scope without `allowed_methods` defaults to [Get, Head].
         let legacy_net = r#"{

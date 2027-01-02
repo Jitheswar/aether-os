@@ -1,7 +1,7 @@
 use aether_proto::{
-    AgentInfo, CapabilityRecord, CapabilityScope, CheckpointInfo, KernelEvent, MetricsSnapshot,
-    PendingApprovalRecord, ProtocolError, ResponsePayload, TriggerInfo, TriggerKind,
-    VcmInspectInfo, VcmPageInfo,
+    AgentInfo, CapabilityRecord, CapabilityScope, CheckpointInfo, ErrorCode, KernelEvent,
+    MetricsSnapshot, PendingApprovalRecord, ProtocolError, ResponsePayload, TriggerInfo,
+    TriggerKind, VcmInspectInfo, VcmPageInfo,
 };
 use std::path::PathBuf;
 
@@ -1043,11 +1043,72 @@ fn format_audit_entries_table(entries: &[aether_proto::AuditEntryView]) -> Strin
     )
 }
 
+/// Returns an actionable operator remediation hint for human-mode errors.
+pub fn format_error_hint(err: &ProtocolError) -> Option<&'static str> {
+    match err.code {
+        ErrorCode::BudgetPreempted => {
+            Some("run 'aether agent top-up <agent> --add-tokens <N> --resume-if-preempted'")
+        }
+        ErrorCode::CapabilityDenied
+            if err
+                .message
+                .to_ascii_lowercase()
+                .contains("unverified tool isolation") =>
+        {
+            Some("Goldfish agents cannot use CLI profiles with allow_unverified_tool_isolation=true; pick a verified profile")
+        }
+        ErrorCode::CapabilityDenied => {
+            Some("grant the required capability via 'aether cap grant' or respawn with an appropriate --preset")
+        }
+        ErrorCode::CapabilityRevoked => {
+            Some("grant a new capability via 'aether cap grant' (revoked capabilities cannot be restored)")
+        }
+        ErrorCode::SandboxDenied => {
+            Some("verify the path does not overlap state_dir, auth_home, env files, or write-protected config paths")
+        }
+        ErrorCode::SandboxUnavailable => {
+            Some("run 'aether doctor' to inspect host openat2, bwrap, seccomp, and cgroup v2 support")
+        }
+        ErrorCode::AgentNotReady => {
+            Some("inspect agent state with 'aether agent inspect <agent>' (use 'agent resume' if Paused)")
+        }
+        ErrorCode::RateLimited => {
+            Some("wait for the rate-limit window to reset or adjust --max-calls-per-minute on the capability")
+        }
+        ErrorCode::NotFound => {
+            Some("check available IDs and names with 'aether status' or 'aether agent list'")
+        }
+        ErrorCode::UnsupportedProtocolVersion
+        | ErrorCode::InvalidRequest
+        | ErrorCode::PermissionDenied
+        | ErrorCode::AttenuationViolation
+        | ErrorCode::Internal => None,
+    }
+}
+
 pub fn format_error(err: &ProtocolError, json: bool) -> String {
     if json {
         serde_json::to_string(err).expect("ProtocolError serialization cannot fail")
+    } else if let Some(hint) = format_error_hint(err) {
+        format!("error ({:?}): {}\nHint: {hint}", err.code, err.message)
     } else {
         format!("error ({:?}): {}", err.code, err.message)
+    }
+}
+
+/// Formats a socket connection failure with a human-mode remediation hint while
+/// keeping `--json` strictly `{"code":"Internal","message":"..."}`.
+pub fn format_connect_error(msg: &str, json: bool) -> String {
+    if json {
+        let proto = ProtocolError {
+            code: ErrorCode::Internal,
+            message: msg.to_string(),
+        };
+        format_error(&proto, true)
+    } else {
+        format!(
+            "connection error: {msg}\nHint: daemon is not running or socket path differs. Run 'aether daemon start' or check 'aether daemon status'."
+        )
     }
 }
 
@@ -2039,7 +2100,7 @@ mod tests {
         };
         assert_eq!(
             format_error(&err, false),
-            "error (CapabilityRevoked): revoked by parent"
+            "error (CapabilityRevoked): revoked by parent\nHint: grant a new capability via 'aether cap grant' (revoked capabilities cannot be restored)"
         );
         let json = format_error(&err, true);
         let back: ProtocolError = serde_json::from_str(&json).unwrap();
@@ -2053,6 +2114,13 @@ mod tests {
             format_error(&ver_err, false),
             "error (UnsupportedProtocolVersion): unsupported protocol version 99"
         );
+
+        let gf_err = ProtocolError {
+            code: ErrorCode::CapabilityDenied,
+            message: "Goldfish agents cannot use CLI profiles with unverified tool isolation"
+                .into(),
+        };
+        assert!(format_error(&gf_err, false).contains("Goldfish agents cannot use CLI profiles"));
     }
 
     #[test]
@@ -2384,7 +2452,7 @@ mod tests {
 
         let health = ResponsePayload::Health(HealthReport {
             healthy: true,
-            version: "5.0.0".into(),
+            version: "6.0.0".into(),
             uptime_ms: 99,
             state_db_ok: true,
             audit_db_ok: true,
